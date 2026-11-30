@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { facetdb, noul, type ProjectConfig, type SourceInput } from "../../config/index.ts";
 import { lazyEngine } from "../engines.ts";
 import { runInProcess, runProgram } from "../program.ts";
+import { MARK_SEEN } from "../store-door.ts";
 import { NO_TERMINAL } from "../terminal.ts";
 import {
   createPgliteWorld,
@@ -13,6 +14,7 @@ import {
   postgresEngines,
   readingDatabaseUrl,
   resetPgliteWorld,
+  type SqlClient,
   type SqlConnect,
   sourceIdOf,
 } from "../testing.ts";
@@ -241,9 +243,46 @@ const REMOVES_TABLE =
   "from public.listings: 5 FacetDB columns (is_scam, is_scam_probability, facetdb_status, facetdb_updated_at, facetdb_reviewed), the trigger facetdb_listings, the policies facetdb_reads and facetdb_writes, its queued jobs and the facetdb_worker login's rights on it";
 /** The last script in the schema takes the worker's usage of it: a run-wide removal. */
 const USAGE = "the facetdb_worker login's usage of schema public";
-const FUNCTIONS = "the enqueue trigger functions (no trigger uses them any more)";
+const FUNCTIONS =
+  "the functions facetdb.enqueue and facetdb.enqueue_keep (no longer called by any trigger)";
+/** In a run of two tables, the function the second table's trigger still called until its run. */
+const ENQUEUE_LEFT = "the function facetdb.enqueue (no longer called by any trigger)";
+/** The function no trigger calls while another table's trigger keeps `facetdb.enqueue`. */
+const KEEP_FUNCTION_GONE = "the function facetdb.enqueue_keep (no longer called by any trigger)";
 const QUEUE = "the jobs table and the table-ownership marks (facetdb.jobs, facetdb.table_owners)";
-const SHARED = "the shared FacetDB tables and the alert history in them (no project remains)";
+/** What the sweep checked before it drops the store's tables. */
+const NOTHING_LEFT =
+  "no project, source, credential, API key, installed table or pending delivery is left";
+/** Every table of the store the sweep drops, by name, in its order. */
+const STORE_TABLES = [
+  "api_keys",
+  "credentials",
+  "sources",
+  "question_sets_in_force",
+  "records",
+  "usage",
+  "usage_reservations",
+  "usage_alerts",
+  "alerts",
+  "alert_history",
+  "heartbeats",
+  "worker_heartbeats",
+  "cursors",
+  "install",
+  "webhook_outbox",
+  "reviews",
+  "users",
+  "runs",
+  "store_migrations",
+].map((name) => `facetdb.${name}`);
+const RESERVE_USAGE = "facetdb.reserve_usage(text, text, bigint, bigint, bigint, bigint)";
+/** The store's function, then its tables and the projects, as the run's words name them. */
+const SHARED_FUNCTION = `the function ${RESERVE_USAGE} (the FacetDB store's own, dropped after its tables)`;
+const SHARED_TABLES = `the FacetDB store tables (${NOTHING_LEFT}): ${[...STORE_TABLES, "facetdb.projects"].join(", ").replace(/, (?=facetdb\.projects$)/, " and ")}`;
+/** The run's words when the sweep runs: the functions, the queue and marks, the store's tables. */
+const SWEEP = `${FUNCTIONS}; ${SHARED_FUNCTION}; ${QUEUE}; ${SHARED_TABLES}`;
+const LOG_TABLES_GONE =
+  "the decision log tables facetdb.decisions and facetdb.question_set_versions, now empty";
 const WORKER =
   "the facetdb_worker and facetdb_enqueue logins (uninstall never drops them: every project on the server may share them)";
 const LOG_SIZE = "2 decisions, 1 question-set version";
@@ -259,7 +298,7 @@ describe("a plain uninstall while another project remains", () => {
   });
 
   const REMOVES = `${REMOVES_TABLE}; ${USAGE}; ${FUNCTIONS}`;
-  const KEEPS = `the decision log of source listings (${LOG_SIZE}): run \`${LATER}\` later to delete it; the shared FacetDB tables, because the FacetDB store still registers a source, a credential or an API key and project listings-admin remains; ${WORKER}`;
+  const KEEPS = `the decision log of source listings (${LOG_SIZE}): run \`${LATER}\` later to delete it; the FacetDB store tables and functions, because the FacetDB store still registers a source, a credential or an API key and project listings-admin remains; ${WORKER}`;
 
   it("says before the confirmation what goes and what stays, and names what it kept after", async () => {
     const notes = await connectorNotes(false);
@@ -324,7 +363,7 @@ describe("the last table, with a project row kept by its heartbeat", () => {
     expect(notes).toEqual([
       `3 webhook deliveries of project ${PROJECT} still pending: the project and the webhook outbox stay until each is delivered or given up (retried for 24 hours).`,
     ]);
-    const keeps = `the decision log tables (only --purge deletes a log); the shared FacetDB tables, because project ${PROJECT} still has worker heartbeats and 3 pending webhook deliveries; ${WORKER}`;
+    const keeps = `the decision log tables (only --purge deletes a log); the FacetDB store tables and functions, because project ${PROJECT} still has worker heartbeats and 3 pending webhook deliveries; ${WORKER}`;
     // No store use and no other table: the queue and the ownership marks go, the rest stays.
     const removes = `${REMOVES_TABLE}; ${USAGE}; ${FUNCTIONS}; ${QUEUE}`;
     const result = await runSeeingPrompts(["uninstall", "--admin-url", ADMIN_URL], [PROJECT]);
@@ -356,7 +395,7 @@ describe("uninstall --purge", () => {
     );
     expect(result.code, result.stderr).toBe(0);
     const before = result.seen[0] ?? "";
-    const removes = `${REMOVES_TABLE}; the decision log of source listings (${LOG_SIZE}); ${USAGE}; ${FUNCTIONS}; ${QUEUE}; ${SHARED}; the decision log tables, now empty; the facetdb schema, now empty`;
+    const removes = `${REMOVES_TABLE}; the decision log of source listings (${LOG_SIZE}); ${USAGE}; ${SWEEP}; ${LOG_TABLES_GONE}; the facetdb schema, now empty`;
     expect(before).toContain(`This removes: ${removes}.\n`);
     expect(before).toContain(`This keeps: ${WORKER}.\n`);
     for (const note of forecast) {
@@ -391,7 +430,7 @@ describe("uninstall --purge", () => {
       "note: public.listings has no FacetDB install left; only the decision log is purged.\n",
     );
     // The plain uninstall left the queue and the marks for the registered source; they go now.
-    const removes = `the decision log of source listings (${LOG_SIZE}); ${QUEUE}; ${SHARED}; the decision log tables, now empty; the facetdb schema, now empty`;
+    const removes = `the decision log of source listings (${LOG_SIZE}); ${SHARED_FUNCTION}; ${QUEUE}; ${SHARED_TABLES}; ${LOG_TABLES_GONE}; the facetdb schema, now empty`;
     expect(before).toContain(`This removes: ${removes}.\n`);
     expect(before).toContain(`This keeps: ${WORKER}.\n`);
     expect(later.stdout.slice(before.length)).toBe(
@@ -451,7 +490,7 @@ describe("the source's resume rows in the store's cursors", () => {
     const result = await run(["uninstall", "--purge", "--admin-url", ADMIN_URL], [PROJECT]);
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain(
-      `the resume rows of source listings in facetdb.cursors (1 row); ${USAGE}; ${FUNCTIONS}; ${QUEUE}; ${SHARED};`,
+      `the resume rows of source listings in facetdb.cursors (1 row); ${USAGE}; ${SWEEP};`,
     );
     expect(result.stdout).not.toContain("backfill cursor that names no source");
     expect(await schemaExists()).toBe(false);
@@ -508,12 +547,11 @@ describe("what the purge's checks say, through the CLI", () => {
     );
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain(
-      `This keeps: the decision log of source listings (${LOG_SIZE}), which public.orders may share: run \`${LATER}\` once no other table is installed to delete it; the shared FacetDB tables, because project ${PROJECT} still has another installed table (public.orders) and the FacetDB store still registers a source, a credential or an API key; ${WORKER}.\n`,
+      `This keeps: the decision log of source listings (${LOG_SIZE}), which public.orders may share: run \`${LATER}\` once no other table is installed to delete it; the FacetDB store tables and functions, because project ${PROJECT} still has another installed table (public.orders) and the FacetDB store still registers a source, a credential or an API key; ${WORKER}.\n`,
     );
-    // The other table's trigger keeps the enqueue functions, and the schema keeps its usage.
-    expect(result.stdout).toContain(
-      "This removes: from public.listings: 5 FacetDB columns (is_scam, is_scam_probability, facetdb_status, facetdb_updated_at, facetdb_reviewed), the trigger facetdb_listings, the policies facetdb_reads and facetdb_writes, its queued jobs and the facetdb_worker login's rights on it.\n",
-    );
+    // The other table's trigger keeps the enqueue function it calls, and the schema keeps its
+    // usage; the one no trigger calls goes, and is named.
+    expect(result.stdout).toContain(`This removes: ${REMOVES_TABLE}; ${KEEP_FUNCTION_GONE}.\n`);
     expect(result.stdout).toContain(
       `note: the decision log of source "listings" stays (2 decision(s), 1 question-set version(s)); it can be purged once no other table of its project is installed in this database (${LATER}).\n`,
     );
@@ -530,7 +568,7 @@ describe("what the purge's checks say, through the CLI", () => {
     for (const note of notes) {
       expect(result.stdout).toContain(`note: ${note}\n`);
     }
-    const keeps = `the decision log tables (only --purge deletes a log); the shared FacetDB tables, because a backfill cursor that names no source is unfinished (run v1; no backfill resumes it, so it stays until it is deleted); ${WORKER}`;
+    const keeps = `the decision log tables (only --purge deletes a log); the FacetDB store tables and functions, because a backfill cursor that names no source is unfinished (run v1; no backfill resumes it, so it stays until it is deleted); ${WORKER}`;
     expect(result.stdout).toContain(`This keeps: ${keeps}.\n`);
     expect(result.stdout).toContain(`Removed FacetDB from public.listings; kept: ${keeps}.\n`);
   });
@@ -544,7 +582,7 @@ describe("what the purge's checks say, through the CLI", () => {
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain(`note: ${notes[0]}\n`);
     expect(result.stdout).toContain(
-      `This removes: ${REMOVES_TABLE}; ${USAGE}; ${FUNCTIONS}; ${QUEUE}; ${SHARED}; the decision log tables, now empty; the facetdb schema, now empty.\n`,
+      `This removes: ${REMOVES_TABLE}; ${USAGE}; ${SWEEP}; ${LOG_TABLES_GONE}; the facetdb schema, now empty.\n`,
     );
     expect(result.stdout).toContain(`Removed FacetDB from public.listings; only ${WORKER} stay.\n`);
     expect(await schemaExists()).toBe(false);
@@ -563,7 +601,8 @@ describe("what the purge's checks say, through the CLI", () => {
     const kept =
       "the jobs table and the enqueue functions (a trigger on public.orders still uses them)";
     expect(result.stdout).toContain(
-      `This removes: ${REMOVES_TABLE}; ${USAGE}; the table-ownership marks (facetdb.table_owners); ${SHARED}.\n`,
+      // The function no trigger calls goes, named; the one orders' trigger calls stays, said so.
+      `This removes: ${REMOVES_TABLE}; ${USAGE}; ${KEEP_FUNCTION_GONE}; ${SHARED_FUNCTION}; the table-ownership marks (facetdb.table_owners); ${SHARED_TABLES}.\n`,
     );
     expect(result.stdout).toContain(
       `This keeps: the decision log tables (only --purge deletes a log); ${kept}; ${WORKER}.\n`,
@@ -610,7 +649,7 @@ describe("a run of several tables", () => {
     expect(result.code, result.stderr).toBe(0);
     expect(result.seen).toHaveLength(1);
     const before = result.seen[0] ?? "";
-    const removes = `${REMOVES_TABLE}; ${REMOVES_ORDERS}; ${USAGE}; ${FUNCTIONS}; ${QUEUE}; ${SHARED}`;
+    const removes = `${REMOVES_TABLE}; ${REMOVES_ORDERS}; ${USAGE}; ${SWEEP}`;
     const keeps = `the decision log tables (only --purge deletes a log); ${WORKER}`;
     expect(before.match(/^This removes: /gm)).toHaveLength(1);
     expect(before).toContain(`This removes: ${removes}.\n`);
@@ -618,9 +657,10 @@ describe("a run of several tables", () => {
     expect(before).not.toContain("still has another installed table");
     expect(result.stdout.slice(before.length)).toBe(
       [
-        // Each table's run says what it removed; the run-wide removals happen in the last one.
-        `Removed ${REMOVES_TABLE}.`,
-        `Removed ${REMOVES_ORDERS}; ${USAGE}; ${FUNCTIONS}; ${QUEUE}; ${SHARED}.`,
+        // Each table's run says what it removed, run-wide objects included: the first takes the
+        // function no trigger calls any more, the last the rest.
+        `Removed ${REMOVES_TABLE}; the function facetdb.enqueue_keep (no longer called by any trigger).`,
+        `Removed ${REMOVES_ORDERS}; ${USAGE}; ${SWEEP.replace(FUNCTIONS, ENQUEUE_LEFT)}.`,
         `Removed FacetDB from public.listings, public.orders; kept: ${keeps}.`,
         "",
       ].join("\n"),
@@ -667,6 +707,8 @@ describe("a run of several tables", () => {
     expect(parsed.error.message).toContain(
       "Already removed in this run, before this: public.listings.",
     );
+    // The refused table's own "nothing was changed" is not the run's: the first table went.
+    expect(parsed.error.message).not.toMatch(/nothing was changed/i);
     expect(parsed.details).toEqual({ removed: ["public.listings"] });
   });
 
@@ -710,7 +752,8 @@ describe("a run of several tables", () => {
     };
     expect(parsed.error.code).toBe("unexpected");
     expect(parsed.error.message).toBe(
-      `cannot drop column is_scam of table orders because other objects depend on it Already removed in this run, before this: public.listings. The run-wide removals "This removes" listed did not happen: ${USAGE}; ${FUNCTIONS}; ${QUEUE}; ${SHARED}.`,
+      // The first table's run took facetdb.enqueue_keep (no trigger called it): not in this list.
+      `cannot drop column is_scam of table orders because other objects depend on it. Already removed in this run, before this: public.listings. The run-wide removals "This removes" listed did not happen: ${USAGE}; ${SWEEP.replace(FUNCTIONS, ENQUEUE_LEFT)}.`,
     );
     expect(parsed.details).toEqual({ removed: ["public.listings"] });
   });
@@ -730,8 +773,48 @@ describe("a run of several tables", () => {
   });
 });
 
+/**
+ * The test's one PGlite under a second connection string that answers the look for the source's
+ * mark (`MARK_SEEN`) with `answer`: seen (one database), not seen (two), or an error (it cannot be
+ * asked). PGlite is one session, which the source's open transaction holds, so the look cannot
+ * reach it here: the real-Postgres suite (uninstall-alias.db.test.ts) carries the proof that the
+ * look sees the mark. Everything else goes to the one database. The client behind it opens only for
+ * another statement, so a connection that only looked is not counted by a test that counts the
+ * store's connections.
+ */
+function storeAnswering(
+  connect: SqlConnect,
+  storeUrl: string,
+  answer: boolean | Error,
+): SqlConnect {
+  return (url, options) => {
+    if (url !== storeUrl) {
+      return connect(url, options);
+    }
+    let inner: SqlClient | undefined;
+    const real = () => {
+      inner ??= connect(url, options);
+      return inner;
+    };
+    return {
+      query: (text, params) =>
+        text !== MARK_SEEN
+          ? real().query(text, params)
+          : answer instanceof Error
+            ? Promise.reject(answer)
+            : Promise.resolve([{ seen: answer }]),
+      transaction: (work) => real().transaction(work),
+      pipeline: (text, paramSets) => real().pipeline(text, paramSets),
+      close: () => inner?.close() ?? Promise.resolve(),
+    };
+  };
+}
+
 describe("with the store in its own database", () => {
   const STORE_URL = "postgres://store-owner:s3cret-store-password@localhost:5432/facetdb";
+  /** The one PGlite, its store string not seeing the source's mark: two databases. */
+  const twoDatabases = (connect: SqlConnect = world.connect) =>
+    storeAnswering(connect, STORE_URL, false);
   /** The source on its own variable, as the loader makes of `database: process.env.LISTINGS_URL`. */
   const ownVariable: ProjectConfig = {
     ...config,
@@ -746,7 +829,8 @@ describe("with the store in its own database", () => {
         env: { DATABASE_URL: STORE_URL },
         loadConfig: () => Promise.resolve(ownVariable),
         engines: postgresEngines(world.connect),
-        connect: world.connect,
+        connect: twoDatabases(),
+        random: () => 0.5,
         ...(answers === undefined ? {} : { answers }),
       },
       COMMANDS,
@@ -840,7 +924,8 @@ describe("with the store in its own database", () => {
           env: { DATABASE_URL: STORE_URL },
           loadConfig: () => Promise.resolve(ownVariable),
           engines: postgresEngines(connect),
-          connect,
+          connect: twoDatabases(connect),
+          random: () => 0.5,
           answers: [PROJECT],
         },
         COMMANDS,
@@ -867,6 +952,133 @@ describe("with the store in its own database", () => {
       expect(
         await q(`select count(*)::int as n from facetdb.decisions where source_id = $1`, [LOG_ID]),
       ).toEqual([{ n: 2 }]);
+    },
+  );
+
+  it("names every table and function of a store left in the source's database, alike on a dry run, in --json and in the run", async () => {
+    // The store migrate made in this database, from when DATABASE_URL named it; nothing uses it.
+    const other = `a FacetDB store other than the one DATABASE_URL names left them here, and ${NOTHING_LEFT} in them`;
+    const tables = `the FacetDB store tables (${other}): ${STORE_TABLES.slice(0, -1).join(", ")} and ${STORE_TABLES.at(-1)}`;
+    const register = `the project register facetdb.projects (${NOTHING_LEFT})`;
+    const removes = `${REMOVES_TABLE}; ${USAGE}; ${FUNCTIONS}; ${SHARED_FUNCTION}; ${QUEUE}; ${tables}; ${register}`;
+    const log =
+      "the decision log tables facetdb.decisions (0 rows) and facetdb.question_set_versions (0 rows), because uninstall deletes a decision log only in the store DATABASE_URL names, and these are another FacetDB store's (if no FacetDB store uses this database any more, drop them by hand: drop table facetdb.decisions, facetdb.question_set_versions)";
+    const keeps = `the decision log of source listings in the FacetDB store (only --purge deletes a log); ${log}; ${WORKER}`;
+    const tablesHere = async () =>
+      (
+        await q("select tablename from pg_tables where schemaname = 'facetdb' order by tablename")
+      ).map((row) => String(row["tablename"]));
+    const before = await tablesHere();
+
+    const dry = await runWithStore(["uninstall", "--dry-run", "--admin-url", ADMIN_URL]);
+    expect(dry.code, dry.stderr).toBe(0);
+    expect(dry.stdout).toContain(`This removes: ${removes}.\nThis keeps: ${keeps}.\n`);
+    expect(dry.stdout).toContain("Dry run: nothing was changed.");
+    expect(await tablesHere()).toEqual(before);
+
+    const json = await runWithStore(["uninstall", "--dry-run", "--json", "--admin-url", ADMIN_URL]);
+    const parsed = JSON.parse(json.stdout) as { removes: string[]; keeps: string[] };
+    expect(parsed.removes.join("; ")).toBe(removes);
+    expect(parsed.keeps.join("; ")).toBe(keeps);
+    for (const name of [...STORE_TABLES, RESERVE_USAGE, "facetdb.projects"]) {
+      expect(parsed.removes.join("; "), name).toContain(name);
+    }
+    expect(await tablesHere()).toEqual(before);
+
+    const real = await runWithStore(["uninstall", "--admin-url", ADMIN_URL], [PROJECT]);
+    expect(real.code, real.stderr).toBe(0);
+    expect(real.stdout).toContain(`This removes: ${removes}.\nThis keeps: ${keeps}.\n`);
+    expect(real.stdout).toContain(`Removed ${removes}.\n`);
+    expect(await tablesHere()).toEqual(["decisions", "question_set_versions"]);
+  });
+
+  it("asks the two databases who they are: one database under two strings is the shared store, planned and worded as such", async () => {
+    // The source's string and DATABASE_URL differ as written, yet reach the one PGlite, and the
+    // store's side sees the source's mark: localhost against 127.0.0.1, a pooler's host against the
+    // direct one (uninstall-alias.db.test.ts shows the mark seen on a real Postgres).
+    await registerSourceWithLog();
+    const alias = (argv: readonly string[], answers?: readonly string[]) =>
+      runInProcess(
+        argv,
+        {
+          projectDir: PROJECT_DIR,
+          env: { DATABASE_URL: STORE_URL },
+          loadConfig: () => Promise.resolve(ownVariable),
+          engines: postgresEngines(world.connect),
+          connect: storeAnswering(world.connect, STORE_URL, true),
+          random: () => 0.5,
+          ...(answers === undefined ? {} : { answers }),
+        },
+        COMMANDS,
+      );
+    const kept = await alias(["uninstall", "--dry-run", "--admin-url", ADMIN_URL]);
+    expect(kept.code, kept.stderr).toBe(0);
+    // The shared store's one script and words: no store part, no word of another store.
+    expect(kept.stdout).not.toContain("-- store:");
+    expect(kept.stdout).not.toContain("-- source listings:");
+    expect(kept.stdout).not.toContain("other than the one DATABASE_URL names");
+    expect(kept.stdout).not.toContain("drop them by hand");
+    expect(kept.stdout).toContain(
+      `This keeps: the decision log of source listings (${LOG_SIZE}): run \`${LATER}\` later to delete it; the FacetDB store tables and functions, because the FacetDB store still registers a source, a credential or an API key; ${WORKER}.\n`,
+    );
+
+    // With --purge, nothing using it, the sweep: the shared store's words, the log purged in it.
+    const purge = await alias(["uninstall", "--purge", "--admin-url", ADMIN_URL], [PROJECT]);
+    expect(purge.code, purge.stderr).toBe(0);
+    expect(purge.stdout).not.toContain("-- store:");
+    expect(purge.stdout).not.toContain("other than the one DATABASE_URL names");
+    expect(purge.stdout).toContain(
+      `This removes: ${REMOVES_TABLE}; the decision log of source listings (${LOG_SIZE}); ${USAGE}; ${SWEEP}; ${LOG_TABLES_GONE}; the facetdb schema, now empty.\n`,
+    );
+    expect(await schemaExists()).toBe(false);
+  });
+
+  it.each([
+    [
+      "answers with an error",
+      Object.assign(new Error("canceling statement due to statement timeout"), {
+        code: "57014",
+      }),
+      "localhost:5432/facetdb could not be asked (canceling statement due to statement timeout)",
+    ],
+    [
+      "cannot be reached",
+      Object.assign(new Error("connect ECONNREFUSED 10.0.0.5:5432"), { code: "ECONNREFUSED" }),
+      "localhost:5432/facetdb could not be asked (it could not be reached)",
+    ],
+  ])(
+    "refuses, changing nothing, when the store's database %s and the source's holds a store's tables",
+    async (_name, error, why) => {
+      const before = await q("select tablename from pg_tables where schemaname = 'facetdb'");
+      const result = await runInProcess(
+        ["uninstall", "--json", "--admin-url", ADMIN_URL],
+        {
+          projectDir: PROJECT_DIR,
+          env: { DATABASE_URL: STORE_URL },
+          loadConfig: () => Promise.resolve(ownVariable),
+          engines: postgresEngines(world.connect),
+          connect: storeAnswering(world.connect, STORE_URL, error),
+          random: () => 0.5,
+          answers: [PROJECT],
+        },
+        COMMANDS,
+      );
+      expect(result.code).toBe(1);
+      expect(result.prompts).toEqual([]);
+      const parsed = JSON.parse(result.stdout) as {
+        error: { code: string; message: string; fix: string };
+      };
+      expect(parsed.error).toMatchObject({
+        code: "store-unknown",
+        message: `localhost:5432/app holds tables of a FacetDB store, and FacetDB could not ask whether it is the store DATABASE_URL names (localhost:5432/facetdb) under another address or another store: ${why}; nothing was changed`,
+        fix: `check that DATABASE_URL reaches the FacetDB store, then run facetdb uninstall again; if the store moved and these are its leftovers in localhost:5432/app, drop its bookkeeping by hand first: drop table ${STORE_TABLES.join(", ")}; drop function ${RESERVE_USAGE} (its decision log tables are yours to judge)`,
+      });
+      // A failure message never tells anyone to drop a decision log: this may be the live store.
+      expect(parsed.error.fix).not.toContain("facetdb.decisions");
+      expect(parsed.error.fix).not.toContain("facetdb.question_set_versions");
+      expect(await q("select tablename from pg_tables where schemaname = 'facetdb'")).toEqual(
+        before,
+      );
     },
   );
 

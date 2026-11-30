@@ -16,7 +16,10 @@ import type { Capabilities, Connector, ReadRow, RecordKey } from "./connector.ts
  *   keeps (`log`, `store-table`), appear only when `EngineDeps.storeShared` says the store is the
  *   source's own database: the plan is then one script, today's, byte for byte. With a separate
  *   store the plan is `source` only, like a MySQL plan, and the CLI's store door (`migrateStore`,
- *   the purge) owns the store. The tag follows a table's role, not the function that made it:
+ *   the purge) owns the store. The one exception is a store's tables left in the source's database
+ *   (a store that lived there before DATABASE_URL named another): the source's own statements drop
+ *   or keep them, so its plan names each one, `run`-scoped; a source's log entries and
+ *   resume rows (`source`-scoped `log` and `store-table`) are still the store door's alone. The tag follows a table's role, not the function that made it:
  *   whatever the store, everything the source's database needs is `source`, among it the `facetdb`
  *   schema, `facetdb.jobs`, `facetdb.projects`, `facetdb.table_owners` and the worker's grants on
  *   them.

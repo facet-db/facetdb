@@ -114,6 +114,31 @@ const ofKind = <T extends EngineObject>(objects: readonly T[], kind: EngineObjec
 /** ` (why)`, or nothing when the plan gives no reason for what goes. */
 const inParentheses = (reason: string | undefined) => (reason === undefined ? "" : ` (${reason})`);
 
+/** A table by its name, with its rows when the plan counts them: `facetdb.users (2 rows)`. */
+const withRows = (object: EngineObject) =>
+  object.count === undefined
+    ? object.name
+    : `${object.name} (${counted(object.count, "row", "rows")})`;
+
+/**
+ * Objects of one kind grouped by their reason, in first-seen order: one folded phrase a group, so a
+ * run that drops twenty tables for one reason says it once and names each table.
+ */
+function byReason<T extends EngineObject>(
+  objects: readonly T[],
+): readonly { readonly reason: string | undefined; readonly objects: readonly T[] }[] {
+  const groups: { reason: string | undefined; objects: T[] }[] = [];
+  for (const object of objects) {
+    const group = groups.find((one) => one.reason === object.reason);
+    if (group === undefined) {
+      groups.push({ reason: object.reason, objects: [object] });
+    } else {
+      group.objects.push(object);
+    }
+  }
+  return groups;
+}
+
 /** `, why`, or nothing when the plan gives no reason for what goes. */
 const afterComma = (reason: string | undefined) => (reason === undefined ? "" : `, ${reason}`);
 
@@ -263,9 +288,11 @@ export function tableRemoved(removes: readonly EngineObject[]): readonly string[
 
 /**
  * What the run removes besides its tables: the worker's use of a schema, the project's entry, the
- * enqueue functions, the queue and the marks, the shared tables, the emptied log tables and schema.
- * With the store in another database the project register (`facetdb.projects`, a marker with no
- * `of`) stands where the store's shared tables would be.
+ * functions, the queue and the marks, the store's tables, the emptied log tables and schema. With
+ * the store in another database the project register (`facetdb.projects`, a marker with no `of`) is
+ * said on its own. Every function and table is named, each kind in one phrase a reason: one line an
+ * object would bury a table's own removals under the store's twenty, and a phrase that names none
+ * would leave the operator to guess what goes.
  */
 export function runRemoved(removes: readonly EngineObject[]): readonly string[] {
   const grants: EngineObject[] = [];
@@ -273,10 +300,10 @@ export function runRemoved(removes: readonly EngineObject[]): readonly string[] 
   let register: EngineObject | undefined;
   // Every queue and marks table the plan drops, each name once.
   const marks = new Set<string>();
-  let functions: EngineObject | undefined;
+  const functions: EngineObject[] = [];
   const jobs = new Set<string>();
-  let shared: EngineObject | undefined;
-  let logTables: EngineObject | undefined;
+  const storeTables: EngineObject[] = [];
+  const logTables: EngineObject[] = [];
   const schemas: string[] = [];
   const others: string[] = [];
   for (const object of removes.filter((one) => one.scope === "run")) {
@@ -295,16 +322,16 @@ export function runRemoved(removes: readonly EngineObject[]): readonly string[] 
         }
         break;
       case "function":
-        functions ??= object;
+        functions.push(object);
         break;
       case "jobs-table":
         jobs.add(object.name);
         break;
       case "store-table":
-        shared ??= object;
+        storeTables.push(object);
         break;
       case "log":
-        logTables ??= object;
+        logTables.push(object);
         break;
       case "schema":
         schemas.push(`the ${object.name} schema${afterComma(object.reason)}`);
@@ -338,9 +365,10 @@ export function runRemoved(removes: readonly EngineObject[]): readonly string[] 
     ...(entry === undefined
       ? []
       : [`project ${entry.of}'s entry in the FacetDB store${inParentheses(entry.reason)}`]),
-    ...(functions === undefined
-      ? []
-      : [`the enqueue trigger functions${inParentheses(functions.reason)}`]),
+    ...byReason(functions).map(
+      (group) =>
+        `the ${group.objects.length === 1 ? "function" : "functions"} ${inWords(group.objects.map((object) => object.name))}${inParentheses(group.reason)}`,
+    ),
     // Each by the name the plan gives it, and only what the plan drops.
     ...(jobs.size === 0
       ? marks.size === 0
@@ -351,14 +379,19 @@ export function runRemoved(removes: readonly EngineObject[]): readonly string[] 
         : [
             `${jobs.size === 1 ? "the jobs table" : "the jobs tables"} and the table-ownership marks (${[...jobs, ...marks].join(", ")})`,
           ]),
-    ...(shared === undefined
-      ? []
-      : [`the shared FacetDB tables and the alert history in them${inParentheses(shared.reason)}`]),
+    // The reason first, then every table: it reads as one sentence however many tables go.
+    ...byReason(storeTables).map(
+      (group) =>
+        `the FacetDB store tables${inParentheses(group.reason)}: ${inWords(group.objects.map(withRows))}`,
+    ),
     ...(register === undefined
       ? []
       : [`the project register facetdb.projects${inParentheses(register.reason)}`]),
     ...others,
-    ...(logTables === undefined ? [] : [`the decision log tables${afterComma(logTables.reason)}`]),
+    ...byReason(logTables).map(
+      (group) =>
+        `the decision log tables ${inWords(group.objects.map((object) => object.name))}${afterComma(group.reason)}`,
+    ),
     ...schemas,
   ];
 }
@@ -424,7 +457,8 @@ export function tableKept(keeps: readonly KeptObject[]): readonly string[] {
 
 /** What the run leaves of FacetDB's shared objects, each with why; the logins always, last. */
 export function runKept(keeps: readonly KeptObject[]): readonly string[] {
-  let shared: KeptObject | undefined;
+  const storeTables: KeptObject[] = [];
+  const logTables: KeptObject[] = [];
   let register: KeptObject | undefined;
   const jobs: KeptObject[] = [];
   const functions: KeptObject[] = [];
@@ -434,7 +468,12 @@ export function runKept(keeps: readonly KeptObject[]): readonly string[] {
     const { kind } = object;
     switch (kind) {
       case "store-table":
-        shared ??= object;
+        storeTables.push(object);
+        break;
+      case "log":
+        // A decision log another store left in this database: its tables, rows and how to remove
+        // them by hand, in one phrase.
+        logTables.push(object);
         break;
       case "marker":
         if (object.name === PROJECTS) {
@@ -462,7 +501,6 @@ export function runKept(keeps: readonly KeptObject[]): readonly string[] {
       case "policy":
       case "index":
       case "collection":
-      case "log":
       case "change-tracking":
         others.push(`${plainly(object)}, because ${object.reason}`);
         break;
@@ -473,20 +511,32 @@ export function runKept(keeps: readonly KeptObject[]): readonly string[] {
   // The database's word for its logins where every one gives the same (MongoDB's user).
   const nouns = new Set(logins.map(nounOf));
   const noun = nouns.size === 1 ? (logins[0]?.noun ?? NOUNS.login) : NOUNS.login;
+  // A function kept for the store tables' own reason is the store's: said with them.
+  const storeReasons = new Set(storeTables.map((object) => object.reason));
+  const storeFunctions = functions.filter((object) => storeReasons.has(object.reason));
+  const queueFunctions = functions.filter((object) => !storeReasons.has(object.reason));
   return [
-    ...(shared === undefined ? [] : [`the shared FacetDB tables, because ${shared.reason}`]),
+    // Kept, the store's tables are said by their reason alone: nothing happens to them.
+    ...byReason(storeTables).map(
+      (group) =>
+        `the FacetDB store tables${storeFunctions.some((object) => object.reason === group.reason) ? " and functions" : ""}, because ${group.reason}`,
+    ),
+    ...byReason(logTables).map(
+      (group) =>
+        `the decision log tables ${inWords(group.objects.map(withRows))}, because ${group.reason}`,
+    ),
     ...(register === undefined
       ? []
       : [`the project register facetdb.projects, because ${register.reason}`]),
     ...jobs.map((object) =>
-      functions.length > 0
+      queueFunctions.length > 0
         ? `the jobs table and the enqueue functions (${object.reason})`
         : `the jobs table (${object.reason})`,
     ),
     // Functions kept with no queue kept are said on their own.
-    ...(jobs.length > 0 || functions[0] === undefined
+    ...(jobs.length > 0 || queueFunctions[0] === undefined
       ? []
-      : [`the enqueue functions (${functions[0].reason})`]),
+      : [`the enqueue functions (${queueFunctions[0].reason})`]),
     ...others,
     ...(logins.length === 0
       ? []

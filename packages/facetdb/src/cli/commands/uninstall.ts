@@ -2,6 +2,7 @@ import type { EngineObject, EnginePlan, EngineTarget, RunResult } from "@facetdb
 import { databaseChanged, refusalError, stoppedError } from "../engines.ts";
 import { asCliError, CliError, databaseLabel, defineCommand } from "../program.ts";
 import {
+  askSameDatabase,
   requireStoreUrl,
   resumeRowsByHand,
   runStoreUninstall,
@@ -176,7 +177,8 @@ function afterPartialRun(
   const removed = ran.map((item) => item.label);
   return new CliError(
     cliError.code,
-    `${cliError.message} Already removed in this run, before this: ${ran.map(removedWords).join(", ")}.${notDoneWords(promised)}`,
+    // "Nothing was changed" is this table's script's truth, not the run's: the earlier ones went.
+    `${withoutNothingDone(cliError.message)}. Already removed in this run, before this: ${ran.map(removedWords).join(", ")}.${notDoneWords(promised)}`,
     "fix what the message says, then run facetdb uninstall --source <name> for each table still installed",
     cliError.exit,
     { removed },
@@ -198,7 +200,8 @@ function logNotPurged(
   part: StoreUninstall,
   removedHere: readonly EngineObject[],
   ran: readonly Shown[],
-  promised: readonly string[],
+  /** The run-wide removals "This removes" listed that no run has made, this table's included. */
+  notDone: readonly string[],
 ): CliError {
   const cause = asCliError(error);
   const name = item.target.source.name;
@@ -210,9 +213,7 @@ function logNotPurged(
     ran.length === 0
       ? ""
       : ` Already removed in this run, before this: ${ran.map(removedWords).join(", ")}.`;
-  // What this table's run removed of the run's own objects did happen; the rest did not.
-  const doneHere = new Set(runRemoved(removedHere));
-  const why = `${withoutNothingDone(cause.message)}.${before}${notDoneWords(promised.filter((words) => !doneHere.has(words)))}`;
+  const why = `${withoutNothingDone(cause.message)}.${before}${notDoneWords(notDone)}`;
   const removed = [...ran, item].map((done) => done.label);
   if (part.log === undefined) {
     // No purge: only the resume rows were to go, and a later uninstall finds no install to plan,
@@ -252,6 +253,49 @@ function storeNeeded(sources: readonly string[], purge: boolean): CliError {
   );
 }
 
+/**
+ * Whether a plan made with the store elsewhere names a store's tables or decision log in the
+ * source's database (`run`-scoped `store-table` and `log` objects): only then does it matter
+ * whether that store is the one DATABASE_URL names.
+ */
+const holdsAnotherStore = (item: Shown) =>
+  [...item.plan.removes, ...item.plan.keeps].some(
+    (object) => object.scope === "run" && (object.kind === "store-table" || object.kind === "log"),
+  );
+
+/**
+ * Why an uninstall stops when the source's database holds a store's tables and the two databases
+ * could not be asked whether they are one: their words would call the store DATABASE_URL names
+ * another store's, and its sweep would drop it, so nothing is guessed.
+ */
+function storeUnknown(
+  source: string,
+  store: string,
+  why: string,
+  shown: readonly Shown[],
+): CliError {
+  // What the plans call another store's here, by the names they give: its tables, its log, its function.
+  const objects = shown.flatMap((item) => [...item.plan.removes, ...item.plan.keeps]);
+  const named = (test: (object: EngineObject) => boolean) => [
+    ...new Set(
+      objects.filter((object) => object.scope === "run" && test(object)).map((o) => o.name),
+    ),
+  ];
+  // Its bookkeeping only: a failure message never tells anyone to drop a decision log (the ask may
+  // have failed on a network that was down, and this may be the live store).
+  const tables = named((object) => object.kind === "store-table");
+  const functions = named((object) => object.kind === "function" && object.name.includes("("));
+  const byHand = [
+    ...(tables.length === 0 ? [] : [`drop table ${tables.join(", ")}`]),
+    ...(functions.length === 0 ? [] : [`drop function ${functions.join(", ")}`]),
+  ];
+  return new CliError(
+    "store-unknown",
+    `${source} holds tables of a FacetDB store, and FacetDB could not ask whether it is the store DATABASE_URL names (${store}) under another address or another store: ${why}; nothing was changed`,
+    `check that DATABASE_URL reaches the FacetDB store, then run facetdb uninstall again; if the store moved and these are its leftovers in ${source}, drop its bookkeeping by hand first: ${byHand.join("; ")} (its decision log tables are yours to judge)`,
+  );
+}
+
 export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
   description:
     "Prints its SQL, asks for the project name back, and removes the columns, trigger and queue",
@@ -282,7 +326,8 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
     // One admin connection reaches one database (tableTargets): one engine and one store's place.
     // The engine first, so a scheme FacetDB does not serve is refused before a credential is asked.
     const { engine, url } = await adminRun(deps, first, options.adminUrl);
-    const storeShared = storeSharedFor(deps.env, first.source);
+    // Read from the two strings: true only when they certainly name one database (the fast path).
+    let storeShared = storeSharedFor(deps.env, first.source);
     // With the store elsewhere every uninstall reaches it: the source's resume rows go with or
     // without --purge, so its URL is required before anything connects.
     if (!storeShared && storeUrlOf(deps.env) === undefined) {
@@ -291,63 +336,86 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
         options.purge,
       );
     }
-    const storeUrl = storeShared ? undefined : requireStoreUrl(deps.env, allowInsecure);
-    const engineDeps = { clock: deps.clock, allowInsecure, storeShared };
     const all = targets.map((target) => engineTarget(config, target, project));
-    const shown: Shown[] = [];
-    for (const [index, target] of targets.entries()) {
-      const own = all[index] as EngineTarget;
-      // The whole run's forecast: each table's plan counts the run's other tables as gone.
-      const planned = await engine.planUninstall(own, url, {
-        ...engineDeps,
-        purge: options.purge,
-        alsoUninstalling: all.filter((other) => other !== own),
-      });
-      if (!planned.ok) {
-        throw refusalError(planned.refusal);
+    /** Every table's plan, and with the store elsewhere its part in the store, before anything runs. */
+    const showAll = async (shared: boolean, storeUrl: string | undefined): Promise<Shown[]> => {
+      const shownNow: Shown[] = [];
+      for (const [index, target] of targets.entries()) {
+        const own = all[index] as EngineTarget;
+        // The whole run's forecast: each table's plan counts the run's other tables as gone.
+        const planned = await engine.planUninstall(own, url, {
+          clock: deps.clock,
+          allowInsecure,
+          storeShared: shared,
+          purge: options.purge,
+          alsoUninstalling: all.filter((other) => other !== own),
+        });
+        if (!planned.ok) {
+          throw refusalError(planned.refusal);
+        }
+        const store =
+          storeUrl === undefined
+            ? undefined
+            : await showStoreUninstall(
+                deps.connect,
+                storeUrl,
+                {
+                  id: storeSourceId(project.id, target.source.name),
+                  name: target.source.name,
+                  projectId: project.id,
+                },
+                options.purge,
+              );
+        const log = store?.log;
+        if (log !== undefined && log.records > 0) {
+          throw new CliError(
+            "uninstall-refused",
+            `the decision log of source "${target.source.name}" is shared with the store source "${target.source.name}" of project ${project.id}, which holds records and is live; nothing was changed.`,
+            "change the table or the config as the message says, then run the command again; nothing was changed",
+          );
+        }
+        if (
+          store !== undefined &&
+          log !== undefined &&
+          planned.plan.confirm?.kind === "source" &&
+          log.decisions + log.versions + store.resumeRows.length === 0
+        ) {
+          throw new CliError(
+            "uninstall-refused",
+            `${engine.label(own, url)} has no FacetDB install left, and the FacetDB store on ${store.label} holds no decision log of source "${target.source.name}"; there is nothing to purge.`,
+            "check the source's name, table and schema; nothing was changed",
+          );
+        }
+        shownNow.push({
+          target,
+          engineTarget: own,
+          label: engine.label(own, url),
+          plan: planned.plan,
+          script: engine.render(planned.plan),
+          ...(store === undefined ? {} : { store }),
+        });
       }
-      const store =
-        storeUrl === undefined
-          ? undefined
-          : await showStoreUninstall(
-              deps.connect,
-              storeUrl,
-              {
-                id: storeSourceId(project.id, target.source.name),
-                name: target.source.name,
-                projectId: project.id,
-              },
-              options.purge,
-            );
-      const log = store?.log;
-      if (log !== undefined && log.records > 0) {
-        throw new CliError(
-          "uninstall-refused",
-          `the decision log of source "${target.source.name}" is shared with the store source "${target.source.name}" of project ${project.id}, which holds records and is live; nothing was changed.`,
-          "change the table or the config as the message says, then run the command again; nothing was changed",
-        );
+      return shownNow;
+    };
+    let storeUrl = storeShared ? undefined : requireStoreUrl(deps.env, allowInsecure);
+    let shown = await showAll(storeShared, storeUrl);
+    // A store's tables found in the source's database while the strings name two databases: they
+    // are the store DATABASE_URL names under another address (localhost and 127.0.0.1, a pooler's
+    // host and the direct one), or another store's, a restored copy of a moved store's among them.
+    // One live database is shown, never guessed at (a mark only it can see, `askSameDatabase`):
+    // then it is the shared store, planned as such. A dry run asks too: the mark is a lock rolled
+    // back, which writes nothing.
+    if (storeUrl !== undefined && shown.some(holdsAnotherStore)) {
+      const answer = await askSameDatabase(deps.connect, deps.random, url, storeUrl);
+      if (answer.kind === "same") {
+        storeShared = true;
+        storeUrl = undefined;
+        shown = await showAll(true, undefined);
+      } else if (answer.kind === "unknown") {
+        throw storeUnknown(databaseLabel(url), databaseLabel(storeUrl), answer.why, shown);
       }
-      if (
-        store !== undefined &&
-        log !== undefined &&
-        planned.plan.confirm?.kind === "source" &&
-        log.decisions + log.versions + store.resumeRows.length === 0
-      ) {
-        throw new CliError(
-          "uninstall-refused",
-          `${engine.label(own, url)} has no FacetDB install left, and the FacetDB store on ${store.label} holds no decision log of source "${target.source.name}"; there is nothing to purge.`,
-          "check the source's name, table and schema; nothing was changed",
-        );
-      }
-      shown.push({
-        target,
-        engineTarget: own,
-        label: engine.label(own, url),
-        plan: planned.plan,
-        script: engine.render(planned.plan),
-        ...(store === undefined ? {} : { store }),
-      });
     }
+    const engineDeps = { clock: deps.clock, allowInsecure, storeShared };
     // With the store elsewhere and no --purge, the log stays there, in no plan of the engine's.
     const keptInStore = (item: Shown): readonly string[] =>
       storeShared || options.purge
@@ -420,9 +488,21 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
       );
     }
     const ran: Shown[] = [];
-    // What "This removes" promised for the run as a whole: a later failure says it did not happen.
-    const lastShown = shown.at(-1);
-    const promised = lastShown === undefined ? [] : runRemoved(lastShown.plan.removes);
+    // What "This removes" promised for the run as a whole: a later failure says which of it did
+    // not happen, by object, so a run-wide object an earlier table's run took (an enqueue function
+    // no trigger calls any more) is never said not to have gone.
+    const promised = shown.at(-1)?.plan.removes.filter((object) => object.scope === "run") ?? [];
+    const madeByRuns: EngineObject[] = [];
+    const notDone = (alsoMade: readonly EngineObject[] = []) =>
+      runRemoved(
+        promised.filter(
+          (object) =>
+            ![...madeByRuns, ...alsoMade].some(
+              (made) =>
+                made.kind === object.kind && made.name === object.name && made.of === object.of,
+            ),
+        ),
+      );
     for (const [index, item] of shown.entries()) {
       // The plan of each run counts the tables still to come as gone, so the last one's is what
       // the run leaves, and a table's own words never promise what a later table changes.
@@ -448,7 +528,7 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
           throw stoppedError(result.stopped);
         }
       } catch (error) {
-        throw afterPartialRun(error, ran, promised);
+        throw afterPartialRun(error, ran, notDone());
       }
       // The store's part goes once the engine's run has finished (its source-side checks passed):
       // from here the source's side is gone, and any failure says both halves.
@@ -456,13 +536,15 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
         try {
           await runStoreUninstall(deps.connect, storeUrl, item.store);
         } catch (error) {
-          throw logNotPurged(error, item, item.store, result.removed, ran, promised);
+          throw logNotPurged(error, item, item.store, result.removed, ran, notDone(result.removed));
         }
       }
+      madeByRuns.push(...result.removed.filter((object) => object.scope === "run"));
       const removed = [
         ...tableRemoved(result.removed),
         ...storeRemoved(item),
-        // The run-wide removals are the last table's run's, once nothing else needs them.
+        // The run-wide removals this table's run made: the last one's, once nothing else needs
+        // them, and any an earlier one took because nothing needed it any more.
         ...runRemoved(result.removed),
       ];
       print(`Removed ${removed.join("; ")}.`);

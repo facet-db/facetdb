@@ -37,6 +37,9 @@ const engine = createPostgresEngine({
 });
 const FIX =
   "change the table or the config as the message says, then run the command again; nothing was changed";
+/** What the sweep checked, as the reason each of the store's tables goes. */
+const NOTHING_LEFT =
+  "no project, source, credential, API key, installed table or pending delivery is left";
 
 function target(source = SOURCE_ID, table = "listings"): EngineTarget {
   return {
@@ -269,11 +272,12 @@ describe("the log-only purge, after a plain uninstall", () => {
       },
       { kind: "jobs-table", name: "facetdb.jobs", scope: "run" },
       { kind: "marker", name: "facetdb.table_owners", scope: "run" },
+      // Each of the store's tables the sweep drops, in its order, then its function, then the
+      // projects, which go last.
       ...[
         "api_keys",
         "credentials",
         "sources",
-        "projects",
         "question_sets_in_force",
         "records",
         "usage",
@@ -294,8 +298,15 @@ describe("the log-only purge, after a plain uninstall", () => {
         kind: "store-table",
         name: `facetdb.${name}`,
         scope: "run",
-        reason: "no project remains",
+        reason: NOTHING_LEFT,
       })),
+      {
+        kind: "function",
+        name: "facetdb.reserve_usage(text, text, bigint, bigint, bigint, bigint)",
+        scope: "run",
+        reason: "the FacetDB store's own, dropped after its tables",
+      },
+      { kind: "store-table", name: "facetdb.projects", scope: "run", reason: NOTHING_LEFT },
       { kind: "log", name: "facetdb.decisions", scope: "run", reason: "now empty" },
       { kind: "log", name: "facetdb.question_set_versions", scope: "run", reason: "now empty" },
       { kind: "schema", name: "facetdb", scope: "run", reason: "now empty" },
@@ -431,10 +442,19 @@ describe("with the store in another database", () => {
     expect(engine.render(plan)).not.toMatch(
       /delete from facetdb\.decisions|drop table facetdb\.decisions/,
     );
+    // No source's log entry and no resume row: those are the store door's.
     const store = [...plan.removes, ...plan.keeps].filter(
       (object) => object.kind === "log" || object.kind === "store-table",
     );
-    expect(store).toEqual([]);
+    expect(store.filter((object) => object.scope === "source")).toEqual([]);
+    // The store's tables this test made here are a store DATABASE_URL does not name: the separate
+    // plan names them as kept (a source is registered in them), and the log they hold.
+    expect(new Set(store.map((object) => `${object.kind}:${object.reason}`))).toEqual(
+      new Set([
+        "store-table:a FacetDB store other than the one DATABASE_URL names left them here, and this database's facetdb.sources, facetdb.credentials or facetdb.api_keys still holds a row",
+        "log:uninstall deletes a decision log only in the store DATABASE_URL names, and these are another FacetDB store's (if no FacetDB store uses this database any more, drop them by hand: drop table facetdb.decisions, facetdb.question_set_versions)",
+      ]),
+    );
     expect(plan.notes).toEqual([]);
     expect(plan.confirm).toEqual({ kind: "project", name: project.name });
     expect(plan.keeps).toEqual(
@@ -468,41 +488,21 @@ describe("with the store in another database", () => {
     expect(plan.notes).toEqual([
       "public.listings has no FacetDB install left; only the decision log is purged.",
     ]);
+    // The plain uninstall's sweep dropped the store's tables; the log it kept is another store's
+    // here, kept and said so with its rows (a store left in this database: uninstall-old-store).
     expect(
       [...plan.removes, ...plan.keeps].filter(
         (object) => object.kind === "log" || object.kind === "store-table",
       ),
-    ).toEqual([]);
-  });
-
-  it("refuses when a store an earlier DATABASE_URL left in this database would go with the sweep", async () => {
-    await freshWorld();
-    // The store in the source's database, as an earlier migrate installed it; DATABASE_URL now
-    // elsewhere.
-    await install();
-    expect(
-      await engine.planUninstall(target(), ADMIN, {
-        ...separate,
-        purge: false,
-        alsoUninstalling: [],
-      }),
-    ).toEqual({
-      ok: false,
-      refusal: {
-        code: "store-left-behind",
-        message:
-          "this database still holds a FacetDB store (facetdb.store_migrations and the tables beside it) from when DATABASE_URL named it, and with the store now elsewhere this uninstall would drop those tables without naming them; nothing was changed",
-        fix: "run facetdb uninstall with DATABASE_URL naming this database by the same host, port and database name as the source's connection string: it then removes the source's install and that store together, and names everything it drops. A pooler's host and the direct host (Supabase's) reach one database but read as two, so write both the same way; until they match, the uninstall stays refused rather than drop a store that may be another project's",
-      },
-    });
-    // With the store here again, the same uninstall names every one of those tables.
-    const plan = planOf(
-      await engine.planUninstall(target(), ADMIN, {
-        ...shared,
-        purge: false,
-        alsoUninstalling: [],
-      }),
+    ).toEqual(
+      ["facetdb.decisions", "facetdb.question_set_versions"].map((name) => ({
+        kind: "log",
+        name,
+        scope: "run",
+        count: 0,
+        reason:
+          "uninstall deletes a decision log only in the store DATABASE_URL names, and these are another FacetDB store's (if no FacetDB store uses this database any more, drop them by hand: drop table facetdb.decisions, facetdb.question_set_versions)",
+      })),
     );
-    expect(plan.removes.filter((object) => object.kind === "store-table")).not.toEqual([]);
   });
 });

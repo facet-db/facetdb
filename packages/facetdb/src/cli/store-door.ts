@@ -277,6 +277,134 @@ export function sameDatabase(a: string, b: string, env: Env): boolean {
   );
 }
 
+/**
+ * The mark one live database alone can show: a transaction-level advisory lock under two random
+ * keys, taken on the first connection without waiting (`pg_try_…`: nothing else holds those keys).
+ * Anything a copy carries (initdb's system identifier, the database's name, its content) is the
+ * same in a restored copy of a moved store; a lock held right now is not.
+ */
+export const MARK_TAKE = "select pg_catalog.pg_try_advisory_xact_lock($1::int4, $2::int4) as taken";
+
+/** The mark's statements wait for nothing longer than this; `MARK_TAKE` waits for nothing at all. */
+export const MARK_BOUND = "set local statement_timeout = '5s'";
+
+/**
+ * Whether that very lock is held, granted, in the database this second connection is in. Postgres
+ * shows a two-int4 advisory key with the first key in `classid`, the second in `objid` and
+ * `objsubid` 2; the keys are positive, so their `oid` reading is their value. `pg_locks` is
+ * readable by any login.
+ */
+export const MARK_SEEN = `select exists (
+  select 1 from pg_catalog.pg_locks l
+   where l.locktype = 'advisory' and l.objsubid = 2 and l.granted
+     and l.classid = $1::int8::oid and l.objid = $2::int8::oid
+     and l.database = (select d.oid from pg_catalog.pg_database d
+                        where d.datname = pg_catalog.current_database())) as seen`;
+
+/** How long either side may take to connect, and the second side to answer, before it counts as unreachable. */
+const MARK_WAIT_MS = 10_000;
+
+/** What the two databases showed: one database, two, or why it could not be asked. */
+export type SameDatabaseAnswer =
+  | { readonly kind: "same" }
+  | { readonly kind: "different" }
+  | { readonly kind: "unknown"; readonly why: string };
+
+/** A server's own error words (an SQLSTATE comes with them), never a driver's, which may hold an address. */
+function serverWords(error: unknown): string | undefined {
+  return error instanceof Error &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    /^[0-9A-Z]{5}$/.test(error.code)
+    ? error.message
+    : undefined;
+}
+
+/** Thrown inside the first side's transaction to roll it back, whatever the answer. */
+class Answered extends Error {
+  readonly answer: SameDatabaseAnswer;
+
+  constructor(answer: SameDatabaseAnswer) {
+    super("answered");
+    this.answer = answer;
+  }
+}
+
+/** `work`, or the reason it did not finish in `ms` (a stalled connection counts as unreachable). */
+async function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("no answer in time")), ms);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A key of the mark, from a number in [0, 1): positive, so `pg_locks` shows it as itself. */
+const markKey = (random: () => number) => 1 + Math.floor(random() * (2 ** 31 - 2));
+
+/**
+ * Whether two connection strings reach one live database, shown rather than read from their text
+ * (`sameDatabase` is only the fast path for "certainly the same"): the first takes `MARK_TAKE`
+ * inside a transaction (held through a transaction pooler too, unlike a session lock), the second
+ * looks for it (`MARK_SEEN`), and the first's transaction then rolls back on every path, so the
+ * mark writes nothing and is gone. Seen: one database. Not seen: two, a restored copy of the other
+ * included. Either side failing or not answering in time: unknown, with why, and a caller about to
+ * drop or name a store's tables refuses instead of guessing. Each side is a connection of its own
+ * (`max: 1`, lent to no one), so the transaction and its lock are one session.
+ */
+export async function askSameDatabase(
+  connect: SqlConnect,
+  random: () => number,
+  a: string,
+  b: string,
+): Promise<SameDatabaseAnswer> {
+  const keys = [markKey(random), markKey(random)];
+  const options = { max: 1, lend: false, connectTimeoutSeconds: MARK_WAIT_MS / 1000 } as const;
+  const unknown = (url: string, error: unknown): SameDatabaseAnswer => ({
+    kind: "unknown",
+    why: `${databaseLabel(url)} could not be asked (${serverWords(error) ?? "it could not be reached"})`,
+  });
+  const first = connect(a, options);
+  const second = connect(b, options);
+  try {
+    await first.transaction(async (query) => {
+      let taken: unknown;
+      try {
+        await query(MARK_BOUND);
+        taken = (await query(MARK_TAKE, keys))[0]?.["taken"];
+      } catch (error) {
+        throw new Answered(unknown(a, error));
+      }
+      if (taken !== true) {
+        throw new Answered({
+          kind: "unknown",
+          why: `${databaseLabel(a)} could not take its mark (an advisory lock); run it again`,
+        });
+      }
+      let seen: unknown;
+      try {
+        seen = (await within(MARK_WAIT_MS, second.query(MARK_SEEN, keys)))[0]?.["seen"];
+      } catch (error) {
+        throw new Answered(unknown(b, error));
+      }
+      throw new Answered({ kind: seen === true ? "same" : "different" });
+    });
+    // The work always throws: a transaction that commits is a bug, not an answer.
+    throw new Error("the mark's transaction ended without an answer");
+  } catch (error) {
+    if (error instanceof Answered) {
+      return error.answer;
+    }
+    return unknown(a, error);
+  } finally {
+    await Promise.allSettled([first.close(), second.close()]);
+  }
+}
+
 /** Whether two connection strings reach one database as one login (the user as the driver reads it). */
 function sameLogin(a: string, b: string, env: Env): boolean {
   return sameDatabase(a, b, env) && addressOf(a, env)?.user === addressOf(b, env)?.user;

@@ -5,7 +5,6 @@ import {
   EngineRefusal,
   type EngineTarget,
   type OpenConnector,
-  type Refusal,
 } from "@facetdb/core";
 import { createPostgresConnector } from "../capture/index.ts";
 import {
@@ -17,7 +16,6 @@ import {
   workerRole,
 } from "../install/index.ts";
 import { connectPostgres, quoteIdent, type SqlClient, type SqlConnect } from "../sql/index.ts";
-import { STORE_VERSION_TABLE } from "../store/index.ts";
 import { DOCTOR_CHECKS, doctorChecks } from "./doctor.ts";
 import { estimateTableRows, inspectDatabase, readTableRows } from "./inspect.ts";
 import { installPlan, prunePlan, refusedPlan, uninstallPlan, withLocks } from "./plans.ts";
@@ -66,14 +64,26 @@ import { adminUrlRefusal, subjectOf, workerUrlRefusal } from "./urls.ts";
  * | `leftInPlace` | keeps `side-table:<name>`, reason "see the note above" |
  * | `schemaUsageRevoked` | run removes `grant:facetdb_worker` of each schema |
  * | `projectKeptBy` empty, `sharedTablesDropped` false | run remove `marker:facetdb.projects` of the project, reason "nothing of it remains" |
- * | `queueFunctionsDropped` | run removes `function:facetdb.<name>` of the enqueue functions there, reason "no trigger uses them any more" |
+ * | `queueFunctionsGoing` | run removes `function:facetdb.<name>` of each enqueue function no
+ * trigger outside the run calls, reason "no longer called by any trigger" |
  * | `jobsTableDropped` | run remove `jobs-table:facetdb.jobs` (words: the jobs table and the marks) |
  * | `markerTablesDropped` | run remove `marker:facetdb.table_owners` |
- * | `sharedTablesDropped` | run removes `store-table:facetdb.<name>` of each shared table, reason "no project remains" (storeShared; else `marker:facetdb.projects`) |
- * | `logTablesDropped` | run removes of the two log tables, reason "now empty" (storeShared only) |
+ * | `sharedTablesDropped`, `storeTables`, `storeFunctions` | run removes
+ * `store-table:facetdb.<name>` of each sweep table found here, reason "no project, source,
+ * credential, API key, installed table or pending delivery is left"; `function:<signature>` of each
+ * store function found here, reason "the FacetDB store's own, dropped after its tables"; then
+ * `store-table:facetdb.projects` (storeShared) or `marker:facetdb.projects`, reason the same as the
+ * tables'. Without storeShared the tables found here are another store's: their reason begins "a
+ * FacetDB store other than the one DATABASE_URL names left them here, and" |
+ * | `logTablesDropped`, `logTablesHere` | run removes `log:facetdb.<name>` of the log tables found here, reason "now empty" (storeShared only) |
+ * | `logTablesHere` without storeShared | run keeps `log:facetdb.<name>`, `count` its rows, reason
+ * "uninstall deletes a decision log only in the store DATABASE_URL names, and these are another
+ * FacetDB store's (if no FacetDB store uses this database any more, drop them by hand: drop table
+ * …)" |
  * | `schemaDropped` | run remove `schema:facetdb`, reason "now empty" |
- * | `sharedTablesDropped` false: `projectKeptBy`, `otherTables`, `otherProjects`, `pendingDeliveries`, `pendingElsewhere`, `unfinishedCursors` | run keeps `store-table:facetdb.<name>` (storeShared; else `marker:facetdb.projects`), reason the words after "because" ("project P still has usage and worker heartbeats", "public.orders is still installed", "project proj_b remains", …) |
- * | `markerTablesDropped` with `queueTriggers` | run keeps `jobs-table:facetdb.jobs` and `function:facetdb.<name>`, reason "a trigger on <tables> still uses them" |
+ * | `sharedTablesDropped` false: `projectKeptBy`, `otherTables`, `otherProjects`, `pendingDeliveries`, `pendingElsewhere`, `unfinishedCursors` | run keeps `store-table:facetdb.<name>` of each sweep table found here and `facetdb.projects` (storeShared; else `marker:facetdb.projects` and the tables found here, theirs prefixed "a FacetDB store other than the one DATABASE_URL names left them here, and"), reason the words after "because" ("project P still has usage and worker heartbeats", "public.orders is still installed", "project proj_b remains", …) |
+ * | `markerTablesDropped` with `queueTriggers` | run keeps `jobs-table:facetdb.jobs` and `function:facetdb.<name>` of each enqueue function not in `queueFunctionsGoing`, reason "a trigger on <tables> still uses them" |
+ * | (anything in the `facetdb` schema FacetDB did not make, 291) | a note "left in place: <names>, in the facetdb schema but not made by this FacetDB …"; the schema is then never a remove |
  * | `markerTablesDropped` with `queuedElsewhere` | run keep `jobs-table:facetdb.jobs`, `count` queuedElsewhere, reason "it holds N queued jobs of other tables" |
  * | (the logins) | run keeps `login:facetdb_worker` and `login:facetdb_enqueue`, reason "uninstall never drops them: every project on the server may share them" |
  * | `UninstallResult.notes`, `pendingDeliveries`, `unfinishedCursors` alone | `notes` (the run's: `RunResult.notes`, `will delete` → `deleted`) |
@@ -126,22 +136,6 @@ const NOTHING: EnginePlan = {
 };
 
 const ROLE_EXISTS = "select 1 from pg_catalog.pg_roles where rolname = $1";
-
-/** A FacetDB store lives in this database: its version table, which a source-only install never makes. */
-const STORE_LEFT_HERE = `select to_regclass('facetdb.${STORE_VERSION_TABLE}') is not null as present`;
-
-/**
- * Why an uninstall with the store elsewhere stops at a store left in the source's database. The
- * fix holds when DATABASE_URL already names this database by another address (a Supabase pooler
- * host against the direct one): the CLI tells one database by host, port and name as written, so
- * the two are aligned, and until they are the uninstall stays refused rather than sweep a store it
- * cannot tell from another project's.
- */
-const STORE_LEFT_BEHIND: Refusal = {
-  code: "store-left-behind",
-  message: `this database still holds a FacetDB store (facetdb.${STORE_VERSION_TABLE} and the tables beside it) from when DATABASE_URL named it, and with the store now elsewhere this uninstall would drop those tables without naming them; nothing was changed`,
-  fix: "run facetdb uninstall with DATABASE_URL naming this database by the same host, port and database name as the source's connection string: it then removes the source's install and that store together, and names everything it drops. A pooler's host and the direct host (Supabase's) reach one database but read as two, so write both the same way; until they match, the uninstall stays refused rather than drop a store that may be another project's",
-};
 
 /** The table's single-column primary key as the catalog reports it to the worker login. */
 const PRIMARY_KEY_QUERY = `select a.attname as name, pg_catalog.format_type(a.atttypid, a.atttypmod) as type
@@ -275,15 +269,9 @@ export function createPostgresEngine(options: PostgresEngineOptions): DatabaseEn
         if (!draft.ok) {
           return refusedPlan("uninstall-refused", draft.reason);
         }
-        // With the store elsewhere the sweep is the source's, and it would drop a store an earlier
-        // DATABASE_URL left in this database without naming one table of it: refuse.
-        if (
-          !uninstallOptions.storeShared &&
-          draft.plan.sharedTablesDropped &&
-          (await query(STORE_LEFT_HERE))[0]?.["present"] === true
-        ) {
-          return { ok: false, refusal: STORE_LEFT_BEHIND };
-        }
+        // With the store elsewhere the sweep is still the source's: the tables a store left in this
+        // database go with it once nothing uses them (no project, source, credential, API key,
+        // owner row or pending delivery is left in them), each one named among the plan's removes.
         return { ok: true, plan: uninstallPlan(draft, uninstallOptions.storeShared) };
       });
     },

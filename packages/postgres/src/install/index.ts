@@ -51,6 +51,7 @@ export {
 } from "./sql.ts";
 export {
   draftUninstall,
+  LOG_TABLES,
   type LogOnlyPurge,
   type OtherSourceLog,
   type OtherTable,
@@ -58,8 +59,11 @@ export {
   type ProjectKeptBy,
   ranNote,
   type SourceLog,
+  SWEPT_FUNCTIONS,
+  SWEPT_TABLES,
   type TableName,
   type TableRemoval,
+  type TableRows,
   type UninstallDraft,
   type UninstallDraftOptions,
   type UninstallOptions,

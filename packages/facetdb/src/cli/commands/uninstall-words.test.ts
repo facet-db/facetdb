@@ -160,7 +160,7 @@ describe("the words of every engine's plan", () => {
       runRemoved([
         run("grant", "facetdb_worker", { of: "public" }),
         run("marker", "facetdb.projects", { of: "listings-app", reason: "nothing of it remains" }),
-        run("function", "facetdb.enqueue", { reason: "no trigger uses them any more" }),
+        run("function", "facetdb.enqueue", { reason: "no longer called by any trigger" }),
         run("jobs-table", "facetdb_jobs"),
         run("marker", "facetdb_table_owners"),
         run("store-table", "facetdb.usage", { reason: "no project remains" }),
@@ -181,9 +181,9 @@ describe("the words of every engine's plan", () => {
     ).toEqual([
       "the facetdb_worker login's usage of schema public",
       "project listings-app's entry in the FacetDB store (nothing of it remains)",
-      "the enqueue trigger functions (no trigger uses them any more)",
+      "the function facetdb.enqueue (no longer called by any trigger)",
       "the jobs table and the table-ownership marks (facetdb_jobs, facetdb_table_owners)",
-      "the shared FacetDB tables and the alert history in them (no project remains)",
+      "the FacetDB store tables (no project remains): facetdb.usage",
       "the project register facetdb.projects (no project is left in it)",
       "the column is_spam on orders",
       "the field facetdb on orders",
@@ -195,8 +195,68 @@ describe("the words of every engine's plan", () => {
       "the index facetdb_jobs_due",
       "the collection facetdb_meta",
       "Change Tracking on dbo.orders",
-      "the decision log tables, now empty",
+      "the decision log tables facetdb.decisions, now empty",
       "the facetdb schema, now empty",
+    ]);
+  });
+
+  it("names every store table and function the run drops, one phrase a kind and reason", () => {
+    const swept =
+      "no project, source, credential, API key, installed table or pending delivery is left";
+    const other = `a FacetDB store other than the one DATABASE_URL names left them here, and ${swept} in them`;
+    expect(
+      runRemoved([
+        run("function", "facetdb.enqueue", { reason: "no longer called by any trigger" }),
+        run("function", "facetdb.enqueue_keep", { reason: "no longer called by any trigger" }),
+        run("store-table", "facetdb.api_keys", { reason: swept }),
+        run("store-table", "facetdb.users", { reason: swept }),
+        run("function", "facetdb.reserve_usage(text, bigint)", {
+          reason: "the FacetDB store's own, dropped after its tables",
+        }),
+        run("store-table", "facetdb.projects", { reason: swept }),
+        // A source's resume rows are its table's words, never the run's.
+        { kind: "store-table", name: "facetdb.cursors", of: "listings", scope: "source", count: 1 },
+        run("log", "facetdb.decisions", { reason: "now empty" }),
+        run("log", "facetdb.question_set_versions", { reason: "now empty" }),
+      ]),
+    ).toEqual([
+      "the functions facetdb.enqueue and facetdb.enqueue_keep (no longer called by any trigger)",
+      "the function facetdb.reserve_usage(text, bigint) (the FacetDB store's own, dropped after its tables)",
+      `the FacetDB store tables (${swept}): facetdb.api_keys, facetdb.users and facetdb.projects`,
+      "the decision log tables facetdb.decisions and facetdb.question_set_versions, now empty",
+    ]);
+    // With the store elsewhere: another store's tables, and the source's own project register.
+    expect(
+      runRemoved([
+        run("store-table", "facetdb.api_keys", { reason: other }),
+        run("marker", "facetdb.projects", { reason: swept }),
+      ]),
+    ).toEqual([
+      `the FacetDB store tables (${other}): facetdb.api_keys`,
+      `the project register facetdb.projects (${swept})`,
+    ]);
+  });
+
+  it("says why the store's tables stay, and names another store's log with its rows", () => {
+    const why = "project p still has usage";
+    const drop =
+      "uninstall deletes a decision log only in the store DATABASE_URL names, and these are another FacetDB store's (if no FacetDB store uses this database any more, drop them by hand: drop table facetdb.decisions, facetdb.question_set_versions)";
+    expect(
+      runKept([
+        { kind: "store-table", name: "facetdb.api_keys", scope: "run", reason: why },
+        { kind: "store-table", name: "facetdb.users", scope: "run", reason: why },
+        { kind: "log", name: "facetdb.decisions", scope: "run", count: 1240, reason: drop },
+        {
+          kind: "log",
+          name: "facetdb.question_set_versions",
+          scope: "run",
+          count: 1,
+          reason: drop,
+        },
+      ]),
+    ).toEqual([
+      `the FacetDB store tables, because ${why}`,
+      `the decision log tables facetdb.decisions (1,240 rows) and facetdb.question_set_versions (1 row), because ${drop}`,
     ]);
   });
 

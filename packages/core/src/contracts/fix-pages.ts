@@ -139,15 +139,8 @@ export const FIX_CODES_BY_AREA = {
     "worker-login-created",
     "worker-password",
   ],
-  migrate: [
-    "migrate-refused",
-    "store-busy",
-    "store-left-behind",
-    "store-login",
-    "store-newer",
-    "store-not-current",
-  ],
-  uninstall: ["prune-refused", "several-names", "uninstall-refused"],
+  migrate: ["migrate-refused", "store-busy", "store-login", "store-newer", "store-not-current"],
+  uninstall: ["prune-refused", "several-names", "store-unknown", "uninstall-refused"],
   worker: [
     "connections",
     "missing-object",

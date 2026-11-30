@@ -20,7 +20,7 @@ import {
   WORKER_ROLE,
 } from "../install/index.ts";
 import { type SqlClient, scriptLocks } from "../sql/index.ts";
-import { STORE_TABLES, STORE_VERSION_TABLE, storeStepStatements } from "../store/index.ts";
+import { storeStepStatements } from "../store/index.ts";
 
 /**
  * Today's install, uninstall and prune, as the engine contract's plans: every statement as printed,
@@ -156,14 +156,19 @@ const VERSIONS = "facetdb.question_set_versions";
 /** Where a source's resume rows are: its backfills' places, and a stream's token. */
 const CURSORS = "facetdb.cursors";
 
+/** What the sweep checked before it drops the store's tables: the reason each one goes. */
+const NOTHING_LEFT =
+  "no project, source, credential, API key, installed table or pending delivery is left";
+
 /**
- * The store's shared tables, as the uninstall's sweep drops them once no project remains: every
- * store table but the decision log's two and the queue (the source's), with the version table.
+ * Whose the store's tables in the source's database are when DATABASE_URL names another: a store
+ * that lived here before it moved, one from before the store had its own door, or the same database
+ * under another address (a pooler's host); the sweep treats them alike.
  */
-const SHARED_TABLES: readonly string[] = [
-  ...STORE_TABLES.filter((name) => !["decisions", "question_set_versions", "jobs"].includes(name)),
-  STORE_VERSION_TABLE,
-].map((name) => `facetdb.${name}`);
+const OTHER_STORE = "a FacetDB store other than the one DATABASE_URL names left them here";
+
+/** Why the store's functions go: with its tables, after them in the sweep. */
+const STORE_FUNCTION_GONE = "the FacetDB store's own, dropped after its tables";
 
 /** Why the logins stay, in the words the CLI prints (`ROLES_KEPT`). */
 const LOGINS_KEPT = "uninstall never drops them: every project on the server may share them";
@@ -181,8 +186,11 @@ function inWords(items: readonly string[]): string {
     : `${items.slice(0, -1).join(", ")} and ${last}`;
 }
 
-/** Why the store's shared tables stay, one phrase per reason the forecast gives. */
-function sharedTablesReasons(plan: UninstallPlan): readonly string[] {
+/**
+ * Why the store's shared tables stay, one phrase per reason the forecast gives. With the store
+ * elsewhere a store's use is read from this database's own tables, and said so.
+ */
+function sharedTablesReasons(plan: UninstallPlan, storeShared: boolean): readonly string[] {
   const own: string[] = [];
   const store: string[] = [];
   for (const reason of plan.projectKeptBy) {
@@ -211,7 +219,11 @@ function sharedTablesReasons(plan: UninstallPlan): readonly string[] {
         own.push("records of an API or plugin source");
         break;
       case "store-in-use":
-        store.push("the FacetDB store still registers a source, a credential or an API key");
+        store.push(
+          storeShared
+            ? "the FacetDB store still registers a source, a credential or an API key"
+            : "this database's facetdb.sources, facetdb.credentials or facetdb.api_keys still holds a row",
+        );
         break;
       case "cursors":
         store.push(
@@ -271,13 +283,75 @@ function logTables(scope: EngineObject["scope"], reason: string): readonly KeptO
 }
 
 /**
- * The store's shared tables, going or staying for `reason`. With the store elsewhere they are not
- * in this database: what stands for them here is `facetdb.projects`, the marks' own table.
+ * What the sweep drops, each found in this database by the forecast from the very lists the sweep's
+ * statement drops (`SWEPT_TABLES`, `SWEPT_FUNCTIONS`), so a table or function a later migration
+ * adds is named without anyone adding it here: every store table here, then the store's functions,
+ * and `facetdb.projects` last, as the script drops it. With the store elsewhere the tables found
+ * are another store's, said so in their reason, and `facetdb.projects` is the source's project
+ * register (a marker).
  */
-function sharedTables(storeShared: boolean, reason: string): readonly KeptObject[] {
+function storeGoing(plan: UninstallPlan, storeShared: boolean): readonly EngineObject[] {
+  const reason = storeShared ? NOTHING_LEFT : `${OTHER_STORE}, and ${NOTHING_LEFT} in them`;
+  return [
+    ...plan.storeTables.map((name) => runObject("store-table", `facetdb.${name}`, { reason })),
+    ...plan.storeFunctions.map((signature) =>
+      runObject("function", signature, { reason: STORE_FUNCTION_GONE }),
+    ),
+    // Named only when it is there: a run reports every remove of its plan as removed.
+    ...(!plan.projectsTableHere
+      ? []
+      : storeShared
+        ? [runObject("store-table", PROJECTS, { reason })]
+        : [runObject("marker", PROJECTS, { reason: NOTHING_LEFT })]),
+  ];
+}
+
+/**
+ * The store's tables and functions found here, and the project register, staying for `why` (the
+ * sweep did not run): the functions with the tables' reason, as they stay with them.
+ */
+function storeStaying(
+  plan: UninstallPlan,
+  storeShared: boolean,
+  why: string,
+): readonly KeptObject[] {
+  const reason = storeShared ? why : `${OTHER_STORE}, and ${why}`;
+  const tables = [
+    ...plan.storeTables.map(
+      (name): KeptObject => ({
+        kind: "store-table",
+        name: `facetdb.${name}`,
+        scope: "run",
+        reason,
+      }),
+    ),
+    ...plan.storeFunctions.map(
+      (name): KeptObject => ({ kind: "function", name, scope: "run", reason }),
+    ),
+  ];
+  if (!plan.projectsTableHere) {
+    return tables;
+  }
   return storeShared
-    ? SHARED_TABLES.map((name) => ({ kind: "store-table", name, scope: "run", reason }))
-    : [{ kind: "marker", name: PROJECTS, scope: "run", reason }];
+    ? [...tables, { kind: "store-table", name: PROJECTS, scope: "run", reason }]
+    : [{ kind: "marker", name: PROJECTS, scope: "run", reason: why }, ...tables];
+}
+
+/**
+ * With the store elsewhere, the decision log's tables found in this database: another store's log,
+ * which no statement of the plan drops (only a purge does, and only in the store DATABASE_URL
+ * names), so they stay whatever the flags, each with its rows and how to remove them by hand.
+ */
+function otherStoreLog(plan: UninstallPlan): readonly KeptObject[] {
+  const names = plan.logTablesHere.map(({ name }) => `facetdb.${name}`);
+  const reason = `uninstall deletes a decision log only in the store DATABASE_URL names, and these are another FacetDB store's (if no FacetDB store uses this database any more, drop them by hand: drop table ${names.join(", ")})`;
+  return plan.logTablesHere.map(({ name, rows }) => ({
+    kind: "log",
+    name: `facetdb.${name}`,
+    scope: "run",
+    count: rows,
+    reason,
+  }));
 }
 
 /** What one table's script removes from it, and with `--purge` its source's log entries. */
@@ -323,25 +397,24 @@ function tableRemoves(plan: UninstallPlan, storeShared: boolean): readonly Engin
 }
 
 /** What the whole run removes, once nothing of it needs them; the run's last script drops them. */
-function runRemoves(
-  plan: UninstallPlan,
-  queueFunctions: readonly string[],
-  storeShared: boolean,
-): readonly EngineObject[] {
+function runRemoves(plan: UninstallPlan, storeShared: boolean): readonly EngineObject[] {
   return [
     ...plan.schemaUsageRevoked.map((schema) => runObject("grant", WORKER_ROLE, { of: schema })),
     ...(plan.projectKeptBy.length === 0 && !plan.sharedTablesDropped
       ? [runObject("marker", PROJECTS, { of: plan.projectId, reason: "nothing of it remains" })]
       : []),
-    ...(plan.queueFunctionsDropped
-      ? queueFunctions.map((name) =>
-          runObject("function", `facetdb.${name}`, { reason: "no trigger uses them any more" }),
-        )
-      : []),
+    // Each one no trigger outside the run calls, as the cleanup drops them one by one.
+    ...plan.queueFunctionsGoing.map((name) =>
+      runObject("function", `facetdb.${name}`, { reason: "no longer called by any trigger" }),
+    ),
     ...(plan.jobsTableDropped ? [runObject("jobs-table", JOBS)] : []),
     ...(plan.markerTablesDropped ? [runObject("marker", OWNERS)] : []),
-    ...(plan.sharedTablesDropped ? sharedTables(storeShared, "no project remains") : []),
-    ...(storeShared && plan.logTablesDropped ? logTables("run", "now empty") : []),
+    ...(plan.sharedTablesDropped ? storeGoing(plan, storeShared) : []),
+    ...(storeShared && plan.logTablesDropped
+      ? plan.logTablesHere.map(({ name }) =>
+          runObject("log", `facetdb.${name}`, { reason: "now empty" }),
+        )
+      : []),
     ...(plan.schemaDropped ? [runObject("schema", "facetdb", { reason: "now empty" })] : []),
   ];
 }
@@ -408,14 +481,17 @@ function runKeeps(
   return [
     ...(plan.sharedTablesDropped
       ? []
-      : sharedTables(storeShared, inWords(sharedTablesReasons(plan)))),
+      : storeStaying(plan, storeShared, inWords(sharedTablesReasons(plan, storeShared)))),
+    ...(storeShared ? [] : otherStoreLog(plan)),
     ...(queueKept
       ? [
           { ...runObject("jobs-table", JOBS), reason: triggers },
-          ...queueFunctions.map((name) => ({
-            ...runObject("function", `facetdb.${name}`),
-            reason: triggers,
-          })),
+          ...queueFunctions
+            .filter((name) => !plan.queueFunctionsGoing.includes(name))
+            .map((name) => ({
+              ...runObject("function", `facetdb.${name}`),
+              reason: triggers,
+            })),
         ]
       : []),
     ...(queuedKept
@@ -437,7 +513,9 @@ function runKeeps(
  * An uninstall's plan: the table's own removes and keeps (`scope: "source"`), then the run's
  * (`scope: "run"`), each in the order the CLI words them; the name typed back is the project's for
  * a table, the source's for a log-only purge. Without `storeShared` the log and the store's tables
- * are the CLI's store door's: no statement, object or note of theirs is here.
+ * are the CLI's store door's: no statement, object or note of theirs is here, but for the tables
+ * another store left in this database, which the source's own sweep drops and the plan names
+ * (`storeGoing`, `storeStaying`, `otherStoreLog`).
  */
 export function uninstallPlan(
   draft: Extract<UninstallDraft, { readonly ok: true }>,
@@ -447,7 +525,7 @@ export function uninstallPlan(
   return {
     statements: planStatements(draft.statements, storeShared),
     transactional: true,
-    removes: [...tableRemoves(plan, storeShared), ...runRemoves(plan, queueFunctions, storeShared)],
+    removes: [...tableRemoves(plan, storeShared), ...runRemoves(plan, storeShared)],
     keeps: [...tableKeeps(plan, storeShared), ...runKeeps(plan, queueFunctions, storeShared)],
     notes: draft.notes,
     confirm: { kind: plan.mode === "log-only" ? "source" : "project", name: plan.confirmName },

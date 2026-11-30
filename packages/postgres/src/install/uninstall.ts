@@ -3,6 +3,7 @@ import { SIDE_MARK, SIDE_TABLE_SCHEMA, sideViewName } from "../scan/index.ts";
 import {
   connectPostgres,
   JOBS_TABLE,
+  LOCK_TIMEOUT,
   quoteIdent,
   quoteLiteral,
   quoteTable,
@@ -143,6 +144,9 @@ export type PendingAction = {
   readonly count: number;
 };
 
+/** A table of the `facetdb` schema found in the database, by its bare name, and its rows. */
+export type TableRows = { readonly name: string; readonly rows: number };
+
 /** An installed table other than the one uninstalled, as `schema.table`, with its project. */
 export type OtherTable = {
   readonly name: string;
@@ -212,6 +216,22 @@ export type UninstallPlan = {
    * table, no store use and no pending delivery is left.
    */
   readonly sharedTablesDropped: boolean;
+  /**
+   * The sweep's tables (`SWEPT_TABLES`) in this database now, by bare name, in the order the sweep
+   * drops them: with `sharedTablesDropped` each one goes, whatever the store. No row count: the
+   * script deletes from some of them before the sweep (the purged registration, the project's
+   * heartbeats, a source's resume rows), so a count read now would not be the one dropped.
+   */
+  readonly storeTables: readonly string[];
+  /** The sweep's functions (`SWEPT_FUNCTIONS`) in this database now, by signature. */
+  readonly storeFunctions: readonly string[];
+  /** Whether `facetdb.projects` is in this database now: the plan names its drop only then. */
+  readonly projectsTableHere: boolean;
+  /**
+   * The decision log's tables in this database now, with their rows. With the store elsewhere they
+   * are a store's that DATABASE_URL does not name, and no statement of the plan drops them.
+   */
+  readonly logTablesHere: readonly TableRows[];
   /** Whether `facetdb.table_owners` is there and dropped: no installed table and no store use is left. */
   readonly markerTablesDropped: boolean;
   /**
@@ -219,8 +239,13 @@ export type UninstallPlan = {
    * other table's entry and no trigger anywhere calls a function that writes to it.
    */
   readonly jobsTableDropped: boolean;
-  /** Whether the enqueue trigger functions are there and go: no trigger outside this run calls them. */
+  /** Whether any enqueue trigger function goes (`queueFunctionsGoing` is not empty). */
   readonly queueFunctionsDropped: boolean;
+  /**
+   * The enqueue trigger functions that go, by name: each one no trigger outside this run calls,
+   * as the script's cleanup drops them one by one.
+   */
+  readonly queueFunctionsGoing: readonly string[];
   /** Queued jobs of tables outside this run; any keeps `facetdb.jobs`. */
   readonly queuedElsewhere: number;
   /**
@@ -290,10 +315,62 @@ begin
 
 const STORE_ABSENT = "not in_use";
 
-/** The store's tables that are not the decision log, one `drop` each (the log and its versions are the customer's). */
-const BOOKKEEPING_TABLES = STORE_TABLES.filter(
-  (name) => !["decisions", "question_set_versions", "jobs", "projects"].includes(name),
-);
+/** The decision log's two tables: never the sweep's; only a purge that leaves them empty drops them. */
+export const LOG_TABLES: readonly string[] = ["decisions", "question_set_versions"];
+
+/**
+ * The store's tables the sweep drops (`sharedTablesStatement`), in the order it drops them
+ * (`STORE_TABLES`' order, referencing before referenced): every store table but the decision log's
+ * two, which are the customer's, and the queue and the project register, which the source's
+ * database keeps and their own statements drop; then the version table. The sweep's drop loops over
+ * this list and the forecast reads the same list from the catalog (`presentTables`), so the plan
+ * names exactly the tables the statement drops, a table a later migration adds to `STORE_TABLES`
+ * included, whatever the store.
+ */
+export const SWEPT_TABLES: readonly string[] = [
+  ...STORE_TABLES.filter(
+    (name) => !LOG_TABLES.includes(name) && name !== "jobs" && name !== "projects",
+  ),
+  STORE_VERSION_TABLE,
+];
+
+/** The store's functions the sweep drops after its tables, by signature, as the forecast reads them. */
+export const SWEPT_FUNCTIONS: readonly string[] = STORE_FUNCTIONS;
+
+/**
+ * What a drop of the run-wide cleanup says when an object depends on what it drops (a customer's
+ * view on a store table, a foreign key to it): the `%`s are the object and Postgres's own detail,
+ * which names the dependent object.
+ */
+const DEPENDENT_REASON =
+  "% was not dropped, because another object depends on it (%): drop or change that object, then run facetdb uninstall again; nothing was changed";
+
+/**
+ * What such a drop says when it waited past the script's `lock_timeout`: the `%` is the object.
+ * Both end in "; nothing was changed", which is this script's own truth and which the CLI takes off
+ * when an earlier table of the run was already removed (`withoutNothingDone`).
+ */
+const LOCKED_REASON = `% was not dropped: another session held a lock on it for more than ${LOCK_TIMEOUT}, so run facetdb uninstall again once that session has finished; nothing was changed`;
+
+/**
+ * One drop of the run-wide cleanup, inside a `do` block that declares `v_blocked text`: an object
+ * that depends on what it drops, or a lock held past the script's `lock_timeout`, stops the whole
+ * script with `object_in_use` and words naming the object and what blocked it; the transaction
+ * rolls back whole, so nothing is left half-dropped. `statement` and `object` (an SQL text
+ * expression naming what is dropped) are this module's constants.
+ */
+function dropOrStop(statement: string, object: string): string {
+  return `begin
+      ${statement};
+    exception
+      when dependent_objects_still_exist then
+        get stacked diagnostics v_blocked = pg_exception_detail;
+        raise exception ${quoteLiteral(DEPENDENT_REASON)}, ${object}, replace(v_blocked, E'\\n', '; ')
+          using errcode = 'object_in_use';
+      when lock_not_available then
+        raise exception ${quoteLiteral(LOCKED_REASON)}, ${object} using errcode = 'object_in_use';
+    end`;
+}
 
 /** The project's own state in the store, by table and the column naming the project. */
 const PROJECT_STATE: readonly (readonly [table: string, column: string, kept: ProjectKeptBy])[] = [
@@ -437,11 +514,12 @@ end $$`,
 declare
   name text;
   f regprocedure;
+  v_blocked text;
 begin
   foreach name in array array['enqueue', 'enqueue_keep', 'enqueue_side'] loop
     f := to_regprocedure(format('%I.%I()', 'facetdb', name));
     if f is not null and not exists (select 1 from pg_catalog.pg_trigger t where t.tgfoid = f) then
-      execute format('drop function %s', f);
+      ${dropOrStop("execute format('drop function %s', f)", "f::text")};
     end if;
   end loop;
 end $$`,
@@ -512,9 +590,12 @@ end $$`,
 
 /**
  * The queue and the marker tables, once no installed table and no store is left to use them; the
- * store's other tables once no project remains and no webhook is still to be delivered. It serves
- * the source's database (the queue and the marks are there whatever the store): with the store
- * elsewhere its store branch finds nothing to drop.
+ * store's other tables (`SWEPT_TABLES`) and functions (`SWEPT_FUNCTIONS`) once no project remains
+ * and no webhook is still to be delivered. It serves the source's database (the queue and the marks
+ * are there whatever the store), so with the store elsewhere it still drops the tables a store that
+ * lived in this database left here (moved, or from before the store had its own door): the forecast
+ * reads which of them are here, and the plan names each one. Every drop is one of `dropOrStop`'s:
+ * what blocks one stops the whole script, in words that name it.
  */
 function sharedTablesStatement(): InstallStatement {
   return plain(
@@ -525,6 +606,7 @@ ${IN_USE_DECLARE}
     owned boolean := false;
     remaining boolean := false;
     pending boolean := false;
+    v_blocked text;
   begin
     if to_regclass('facetdb.table_owners') is not null then
       select exists (select 1 from facetdb.table_owners) into owned;
@@ -540,10 +622,10 @@ ${IN_USE_DECLARE}
               where p.pronamespace = to_regnamespace('facetdb')
                 and p.proname in ('enqueue', 'enqueue_keep', 'enqueue_side')
                 and not t.tgisinternal) then
-          drop table ${JOBS_TABLE};
+          ${dropOrStop(`drop table ${JOBS_TABLE}`, "'facetdb.jobs'")};
         end if;
       end if;
-      drop table if exists facetdb.table_owners;
+      ${dropOrStop("drop table if exists facetdb.table_owners", "'facetdb.table_owners'")};
       -- The store's other tables are shared by every project: they go only when no project remains
       -- (a polling-mode project has no table owner but keeps its usage, cursors and heartbeats), and
       -- never while a webhook is still to be delivered, whoever's it is.
@@ -554,9 +636,12 @@ ${IN_USE_DECLARE}
         select exists (select 1 from facetdb.webhook_outbox where ${PENDING_DELIVERY}) into pending;
       end if;
       if not remaining and not pending then
-        drop table if exists ${IN_USE_TABLES.map((name) => `facetdb.${quoteIdent(name)}`).join(", ")};
-        drop table if exists ${[...BOOKKEEPING_TABLES, STORE_VERSION_TABLE].map((name) => `facetdb.${quoteIdent(name)}`).join(", ")};
-        drop function if exists ${STORE_FUNCTIONS.join(", ")};
+        foreach t in array array[${SWEPT_TABLES.map(quoteLiteral).join(", ")}] loop
+          ${dropOrStop("execute format('drop table if exists facetdb.%I', t)", "format('facetdb.%I', t)")};
+        end loop;
+        foreach t in array array[${SWEPT_FUNCTIONS.map(quoteLiteral).join(", ")}] loop
+          ${dropOrStop("execute format('drop function if exists %s', t)", "t")};
+        end loop;
       end if;
     end if;
   end;
@@ -611,16 +696,20 @@ end $$`,
       "cleanup",
       `do $$
 ${IN_USE_DECLARE}
-  if to_regclass('facetdb.decisions') is not null then
-    if ${STORE_ABSENT} and not exists (select 1 from facetdb.decisions) then
-      drop table facetdb.decisions;
+  declare
+    v_blocked text;
+  begin
+    if to_regclass('facetdb.decisions') is not null then
+      if ${STORE_ABSENT} and not exists (select 1 from facetdb.decisions) then
+        ${dropOrStop("drop table facetdb.decisions", "'facetdb.decisions'")};
+      end if;
     end if;
-  end if;
-  if to_regclass('facetdb.question_set_versions') is not null then
-    if ${STORE_ABSENT} and not exists (select 1 from facetdb.question_set_versions) then
-      drop table facetdb.question_set_versions;
+    if to_regclass('facetdb.question_set_versions') is not null then
+      if ${STORE_ABSENT} and not exists (select 1 from facetdb.question_set_versions) then
+        ${dropOrStop("drop table facetdb.question_set_versions", "'facetdb.question_set_versions'")};
+      end if;
     end if;
-  end if;
+  end;
 end $$`,
       "store",
     ),
@@ -646,14 +735,19 @@ function projectsTableStatement(): InstallStatement {
   return plain(
     "cleanup",
     `do $$
+declare
+  v_blocked text;
 begin
-  if to_regclass('facetdb.projects') is not null
-     and not exists (select 1 from facetdb.projects)
-     and to_regclass('facetdb.table_owners') is null
-     and to_regclass('facetdb.sources') is null
-     and to_regclass('facetdb.credentials') is null
-     and to_regclass('facetdb.api_keys') is null then
-    drop table facetdb.projects;
+  -- Two ifs: a condition is planned whole, so a read of facetdb.projects beside its own
+  -- to_regclass fails when the table is gone (a log-only purge after an earlier sweep).
+  if to_regclass('facetdb.projects') is not null then
+    if not exists (select 1 from facetdb.projects)
+       and to_regclass('facetdb.table_owners') is null
+       and to_regclass('facetdb.sources') is null
+       and to_regclass('facetdb.credentials') is null
+       and to_regclass('facetdb.api_keys') is null then
+      ${dropOrStop("drop table facetdb.projects", "'facetdb.projects'")};
+    end if;
   end if;
 end $$`,
   );
@@ -1183,10 +1277,47 @@ type StoreForecast = Pick<
   | "markerTablesDropped"
   | "jobsTableDropped"
   | "queueFunctionsDropped"
+  | "queueFunctionsGoing"
   | "queuedElsewhere"
   | "queueTriggers"
   | "schemaDropped"
+  | "storeTables"
+  | "storeFunctions"
+  | "projectsTableHere"
+  | "logTablesHere"
 >;
+
+/**
+ * Which of the `facetdb` schema's tables named are in the database, in the order given. The names
+ * are this module's constants.
+ */
+async function presentTables(
+  query: SqlQuery,
+  names: readonly string[],
+): Promise<readonly string[]> {
+  const here: string[] = [];
+  for (const name of names) {
+    if (await relationPresent(query, `facetdb.${quoteIdent(name)}`)) {
+      here.push(name);
+    }
+  }
+  return here;
+}
+
+/** Which of the functions named by signature are in the database, in the order given. */
+async function presentFunctions(
+  query: SqlQuery,
+  signatures: readonly string[],
+): Promise<readonly string[]> {
+  const here: string[] = [];
+  for (const signature of signatures) {
+    const rows = await query("select to_regprocedure($1) is not null as present", [signature]);
+    if (flag(rows)) {
+      here.push(signature);
+    }
+  }
+  return here;
+}
 
 /** The tables, owner row or not, with a trigger calling a function that writes to the queue. */
 const QUEUE_TRIGGERS = `select distinct n.nspname as schema, c.relname as name
@@ -1198,6 +1329,19 @@ const QUEUE_TRIGGERS = `select distinct n.nspname as schema, c.relname as name
    and p.proname in ('enqueue', 'enqueue_keep', 'enqueue_side')
    and not t.tgisinternal
  order by 1, 2`;
+
+/**
+ * Each enqueue function there is, with each table whose trigger calls it (none: one row with a
+ * null schema and table), as the cleanup's own test reads it (`pg_trigger.tgfoid`).
+ */
+const QUEUE_FUNCTION_CALLERS = `select p.proname::text as name, n.nspname::text as schema, c.relname::text as table
+  from pg_catalog.pg_proc p
+  left join pg_catalog.pg_trigger t on t.tgfoid = p.oid
+  left join pg_catalog.pg_class c on c.oid = t.tgrelid
+  left join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+ where p.pronamespace = to_regnamespace('facetdb')
+   and p.proname in ('enqueue', 'enqueue_keep', 'enqueue_side')
+ order by 1, 2, 3`;
 
 const inRun = (run: readonly TableName[], schema: string, table: string) =>
   run.some((item) => item.schema === schema && item.table === table);
@@ -1238,6 +1382,11 @@ async function forecastStore(
     readonly purge: boolean;
     readonly purgedSourceId: string | undefined;
     readonly alsoUninstalling: readonly TableName[];
+    /**
+     * Whether the store is this database (`UninstallDraftOptions.store`): otherwise the plan holds
+     * no purge statement, so the log's tables found here stay, and keep the schema.
+     */
+    readonly store: boolean;
   },
 ): Promise<StoreForecast> {
   const project = target.projectId;
@@ -1329,11 +1478,18 @@ async function forecastStore(
   // The purge block drops each log table once no row of anyone's is left in it and no store uses it.
   const others = target.purgedSourceId === undefined ? "true" : "source_id <> $1";
   const othersParams = target.purgedSourceId === undefined ? [] : [target.purgedSourceId];
+  // With the store elsewhere the purge block is the store door's, never in this plan.
   const logTablesDropped =
+    target.store &&
     target.purge &&
     !inUse &&
     (await storeRows(query, "decisions", others, othersParams)) === 0 &&
     (await storeRows(query, "question_set_versions", others, othersParams)) === 0;
+  // Their rows as they are now: no statement before the sweep deletes from them but a purge's.
+  const logTablesHere: TableRows[] = [];
+  for (const name of await presentTables(query, LOG_TABLES)) {
+    logTablesHere.push({ name, rows: await storeRows(query, name, "true") });
+  }
   const sharedTablesDropped =
     !inUse &&
     otherTables.length === 0 &&
@@ -1348,28 +1504,38 @@ async function forecastStore(
     queuedElsewhere === 0 &&
     queueTriggers.length === 0 &&
     (await relationPresent(query, JOBS_TABLE));
-  const queueFunctionsDropped =
-    queueTriggers.length === 0 &&
-    flag(
-      await query(
-        `select exists (select 1 from pg_catalog.pg_proc
-                         where pronamespace = to_regnamespace('facetdb')
-                           and proname in ('enqueue', 'enqueue_keep', 'enqueue_side')) as present`,
+  // Each enqueue function goes once no trigger outside the run calls it, as the script's cleanup
+  // decides function by function: one that no trigger called at all goes even while another table's
+  // trigger keeps its siblings (none goes unnamed).
+  const callers = await query(QUEUE_FUNCTION_CALLERS);
+  const queueFunctionsGoing = [...new Set(callers.map((row) => String(row["name"])))].filter(
+    (name) =>
+      !callers.some(
+        (row) =>
+          String(row["name"]) === name &&
+          row["schema"] !== null &&
+          !inRun(run, String(row["schema"]), String(row["table"])),
       ),
-    );
+  );
   return {
     projectKeptBy: keptBy,
     sharedTablesDropped,
+    queueFunctionsGoing,
+    storeTables: await presentTables(query, SWEPT_TABLES),
+    storeFunctions: await presentFunctions(query, SWEPT_FUNCTIONS),
+    projectsTableHere: await relationPresent(query, "facetdb.projects"),
+    logTablesHere,
     logTablesDropped,
     markerTablesDropped,
     jobsTableDropped,
-    queueFunctionsDropped,
+    queueFunctionsDropped: queueFunctionsGoing.length > 0,
     queuedElsewhere,
     queueTriggers,
-    // The schema goes only empty: everything above gone, the trigger functions included.
+    // The schema goes only empty: everything above gone, the trigger functions included, and the
+    // log's tables (with the store elsewhere, only when there are none here: no statement drops them).
     schemaDropped:
       target.purge &&
-      logTablesDropped &&
+      (target.store ? logTablesDropped : logTablesHere.length === 0) &&
       sharedTablesDropped &&
       queueTriggers.length === 0 &&
       queuedElsewhere === 0,
@@ -1554,6 +1720,67 @@ async function orphanSideTable(
   };
 }
 
+/** Every table FacetDB makes in its schema by name, the side tables aside (their mark says so). */
+const FACETDB_TABLES: readonly string[] = [
+  ...SWEPT_TABLES,
+  ...LOG_TABLES,
+  "jobs",
+  "projects",
+  "table_owners",
+];
+
+/** Every function FacetDB makes in its schema, by signature as `oidvectortypes` writes it. */
+const FACETDB_FUNCTIONS: readonly string[] = [
+  ...SWEPT_FUNCTIONS,
+  "facetdb.enqueue()",
+  "facetdb.enqueue_keep()",
+  "facetdb.enqueue_side()",
+];
+
+/**
+ * What is in the `facetdb` schema that FacetDB does not make (a customer's own, or a newer
+ * FacetDB's): tables, views, sequences and types that go with no table, and functions. No statement
+ * drops them, so they keep the schema, and the plan names them. An index, an owned sequence or a
+ * table's row type goes with its table and is not listed.
+ */
+const FOREIGN_OBJECTS = `select n.nspname || '.' || c.relname as name
+  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+ where n.nspname = 'facetdb' and c.relkind in ('r', 'p', 'v', 'm', 'f', 'c', 'S')
+   and not exists (select 1 from pg_catalog.pg_depend d
+                    where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid
+                      and d.deptype in ('a', 'i'))
+   and not (c.relname = any ($1::text[]))
+   and coalesce(pg_catalog.obj_description(c.oid, 'pg_class'), '') <> $3
+union all
+select format('%s.%s(%s)', n.nspname, p.proname, pg_catalog.oidvectortypes(p.proargtypes))
+  from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+ where n.nspname = 'facetdb'
+   and not (format('%s.%s(%s)', n.nspname, p.proname, pg_catalog.oidvectortypes(p.proargtypes)) = any ($2::text[]))
+union all
+select n.nspname || '.' || t.typname
+  from pg_catalog.pg_type t join pg_catalog.pg_namespace n on n.oid = t.typnamespace
+ where n.nspname = 'facetdb' and t.typtype in ('e', 'd', 'r', 'm')
+   and not exists (select 1 from pg_catalog.pg_depend d
+                    where d.classid = 'pg_catalog.pg_type'::regclass and d.objid = t.oid
+                      and d.deptype = 'i')
+ order by 1`;
+
+/** The objects of `FOREIGN_OBJECTS`, by name, and the note that says they stay, or none. */
+async function foreignObjects(
+  query: SqlQuery,
+): Promise<{ readonly names: readonly string[]; readonly note: string | undefined }> {
+  const names = (await query(FOREIGN_OBJECTS, [FACETDB_TABLES, FACETDB_FUNCTIONS, SIDE_MARK])).map(
+    (row) => String(row["name"]),
+  );
+  return {
+    names,
+    note:
+      names.length === 0
+        ? undefined
+        : `left in place: ${names.join(", ")}, in the facetdb schema but not made by this FacetDB (yours, or a newer FacetDB's); uninstall drops only what it made, so the facetdb schema stays with ${names.length === 1 ? "it" : "them"}.`,
+  };
+}
+
 /**
  * SQLSTATEs of a script that lost to a concurrent command: `deadlock_detected` (40P01) and
  * `lock_not_available` (55P03, the script's `lock_timeout`). The transaction rolled back whole.
@@ -1680,7 +1907,9 @@ async function draftLogOnlyPurge(
     purge: true,
     purgedSourceId: log.sourceId,
     alsoUninstalling: options.alsoUninstalling,
+    store: options.store,
   });
+  const foreign = await foreignObjects(query);
   const plan: UninstallPlan = {
     mode: "log-only",
     schema,
@@ -1692,6 +1921,8 @@ async function draftLogOnlyPurge(
     purge: true,
     log,
     ...forecast,
+    // What FacetDB did not make keeps the schema: no statement drops it.
+    schemaDropped: forecast.schemaDropped && foreign.names.length === 0,
     resumeRows: options.store ? await readResumeRows(query, log.sourceId) : [],
     logOnlyPurge: undefined,
     otherSourceLogs: [],
@@ -1708,6 +1939,7 @@ async function draftLogOnlyPurge(
       ...(options.store ? [purgeNote(log)] : []),
       ...(pending === undefined ? [] : [pending]),
       ...(cursor === undefined ? [] : [cursor]),
+      ...(foreign.note === undefined ? [] : [foreign.note]),
     ],
     confirm: { id: log.sourceId, name: given },
     mismatch: `the name typed is not the source's name (${given}); nothing was changed. Type the source name exactly to purge its decision log.`,
@@ -1761,6 +1993,7 @@ export async function draftUninstall(
     purge,
     purgedSourceId,
     alsoUninstalling: options.alsoUninstalling,
+    store: options.store,
   });
   const later: LogOnlyPurge | undefined =
     !purge &&
@@ -1775,6 +2008,7 @@ export async function draftUninstall(
       : await otherSourceLogs(query, installed.project.id, purgedSourceId);
   const orphan = await orphanSideTable(query, installed);
   const removal = await tableRemoval(query, installed, workerRole(options.roleSuffix));
+  const foreign = await foreignObjects(query);
   // The schemas whose usage the run takes from the worker: each run table's, once no table outside
   // the run is left in it (the last script in that schema revokes it); a polled table keeps it as
   // an installed one does.
@@ -1800,8 +2034,9 @@ export async function draftUninstall(
     log,
     ...forecast,
     resumeRows: options.store ? await readResumeRows(query, resumeOf) : [],
-    // An orphan side table left in place keeps the schema from being empty.
-    schemaDropped: forecast.schemaDropped && orphan === undefined,
+    // An orphan side table left in place keeps the schema from being empty, and so does anything
+    // in it FacetDB did not make.
+    schemaDropped: forecast.schemaDropped && orphan === undefined && foreign.names.length === 0,
     logOnlyPurge: later,
     otherSourceLogs: others,
     leftInPlace: orphan === undefined ? [] : [orphan.name],
@@ -1820,6 +2055,7 @@ export async function draftUninstall(
       ...(pending === undefined ? [] : [pending]),
       ...(cursor === undefined ? [] : [cursor]),
       ...(orphan === undefined ? [] : [orphan.note]),
+      ...(foreign.note === undefined ? [] : [foreign.note]),
     ],
     confirm: installed.project,
     mismatch: `the name typed is not the project's name (${installed.project.name}); nothing was changed. Type the project name exactly to uninstall.`,

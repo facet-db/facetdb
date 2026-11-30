@@ -159,7 +159,12 @@ const RELATION_GONE = "select to_regclass($1) is null as gone";
 async function gone(query: SqlQuery, object: EngineObject): Promise<boolean> {
   switch (object.kind) {
     case "function":
-      return flag(await query("select to_regprocedure($1) is null as gone", [`${object.name}()`]));
+      // The enqueue functions are named bare (they take no argument), the store's by signature.
+      return flag(
+        await query("select to_regprocedure($1) is null as gone", [
+          object.name.includes("(") ? object.name : `${object.name}()`,
+        ]),
+      );
     case "schema":
       return flag(await query("select to_regnamespace($1) is null as gone", [object.name]));
     case "grant":
@@ -182,17 +187,22 @@ async function gone(query: SqlQuery, object: EngineObject): Promise<boolean> {
 }
 
 /**
- * Whether this run was its uninstall's last: every run-scoped object of the plan is gone, because
- * nothing needs it any more. The first table's run of a multi-table uninstall finds the second
- * still needing them, so it reports its own objects only.
+ * What this run removed: its table's own objects, and each run-scoped object of the plan that is
+ * gone now (the plan names only what was there when it was read). The last run of a multi-table
+ * uninstall finds every one gone; an earlier one reports those it took itself (an enqueue function
+ * no trigger called any more), so no object goes unreported.
  */
-async function lastOfRun(query: SqlQuery, removes: readonly EngineObject[]): Promise<boolean> {
+async function removedByRun(
+  query: SqlQuery,
+  removes: readonly EngineObject[],
+): Promise<readonly EngineObject[]> {
+  const removed: EngineObject[] = [];
   for (const object of removes) {
-    if (object.scope === "run" && !(await gone(query, object))) {
-      return false;
+    if (object.scope === "source" || (await gone(query, object))) {
+      removed.push(object);
     }
   }
-  return true;
+  return removed;
 }
 
 export async function runPlan(
@@ -217,7 +227,7 @@ export async function runPlan(
   const done: PlanStatement[] = [];
   let at = 0;
   let client: SqlClient | undefined;
-  const work = async (query: SqlQuery): Promise<boolean> => {
+  const work = async (query: SqlQuery): Promise<readonly EngineObject[]> => {
     for (const [index, statement] of plan.statements.entries()) {
       at = index;
       if (statement.secret === true) {
@@ -244,17 +254,13 @@ export async function runPlan(
     // Every statement ran: a failure from here (the reading below, or the commit) is after the
     // last one, at the statement count, never blamed on the last statement.
     at = plan.statements.length;
-    return lastOfRun(query, plan.removes);
+    return removedByRun(query, plan.removes);
   };
   try {
     client = connect(url);
     const { query } = client;
-    const last = plan.transactional ? await client.transaction(work) : await work(query);
-    return {
-      ran: plan.statements,
-      removed: last ? plan.removes : plan.removes.filter((object) => object.scope === "source"),
-      notes: plan.notes.map(ranNote),
-    };
+    const removed = plan.transactional ? await client.transaction(work) : await work(query);
+    return { ran: plan.statements, removed, notes: plan.notes.map(ranNote) };
   } catch (error) {
     // A transaction rolls back whole; without one, what ran before the stop stays. Nothing links
     // an object to a statement, so a stopped run reports none removed.

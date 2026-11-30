@@ -52,12 +52,11 @@ const LOGINS: readonly KeptObject[] = ["facetdb_worker", "facetdb_enqueue"].map(
   scope: "run",
   reason: "uninstall never drops them: every project on the server may share them",
 }));
-/** The store's shared tables, as the sweep drops them (written out, not computed). */
-const SHARED = [
+/** The store's tables, in the order the sweep drops them (written out, not computed). */
+const SWEPT = [
   "api_keys",
   "credentials",
   "sources",
-  "projects",
   "question_sets_in_force",
   "records",
   "usage",
@@ -76,8 +75,34 @@ const SHARED = [
   "store_migrations",
 ].map((name) => `facetdb.${name}`);
 
-const shared_ = (reason: string): readonly EngineObject[] =>
-  SHARED.map((name) => ({ kind: "store-table", name, scope: "run", reason }));
+/** What the sweep checked, as the reason each of the store's tables goes. */
+const NOTHING_LEFT =
+  "no project, source, credential, API key, installed table or pending delivery is left";
+
+/** The store's tables, function and project register as the sweep drops them, each named. */
+const sweep = (): readonly EngineObject[] => [
+  ...SWEPT.map((name) => run("store-table", name, { reason: NOTHING_LEFT })),
+  run("function", "facetdb.reserve_usage(text, text, bigint, bigint, bigint, bigint)", {
+    reason: "the FacetDB store's own, dropped after its tables",
+  }),
+  run("store-table", "facetdb.projects", { reason: NOTHING_LEFT }),
+];
+
+/** A keep of the store's: one of its tables, or its function. */
+const storeKept = (object: EngineObject) =>
+  object.kind === "store-table" || object.name.startsWith("facetdb.reserve_usage(");
+
+/** The store's tables, its function and the project register, staying for `reason`. */
+const shared_ = (reason: string): readonly EngineObject[] => [
+  ...SWEPT.map((name): EngineObject => ({ kind: "store-table", name, scope: "run", reason })),
+  {
+    kind: "function",
+    name: "facetdb.reserve_usage(text, text, bigint, bigint, bigint, bigint)",
+    scope: "run",
+    reason,
+  },
+  { kind: "store-table", name: "facetdb.projects", scope: "run", reason },
+];
 
 /** Without `--purge` and no log of the source's: "the decision log tables (only --purge deletes a log)". */
 const LOG_TABLES_KEPT: readonly KeptObject[] = [
@@ -180,7 +205,7 @@ const run = (kind: EngineObject["kind"], name: string, more: Partial<EngineObjec
   ({ kind, name, scope: "run", ...more }) as EngineObject;
 
 const FUNCTIONS = ["facetdb.enqueue", "facetdb.enqueue_keep"].map((name) =>
-  run("function", name, { reason: "no trigger uses them any more" }),
+  run("function", name, { reason: "no longer called by any trigger" }),
 );
 
 describe("planUninstall, as the old plan read it", () => {
@@ -197,7 +222,7 @@ describe("planUninstall, as the old plan read it", () => {
       ...FUNCTIONS,
       run("jobs-table", "facetdb.jobs"),
       run("marker", "facetdb.table_owners"),
-      ...shared_("no project remains"),
+      ...sweep(),
     ]);
     expect(plan.keeps).toEqual([...LOG_TABLES_KEPT, ...LOGINS]);
 
@@ -233,7 +258,7 @@ describe("planUninstall, as the old plan read it", () => {
       ...FUNCTIONS,
       run("jobs-table", "facetdb.jobs"),
       run("marker", "facetdb.table_owners"),
-      ...shared_("no project remains"),
+      ...sweep(),
       run("log", "facetdb.decisions", { reason: "now empty" }),
       run("log", "facetdb.question_set_versions", { reason: "now empty" }),
       run("schema", "facetdb", { reason: "now empty" }),
@@ -269,6 +294,8 @@ describe("planUninstall, as the old plan read it", () => {
     expect(plan.removes).toEqual([
       ...tableObjects("listings", old.tableRemoval?.columns ?? []),
       run("marker", "facetdb.projects", { of: project.id, reason: "nothing of it remains" }),
+      // No trigger calls it (orders' calls facetdb.enqueue): the cleanup drops it, named.
+      run("function", "facetdb.enqueue_keep", { reason: "no longer called by any trigger" }),
       run("log", "facetdb.decisions", { reason: "now empty" }),
       run("log", "facetdb.question_set_versions", { reason: "now empty" }),
     ]);
@@ -348,16 +375,20 @@ describe("a run of several uninstalls: each table's objects with it, the run's o
       ...FUNCTIONS,
       run("jobs-table", "facetdb.jobs"),
       run("marker", "facetdb.table_owners"),
-      ...shared_("no project remains"),
+      ...sweep(),
     ];
     expect(scoped(first.plan, "run")).toEqual(theRun);
     expect(scoped(second.plan, "run")).toEqual(theRun);
     expect(first.plan.keeps).toEqual([...LOG_TABLES_KEPT, ...LOGINS]);
 
-    // The first table's run leaves the run's objects to the second, whose run removes them.
+    // The first table's run leaves the run's objects to the second, whose run removes them; but for
+    // the function no trigger called, which it took and says so.
     expect(await engine.run(target(), first.plan, ADMIN, shared)).toEqual({
       ran: first.plan.statements,
-      removed: scoped(first.plan, "source"),
+      removed: [
+        ...scoped(first.plan, "source"),
+        run("function", "facetdb.enqueue_keep", { reason: "no longer called by any trigger" }),
+      ],
       notes: [],
     });
     expect(await present("facetdb.jobs")).toBe(true);
@@ -393,7 +424,7 @@ describe("what an uninstall keeps while it is in use", () => {
     ]);
     const { old, plan } = await plans();
     expect(old).toMatchObject({ pendingDeliveries: 2, projectKeptBy: ["pending-deliveries"] });
-    expect(plan.keeps.filter((object) => object.kind === "store-table")).toEqual(
+    expect(plan.keeps.filter(storeKept)).toEqual(
       shared_("project proj_listings still has 2 pending webhook deliveries"),
     );
     expect(plan.notes).toContain(
@@ -406,7 +437,7 @@ describe("what an uninstall keeps while it is in use", () => {
     await install();
     await q(`insert into facetdb.cursors (run, cursor, done) values ('v1', 'c-17', false)`);
     const cursor = await plans();
-    expect(cursor.plan.keeps.filter((object) => object.kind === "store-table")).toEqual(
+    expect(cursor.plan.keeps.filter(storeKept)).toEqual(
       shared_(
         "a backfill cursor that names no source is unfinished (run v1; no backfill resumes it, so it stays until it is deleted)",
       ),
@@ -419,7 +450,7 @@ describe("what an uninstall keeps while it is in use", () => {
     );
     await q(`insert into facetdb.heartbeats (project, at) values ('${project.id}', 1)`);
     const usage = await plans();
-    expect(usage.plan.keeps.filter((object) => object.kind === "store-table")).toEqual(
+    expect(usage.plan.keeps.filter(storeKept)).toEqual(
       shared_(
         "project proj_listings still has usage and worker heartbeats and a backfill cursor that names no source is unfinished (run v1; no backfill resumes it, so it stays until it is deleted)",
       ),
@@ -437,7 +468,7 @@ describe("what an uninstall keeps while it is in use", () => {
       // The source's own rows, not the run's: a run of several sources deletes each one's.
       { kind: "store-table", name: "facetdb.cursors", of: SOURCE_ID, scope: "source", count: 2 },
       // And with nothing else left, the sweep: the rows never kept the shared tables.
-      ...shared_("no project remains"),
+      ...sweep().filter((object) => object.kind === "store-table"),
     ]);
     expect(plan.notes).toEqual([]);
     const deletes = plan.statements.filter((statement) =>
@@ -446,8 +477,7 @@ describe("what an uninstall keeps while it is in use", () => {
     expect(deletes.map((statement) => [statement.database, statement.purpose])).toEqual([
       ["store", "data"],
     ]);
-    // Another project keeps the shared tables (and lets a plan made as if the store were elsewhere
-    // pass its store-left-behind refusal).
+    // Another project keeps the shared tables, so the rows are there for the run below to delete.
     await q(`insert into facetdb.projects (id, name) values ('proj_b', 'B')`);
     // With the store elsewhere the store door deletes them: no statement and no word of them here.
     const separatePlan = planOf(
@@ -484,15 +514,26 @@ describe("what an uninstall keeps while it is in use", () => {
     expect(plan.removes.filter((object) => object.scope === "run")).toEqual(
       expect.arrayContaining([run("marker", "facetdb.table_owners")]),
     );
-    expect(plan.removes.some((object) => object.kind === "function")).toBe(false);
+    // The function orders' trigger calls stays; the one no trigger calls goes, named (this test
+    // pinned it as kept while the script dropped it).
+    expect(plan.removes.filter((object) => object.kind === "function")).toEqual([
+      run("function", "facetdb.enqueue_keep", { reason: "no longer called by any trigger" }),
+    ]);
     const reason = "a trigger on public.orders still uses them";
     expect(plan.keeps).toEqual(
       expect.arrayContaining([
         { ...run("jobs-table", "facetdb.jobs"), reason },
         { ...run("function", "facetdb.enqueue"), reason },
-        { ...run("function", "facetdb.enqueue_keep"), reason },
       ]),
     );
+    expect(plan.keeps.some((object) => object.name === "facetdb.enqueue_keep")).toBe(false);
+    const result = await engine.run(target(), plan, ADMIN, shared);
+    expect(result.stopped).toBeUndefined();
+    expect(
+      await q(
+        `select to_regprocedure('facetdb.enqueue()') is not null as enqueue, to_regprocedure('facetdb.enqueue_keep()') is null as keep_gone`,
+      ),
+    ).toEqual([{ enqueue: true, keep_gone: true }]);
   });
 
   it("queued jobs of a table outside the run keep the queue, with their count", async () => {

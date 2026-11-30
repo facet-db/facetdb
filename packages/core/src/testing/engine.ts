@@ -3,6 +3,7 @@ import {
   type DatabaseEngine,
   type DoctorCheck,
   type EngineDeps,
+  type EngineObject,
   type EnginePlan,
   EngineRefusal,
   type EngineTarget,
@@ -415,10 +416,13 @@ export class FakeEngine implements DatabaseEngine {
     }
     if (result.ok && !deps.storeShared) {
       const { statements, removes, keeps } = result.plan;
-      const store = (kind: string) => kind === "log" || kind === "store-table";
+      // A source's log entries and resume rows are the store door's; a run-scoped store table or
+      // log table is one a store left in the source's database, which its own plan names.
+      const store = (object: EngineObject) =>
+        (object.kind === "log" || object.kind === "store-table") && object.scope === "source";
       if (
         statements.some((statement) => statement.database === "store") ||
-        [...removes, ...keeps].some((object) => store(object.kind))
+        [...removes, ...keeps].some(store)
       ) {
         throw new Error(
           `the fake engine's ${operation} fixture plans the store, which no engine does unless storeShared`,
