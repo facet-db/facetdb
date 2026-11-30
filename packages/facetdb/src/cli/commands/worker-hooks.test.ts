@@ -411,11 +411,12 @@ describe("the worker takes a plugin source's webhook (worker-hooks)", () => {
     expect((await running).code).toBe(0);
   });
 
-  it("@timing says a plugin's failure in FacetDB's words, its own never, and answers 500", async () => {
+  it("@timing says a plugin's failure with its own words, its secret hidden, and answers 500 with none of them", async () => {
     const { stop, running } = await started();
 
     const answer = await deliver(JSON.stringify({ changed: ["k1"], explode: true }));
     expect(answer).toMatchObject({ status: 500, json: { error: { code: "hook_failed" } } });
+    // The sender of a webhook is told nothing of why: the words are the operator's alone.
     expect(JSON.stringify(answer.json)).not.toContain("blew up");
     expect(await jobCount()).toBe(0);
 
@@ -423,10 +424,9 @@ describe("the worker takes a plugin source's webhook (worker-hooks)", () => {
     const result = await running;
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain(
-      "issues: a webhook delivery was not taken in: the plugin @facetdb/tracker (source issues of issues) failed in receive (its own words are not shown, as they could quote a secret it was handed)",
+      "issues: a webhook delivery was not taken in: the plugin @facetdb/tracker (source issues of issues) failed in receive (Error: receive blew up holding [hidden])",
     );
     for (const output of [result.stdout, result.stderr]) {
-      expect(output).not.toContain("blew up");
       expect(output).not.toContain(HOOK_SECRET);
     }
   });

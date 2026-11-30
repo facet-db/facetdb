@@ -137,6 +137,7 @@ function adapterOf(
     cursors: store.cursors,
     cursorRun: `plugin-source:${ID}`,
     note: () => undefined,
+    hide: { hide: (text) => text, reach: () => 0 },
   });
   adapters.push(made);
   return made;

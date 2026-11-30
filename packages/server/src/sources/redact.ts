@@ -131,16 +131,136 @@ export function secretValueParts(value: string): readonly SecretPart[] {
 
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** `text` with every part hidden, the longest first so a part inside another goes with it. */
+/** A short part where it stands as a word of its own: every place (`g`), or whether it does at all. */
+const asWord = (text: string, flags: "g" | "" = "g") =>
+  new RegExp(`(?<![A-Za-z0-9_.%-])${escaped(text)}(?![A-Za-z0-9_%-]|://)`, flags);
+
+/** `text` URL-encoded, or undefined for text no URL can hold (a lone surrogate). */
+function uriEncoded(text: string): string | undefined {
+  try {
+    return encodeURIComponent(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The forms a part takes in words a client, a service or a plugin writes: as written; inside a JSON
+ * string (escaped as `JSON.stringify` escapes, with `\/` as some encoders write it, and with every
+ * character past ASCII as a `\u` escape); URL-encoded, with upper- and lower-case escapes, as a
+ * form encodes it, and encoded twice. Base64 is read differently, by `hideSecrets` itself: a
+ * secret's encoding inside a longer text depends on where in it the secret starts.
+ */
+function formsOf(text: string): readonly string[] {
+  const json = JSON.stringify(text).slice(1, -1);
+  const encoded = uriEncoded(text);
+  const forms = [
+    text,
+    json,
+    json.replaceAll("/", "\\/"),
+    // Past ASCII: `JSON.stringify` already escaped every control character into ASCII.
+    json.replace(/[^ -~]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`),
+  ];
+  if (encoded !== undefined) {
+    forms.push(
+      encoded,
+      encoded.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase()),
+      new URLSearchParams([["", text]]).toString().slice(1),
+      encodeURIComponent(encoded),
+    );
+  }
+  return [...new Set(forms)];
+}
+
+/**
+ * A run of text a base64 or base64url encoding can be part of: four characters or more of either
+ * alphabet, with its padding. An error quotes an encoded secret in a Basic header (`user:token`
+ * encoded), a token's JSON, a JWT's segment or an address's path segment; each is such a run.
+ */
+const ENCODED_RUN = /[A-Za-z0-9+/_-]{4,}={0,2}/g;
+
+/** How many characters of a run a short part's reading decodes from each place it may begin. */
+const SHORT_READING = 64;
+
+/**
+ * The base64 a secret's bytes are written as wherever they stand in a longer encoding: the encoding
+ * of their whole groups of three from each of the three places a group may begin, in both
+ * alphabets. Any base64 of a text holding the secret holds one of these whole, whatever came
+ * before it or follows it; the characters at its two ends that mix the secret with its neighbours
+ * go with the run that holds it.
+ */
+function encodedCores(text: string): readonly string[] {
+  const bytes = Buffer.from(text, "utf8");
+  const cores: string[] = [];
+  for (const skip of [0, 1, 2]) {
+    const whole = Math.floor((bytes.length - skip) / 3) * 3;
+    if (whole >= 3) {
+      const core = bytes.subarray(skip, skip + whole).toString("base64");
+      cores.push(core, core.replaceAll("+", "-").replaceAll("/", "_"));
+    }
+  }
+  return cores;
+}
+
+/** Decoded text a reader could take for words: no control character and nothing undecodable. */
+function readable(view: string): boolean {
+  return !view.includes(UNDECODABLE) && !/\p{Cc}/u.test(view.replace(/[\t\n\r]/g, ""));
+}
+
+/** What a UTF-8 decoding leaves where a byte is not text: U+FFFD. */
+const UNDECODABLE = String.fromCodePoint(0xfffd);
+
+/**
+ * Whether a run decodes to text that holds a short part as a word of its own: the run read as
+ * base64 from its first four characters and from after each `/`, `+`, `-` or `_` in it (where an
+ * encoding inside an address's path or a key begins), `SHORT_READING` characters at a time; only
+ * a reading that is readable text counts, so a run that is an ordinary word is never taken for one.
+ */
+function encodesShort(run: string, shorts: readonly RegExp[]): boolean {
+  const starts = new Set([0, 1, 2, 3]);
+  for (let at = 0; at < run.length; at += 1) {
+    if ("/+-_".includes(run.charAt(at))) {
+      starts.add(at + 1);
+    }
+  }
+  for (const start of starts) {
+    if (run.length - start < 2) {
+      continue;
+    }
+    const view = Buffer.from(run.slice(start, start + SHORT_READING), "base64").toString("utf8");
+    if (readable(view) && shorts.some((pattern) => pattern.test(view))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * `text` with every part hidden, in every form `formsOf` gives, the longest first so a part inside
+ * another goes with it. First, each base64 run that encodes a part is hidden whole: a long part
+ * where any run holds one of its `encodedCores`, a short one where a reading of the run holds it as
+ * a word of its own. Each form of a part hidden only as a word of its own (a short secret, a user,
+ * a host) is hidden only as one too; a form two parts give hides as the wider asks.
+ */
 export function hideSecrets(text: string, parts: readonly SecretPart[]): string {
-  let hidden = text;
+  const widest = new Map<string, boolean>();
   for (const part of parts) {
-    hidden = part.bounded
-      ? hidden.replace(
-          new RegExp(`(?<![A-Za-z0-9_.%-])${escaped(part.text)}(?![A-Za-z0-9_%-]|://)`, "g"),
-          HIDDEN,
-        )
-      : hidden.replaceAll(part.text, HIDDEN);
+    for (const form of formsOf(part.text)) {
+      widest.set(form, (widest.get(form) ?? true) && part.bounded);
+    }
+  }
+  const forms = [...widest]
+    .map(([form, bounded]) => ({ text: form, bounded }))
+    .sort((a, b) => b.text.length - a.text.length);
+  const cores = parts.filter((part) => !part.bounded).flatMap((part) => encodedCores(part.text));
+  const shorts = parts.filter((part) => part.bounded).map((part) => asWord(part.text, ""));
+  let hidden = text.replace(ENCODED_RUN, (run) =>
+    cores.some((core) => run.includes(core)) || encodesShort(run, shorts) ? HIDDEN : run,
+  );
+  for (const form of forms) {
+    hidden = form.bounded
+      ? hidden.replace(asWord(form.text), HIDDEN)
+      : hidden.replaceAll(form.text, HIDDEN);
   }
   return hidden;
 }

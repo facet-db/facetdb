@@ -203,6 +203,12 @@ async function world(actions: readonly ActionCall[] = EXAMPLE): Promise<World> {
     cursors: { load: () => Promise.resolve(undefined), save: () => Promise.resolve() },
     cursorRun: "plugin-source:test",
     note: noLine,
+    // The worker's hide, as far as these tests need it: the plugin's own secrets.
+    hide: {
+      hide: (text: string, secrets: Readonly<Record<string, string>>) =>
+        Object.values(secrets).reduce((said, secret) => said.replaceAll(secret, "[hidden]"), text),
+      reach: () => 64,
+    },
   };
   const adapter = createPluginSourceConnector(deps);
   return { gh, plugin, host, config, hosted, issues, adapter, deps };

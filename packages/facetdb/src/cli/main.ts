@@ -61,6 +61,7 @@ import {
 } from "./program.ts";
 import { modelProviderOf } from "./provider-door.ts";
 import { spawnProgram } from "./run-command.ts";
+import { pluginHide, secretsOf } from "./secret-words.ts";
 import { serveHttp } from "./serve.ts";
 import {
   readStoreCursor,
@@ -628,7 +629,8 @@ export function processDeps(
         if (source.source === undefined) {
           return sourceConnector(deps, config, source, mode.allowInsecure === true);
         }
-        if (mode.plugins === undefined) {
+        const host = mode.plugins;
+        if (host === undefined) {
           return Promise.reject(new Error("a plugin source's backfill needs its plugin host"));
         }
         return Promise.resolve(
@@ -636,12 +638,15 @@ export function processDeps(
             config,
             source,
             project: projectRef(projectDir),
-            host: mode.plugins,
+            host,
             env,
             clock,
             workerId: `backfill-${randomUUID()}`,
             store: opened,
             note: mode.note ?? (() => undefined),
+            // Every connection string and secret variable of this config, and the plugin's own
+            // resolved secrets, hidden from its words.
+            hide: pluginHide(() => secretsOf({ config, env, plugins: host })),
           }),
         );
       };

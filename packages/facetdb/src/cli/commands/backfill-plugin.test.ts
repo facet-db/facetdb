@@ -8,6 +8,7 @@ import { createPluginHost, definePlugin, type Plugin, source, z } from "../../pl
 import { pluginBackfillConnector, wireBackfill, wireBackfillDryRun } from "../backfill-wiring.ts";
 import { processDeps } from "../main.ts";
 import { EXIT_SETUP, EXIT_USAGE, runInProcess } from "../program.ts";
+import { pluginHide, secretsOf } from "../secret-words.ts";
 import { storeSourceId } from "../store-door.ts";
 import {
   createPgliteWorld,
@@ -164,19 +165,21 @@ function run(
       // the plugin's scan over the store's queue of the source, no store at all for a dry run.
       backfill: async (loaded, chosen, mode) => {
         modes.push({ ...mode, plugins: mode.plugins !== undefined, note: mode.note !== undefined });
-        if (mode.plugins === undefined) {
+        const host = mode.plugins;
+        if (host === undefined) {
           throw new Error("a plugin source's backfill needs its plugin host");
         }
         const connector = pluginBackfillConnector({
           config: loaded,
           source: chosen,
           project: projectRef(PROJECT_DIR),
-          host: mode.plugins,
+          host,
           env: ENV,
           clock,
           workerId: "backfill-1",
           store: mode.dryRun ? undefined : store,
           note: mode.note ?? (() => undefined),
+          hide: pluginHide(() => secretsOf({ config: loaded, env: ENV, plugins: host })),
         });
         return {
           deps: mode.dryRun
@@ -275,14 +278,14 @@ describe("facetdb backfill on a plugin source", () => {
     expect(await count("records")).toBe(25);
   });
 
-  it("says a plugin's failure in FacetDB's words, with where the next run resumes", async () => {
+  it("says a plugin's failure with its own words, its token hidden, and where the next run resumes", async () => {
     failing = true;
 
     const result = await run(["backfill", "--yes"]);
 
     expect(result.code).toBe(EXIT_SETUP);
     expect(result.stderr).toContain(
-      "the plugin @facetdb/tracker (source issues of issues) failed in scan (its own words are not shown, as they could quote a secret it was handed), so the backfill stopped; the pages queued before it are saved",
+      "the plugin @facetdb/tracker (source issues of issues) failed in scan (Error: token [hidden] was refused), so the backfill stopped; the pages queued before it are saved",
     );
     expect(result.stderr).toContain("run facetdb backfill again: it resumes from the saved place");
     expect(`${result.stdout}${result.stderr}`).not.toContain("trk_s3cret");

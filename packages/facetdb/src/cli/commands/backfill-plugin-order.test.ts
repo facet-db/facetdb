@@ -37,6 +37,7 @@ import { createPluginHost, definePlugin, type Plugin, source, z } from "../../pl
 import { pluginBackfillConnector, wireBackfillDryRun } from "../backfill-wiring.ts";
 import { sharePools } from "../pools.ts";
 import { type HttpHandler, runInProcess } from "../program.ts";
+import { pluginHide, secretsOf } from "../secret-words.ts";
 import {
   createPgliteWorld,
   createStore,
@@ -218,7 +219,8 @@ describe("facetdb backfill's header", () => {
               close: () => Promise.resolve(),
             });
           }
-          if (mode.plugins === undefined) {
+          const host = mode.plugins;
+          if (host === undefined) {
             throw new Error("a plugin source's backfill needs its plugin host");
           }
           // The plugin's own scan, as a dry run of a plugin source pages it.
@@ -226,12 +228,13 @@ describe("facetdb backfill's header", () => {
             config: loaded,
             source: chosen,
             project,
-            host: mode.plugins,
+            host,
             env: ENV,
             clock,
             workerId: "backfill-1",
             store: undefined,
             note: mode.note ?? (() => undefined),
+            hide: pluginHide(() => secretsOf({ config: loaded, env: ENV, plugins: host })),
           });
           return Promise.resolve({
             deps: wireBackfillDryRun({ config: loaded, source: chosen, project, connector, clock }),

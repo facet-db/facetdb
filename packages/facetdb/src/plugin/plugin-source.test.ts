@@ -47,8 +47,15 @@ const START = 1_700_000_000_000;
 const FIELDS = ["title", "body"] as const;
 const SOURCE_ID = "3:p:x:issues";
 const RUN = `plugin-source:${SOURCE_ID}`;
-/** What a failing plugin's own error says: it must reach no error FacetDB raises. */
+/** What a failing plugin's own error says: its token, the plugin's secret, is hidden from it. */
 const LEAKED = "token trk_s3cret-token was refused";
+
+/** The worker's hide, as far as these tests need it: the plugin's own secrets. */
+const hideOwn = {
+  hide: (text: string, secrets: Readonly<Record<string, string>>) =>
+    Object.values(secrets).reduce((said, secret) => said.replaceAll(secret, "[hidden]"), text),
+  reach: () => 64,
+};
 
 let world: PgliteWorld;
 
@@ -243,12 +250,17 @@ async function worldOf(clock: Clock = new FakeClock(START)): Promise<World> {
           }),
         name: "issues",
         hosted: hostedOf(definition),
-        context: (signal) => ({ config: { pageSize: 10 }, secrets: {}, signal }),
+        context: (signal) => ({
+          config: { pageSize: 10 },
+          secrets: { token: "trk_s3cret-token" },
+          signal,
+        }),
         fields: FIELDS,
         clock: options.clock ?? clock,
         cursors: store.cursors,
         cursorRun: RUN,
         note: (line) => notes.push(line),
+        hide: hideOwn,
       });
       adapters.push(adapter);
       return adapter;
@@ -395,7 +407,7 @@ describe("the plugin source's intake (plugin-source)", () => {
     );
   });
 
-  it("never lets a plugin's own words out, and words a refused credential with the variables it reads", async () => {
+  it("says a plugin's own words with its secrets hidden, and words a refused credential with the variables it reads", async () => {
     let failure: Error = new Error(LEAKED);
     const definition = source<{ pageSize: number }>({
       watch: async function* () {},
@@ -408,7 +420,7 @@ describe("the plugin source's intake (plugin-source)", () => {
     const failed = await adapter.intake(["k1"]).catch((error: unknown) => error);
     expect(failed).toBeInstanceOf(PluginSourceFailed);
     expect((failed as Error).message).toBe(
-      "the plugin @facetdb/tracker (source issues of issues) failed in read (its own words are not shown, as they could quote a secret it was handed)",
+      "the plugin @facetdb/tracker (source issues of issues) failed in read (Error: token [hidden] was refused)",
     );
 
     failure = new SourceAccessLost(LEAKED);
@@ -1035,6 +1047,7 @@ describe("the source host (plugin-source)", () => {
       cursors: made.store.cursors,
       cursorRun: RUN,
       note: () => undefined,
+      hide: hideOwn,
     });
     await adapter.intake(["k"]);
     await adapter.close();

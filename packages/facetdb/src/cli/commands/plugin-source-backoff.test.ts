@@ -126,6 +126,7 @@ function rig() {
         cursors: { load: () => Promise.resolve(undefined), save: () => Promise.resolve() },
         cursorRun: "plugin-source:p:issues",
         note: (line) => lines.push(line),
+        hide: { hide: (text) => text, reach: () => 0 },
       });
       const heldModel = freshHeldModel();
       const loop: SourceLoop = {

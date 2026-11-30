@@ -967,6 +967,15 @@ function adapterWorld(w: World) {
       },
       cursorRun: RUN,
       note: (line) => notes.push(line),
+      // The worker's hide, as far as these tests need it: the plugin's own secrets.
+      hide: {
+        hide: (text, secrets) =>
+          Object.values(secrets).reduce(
+            (said, secret) => said.replaceAll(secret, "[hidden]"),
+            text,
+          ),
+        reach: () => 64,
+      },
     });
   return { adapter, log, cursors, notes };
 }

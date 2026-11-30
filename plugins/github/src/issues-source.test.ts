@@ -1265,6 +1265,15 @@ describe("issues-source: the plugin", () => {
       cursors: { load: () => Promise.resolve(undefined), save: () => Promise.resolve() },
       cursorRun: "plugin-source:test",
       note: (line) => lines.push(line),
+      // The worker's hide, as far as these tests need it: the plugin's own secrets.
+      hide: {
+        hide: (text, secrets) =>
+          Object.values(secrets).reduce(
+            (said, secret) => said.replaceAll(secret, "[hidden]"),
+            text,
+          ),
+        reach: () => 64,
+      },
     });
     try {
       const taken = await adapter.receive(delivery("issues", issuesEvent(7)));

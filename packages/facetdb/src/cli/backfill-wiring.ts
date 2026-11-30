@@ -23,6 +23,7 @@ import {
   hostedSource,
   type PluginHost,
   type PluginSourceConnector,
+  type PluginSourceDeps,
 } from "../plugin/index.ts";
 import { questionSetOf } from "./commands/database.ts";
 import { alertScope, createLinks, type Links } from "./links.ts";
@@ -162,6 +163,8 @@ export type PluginBackfillWiring = {
   readonly store: Pick<Store, "connector" | "cursors"> | undefined;
   /** Where a row the plugin returned that the store does not take is said. */
   readonly note: (line: string) => void;
+  /** The hide of the plugin's own words when its scan fails (`pluginHide`). */
+  readonly hide: PluginSourceDeps["hide"];
 };
 
 /**
@@ -194,6 +197,7 @@ export function pluginBackfillConnector(wiring: PluginBackfillWiring): PluginSou
         : store.cursors,
     cursorRun: `plugin-source:${sourceId}`,
     note: wiring.note,
+    hide: wiring.hide,
   });
 }
 

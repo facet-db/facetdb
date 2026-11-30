@@ -150,6 +150,7 @@ export type {
   IntakeReport,
   PluginSourceConnector,
   PluginSourceDeps,
+  PluginWordsHide,
   ReceiveOutcome,
   RecordStore,
 } from "./source-connector.ts";
@@ -163,7 +164,10 @@ export {
   MAX_STATE_BYTES,
   PluginSourceFailed,
   printableKey,
+  READ_WORDS_LENGTH,
   ReceiveAbandoned,
+  SHOWN_WORDS_LENGTH,
+  wordedByAdapter,
 } from "./source-connector.ts";
 export type { HostedSource } from "./source-host.ts";
 export { checkSources, hostedSource } from "./source-host.ts";

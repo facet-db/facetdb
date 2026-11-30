@@ -1,6 +1,6 @@
 import { hideSecrets, type SecretPart, secretParts, secretValueParts } from "@facetdb/server";
 import type { ProjectConfig } from "../config/index.ts";
-import type { PluginHost } from "../plugin/index.ts";
+import { type PluginHost, type PluginWordsHide, wordedByAdapter } from "../plugin/index.ts";
 import { presetKeyOf } from "./commands/model-provider.ts";
 import { CliError } from "./program.ts";
 import { STORE_SECRET_VARIABLE, STORE_VARIABLE } from "./store-door.ts";
@@ -21,14 +21,15 @@ export type Hide = (text: string) => string;
 /**
  * An error's words for a reader. A `CliError` is FacetDB's own sentence and fix, which never quote
  * a secret (the outside words one carries are hidden when it is built), so it stays whole: a short
- * secret that is an ordinary word (`facetdb`, `postgres`) never eats "facetdb doctor". Any other
- * error's message is a driver's, an engine's, a plugin's, the system's or the model provider's,
- * and goes through `hide`. Only the message is read: a `cause` or an `AggregateError`'s errors
- * never reach a reader.
+ * secret that is an ordinary word (`facetdb`, `postgres`) never eats "facetdb doctor". So does a
+ * plugin source's failure its adapter worded (`wordedByAdapter`): FacetDB's sentence, the plugin's
+ * words in it hidden when it was worded. Any other error's message is a driver's, an engine's, a
+ * plugin's, the system's or the model provider's, and goes through `hide`. Only the message is
+ * read: a `cause` or an `AggregateError`'s errors never reach a reader.
  */
 export function outsideWords(error: unknown, hide: Hide): string {
-  if (error instanceof CliError) {
-    return error.message;
+  if (error instanceof CliError || wordedByAdapter(error)) {
+    return (error as Error).message;
   }
   return hide(error instanceof Error ? error.message : String(error));
 }
@@ -76,11 +77,18 @@ export function secretsOf(from: {
 export function hideOverLoads(from: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly plugins: Pick<PluginHost, "all">;
-}): { readonly hide: Hide; readonly loaded: (config: ProjectConfig) => ProjectConfig } {
+}): {
+  readonly hide: Hide;
+  /** What `hide` hides, asked afresh: for `pluginHide`. */
+  readonly parts: () => readonly SecretPart[];
+  readonly loaded: (config: ProjectConfig) => ProjectConfig;
+} {
   // Keyed by the parts themselves, so a reload that changes nothing secret adds nothing.
   const seen = new Map<string, readonly SecretPart[]>();
+  const everyLoad = () => [...seen.values()].flat();
   return {
-    hide: createHide(() => [...seen.values()].flat()),
+    hide: createHide(everyLoad),
+    parts: everyLoad,
     loaded: (config) => {
       const parts = secretsOf({ config, env: from.env, plugins: from.plugins });
       seen.set(JSON.stringify(parts), parts);
@@ -88,6 +96,34 @@ export function hideOverLoads(from: {
     },
   };
 }
+
+/**
+ * The hide of a plugin's own words, one hide over `parts` (the process's, as `hideOverLoads` or
+ * `secretsOf` gives them: every connection string and secret variable in force) and the values of
+ * `secrets`, the secrets the plugin host resolved for that plugin, as its context hands them to the
+ * plugin. Nothing else of the environment is read for them. Its `reach` bounds the longest form any
+ * of them takes (`FORM_GROWTH` per code unit, and room for an encoding's neighbours at its two
+ * ends), for the adapter's cut before it hides (`boundedWords`).
+ */
+export function pluginHide(parts: () => readonly SecretPart[]): PluginWordsHide {
+  const all = (secrets: Readonly<Record<string, string>>) => [
+    ...parts(),
+    ...Object.values(secrets).flatMap((value) => (value === "" ? [] : secretValueParts(value))),
+  ];
+  return {
+    hide: (text, secrets) => createHide(() => all(secrets))(text),
+    reach: (secrets) =>
+      all(secrets).reduce((longest, part) => Math.max(longest, part.text.length), 0) * FORM_GROWTH +
+      FORM_GROWTH,
+  };
+}
+
+/**
+ * The most code units a form of a secret takes for each of its own: a character of three UTF-8
+ * bytes URL-encoded twice is 15 (`%25E2%2580%2599`), more than its `\u` JSON escape (6) or its
+ * base64 (4); 16 leaves room.
+ */
+const FORM_GROWTH = 16;
 
 /**
  * The hide over `parts`, which it asks at every call, so a secret a reload brought in force is

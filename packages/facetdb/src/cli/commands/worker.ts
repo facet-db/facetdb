@@ -119,7 +119,7 @@ import {
   type OpenStore,
   type StoreClient,
 } from "../program.ts";
-import { type Hide, hideOverLoads, outsideWords } from "../secret-words.ts";
+import { type Hide, hideOverLoads, outsideWords, pluginHide } from "../secret-words.ts";
 import {
   requireStoreSecret,
   requireUsableStoreUrl,
@@ -479,7 +479,9 @@ export async function runWorkers(
    * The one hide, over the secrets of every config this process loads (the start's, then each
    * reload's): every word a driver, a plugin or a check gave passes it before a reader sees it.
    */
-  const { hide, loaded: remember } = hideOverLoads({ env: deps.env, plugins });
+  const { hide, parts: hidden, loaded: remember } = hideOverLoads({ env: deps.env, plugins });
+  /** A plugin's own words, through the one hide with its own resolved secrets added. */
+  const hidePlugin = pluginHide(hidden);
   remember(config);
   /** The channels of `from` bound to the plugins of `host`, delivering through this process. */
   const bindFor = (from: ProjectConfig, host: PluginHost) =>
@@ -741,6 +743,7 @@ export async function runWorkers(
       cursors: store.cursors,
       cursorRun: `plugin-source:${idOf(source)}`,
       note: (line) => print(`${source.name}: ${line}`),
+      hide: hidePlugin,
     });
     // A read through the plugin that answered resolves its lost access at the next look.
     connector.onWorking(() => raisers.proven(source.name));
@@ -962,6 +965,7 @@ export async function runWorkers(
                   workerId: backfillId,
                   store,
                   note: (line) => print(`${loop.source.name}: ${line}`),
+                  hide: hidePlugin,
                 }),
               ),
         newWorkerId: () => `backfill-${randomUUID()}`,

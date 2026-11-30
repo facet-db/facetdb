@@ -344,6 +344,12 @@ async function rigOf(count: number, pageSize: number): Promise<Rig> {
     cursors: store.cursors,
     cursorRun: `plugin-source:${ID}`,
     note: (line: string) => notes.push(line),
+    // The worker's hide, as far as these tests need it: the plugin's own secrets.
+    hide: {
+      hide: (text: string, secrets: Readonly<Record<string, string>>) =>
+        Object.values(secrets).reduce((said, secret) => said.replaceAll(secret, "[hidden]"), text),
+      reach: () => 64,
+    },
   };
 
   function adapter(
@@ -619,7 +625,7 @@ describe("a backfill of a plugin source (plugin-backfill)", () => {
 
     expect(failed).toBeInstanceOf(PluginSourceFailed);
     expect((failed as Error).message).toBe(
-      `${ABOUT} failed in scan (its own words are not shown, as they could quote a secret it was handed)`,
+      `${ABOUT} failed in scan (Error: token [hidden] was refused)`,
     );
     expect(JSON.stringify(failed)).not.toContain("trk_s3cret");
     // Page one was taken in and saved; nothing of page two was.
@@ -1066,6 +1072,7 @@ describe("a backfill's own adapter passes the connector contract over a PGlite s
         cursors: store.cursors,
         cursorRun: `plugin-source:${ID}`,
         note: () => undefined,
+        hide: { hide: (text) => text, reach: () => 0 },
       });
       opened.push(made);
       return made;

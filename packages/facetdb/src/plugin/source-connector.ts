@@ -44,10 +44,13 @@ import type { HostedSource } from "./source-host.ts";
  *   key of the page is queued, so an estimate stores and queues nothing, and a crash repeats a
  *   page, never skips one.
  *
- * A plugin's own error never reaches a line, the store, an alert or the dashboard: what it threw
- * could quote a secret it was handed (the rule the plugin and action hosts follow). The worker
- * says, in fixed words, which plugin failed where; a `SourceAccessLost` is said as a refused
- * credential, naming the variables the source reads.
+ * A plugin that fails says why: FacetDB's words name the plugin, the step, the HTTP status its
+ * error carries (a 429 said as a rate limit) and its class, and quote its own words on one line,
+ * cut at `SHOWN_WORDS_LENGTH` characters, only after every secret is hidden from them: the ones the
+ * host resolved for this plugin, read from its context, and every connection string and secret
+ * variable the process knows (`deps.hide`). Only the error's message is read: never its `cause`,
+ * its stack or an `AggregateError`'s errors. A `SourceAccessLost` is said as a refused credential
+ * in FacetDB's words alone, naming the variables the source reads.
  */
 
 /** The largest state a plugin's row may hold, as JSON in UTF-8: 1 MiB, far past the 32,000 tokens the worker asks about by default. */
@@ -194,6 +197,23 @@ export type PluginSourceDeps = {
   readonly cursorRun: string;
   /** Tells the operator of a row refused or a key not asked for, in the worker's lines. */
   readonly note: (line: string) => void;
+  /** The hide of the plugin's own words when it fails (`pluginHide`). */
+  readonly hide: PluginWordsHide;
+};
+
+/**
+ * The hide of a plugin's own words (`pluginHide`): the process's one hide (every connection string
+ * and secret variable in force) with `secrets` added, the secrets the host resolved for this
+ * plugin, which the adapter reads from its `context`.
+ */
+export type PluginWordsHide = {
+  /** `text` with every one of those secrets hidden, in every form the hide knows. */
+  readonly hide: (text: string, secrets: Readonly<Record<string, string>>) => string;
+  /**
+   * At least the length of the longest text any one of those secrets is written as, in any form
+   * the hide knows (URL-encoded twice, JSON-escaped, base64), in UTF-16 code units.
+   */
+  readonly reach: (secrets: Readonly<Record<string, string>>) => number;
 };
 
 /** A plugin function failed in a way that is not a refused credential, in FacetDB's words alone. */
@@ -202,6 +222,30 @@ export class PluginSourceFailed extends Error {
     super(message);
     this.name = "PluginSourceFailed";
   }
+}
+
+/**
+ * The failures this adapter worded itself: FacetDB's sentence, any words of the plugin in it hidden
+ * already. A `PluginSourceFailed` or a `SourceAccessLost` a plugin built is never in it: a plugin's
+ * error is worded again whatever its class.
+ */
+const WORDED = new WeakSet<Error>();
+
+/**
+ * Whether `error` is a failure this adapter worded itself: its sentence is FacetDB's and is shown
+ * whole, as a `CliError` is (`outsideWords`), since the plugin's words in it were hidden when it
+ * was worded; hiding the sentence again would blank FacetDB's own words wherever a short secret is
+ * one of them (a password `facetdb` in "@facetdb/github", `watch` in "in watch").
+ */
+export function wordedByAdapter(error: unknown): boolean {
+  return error instanceof Error && WORDED.has(error);
+}
+
+/** FacetDB's own failure of a plugin source, marked as worded by the adapter. */
+function failed(message: string): PluginSourceFailed {
+  const made = new PluginSourceFailed(message);
+  WORDED.add(made);
+  return made;
 }
 
 /**
@@ -225,6 +269,185 @@ class Stopped extends Error {
 }
 
 type Step = "watch" | "read" | "receive" | "scan";
+
+/** The status a service answers when it asks its caller to slow down. */
+const RATE_LIMITED = 429;
+
+/** The most characters of a plugin's own words a failure keeps, cut after its secrets are hidden. */
+export const SHOWN_WORDS_LENGTH = 300;
+
+/** A class name a line may print: an identifier of at most 64 characters, nothing else. */
+const CLASS_NAME = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+
+/**
+ * What a plugin threw, read once and never trusted: a getter that throws, a proxy, a `name` or a
+ * `status` of any type. Only these are read; a `cause`, an `AggregateError`'s errors and a stack
+ * never are.
+ */
+type Thrown = {
+  /** A refused credential: an error named `SourceAccessLost`, from any copy of the SDK. */
+  readonly accessLost: boolean;
+  /** Its class, when it is an error whose class a line may print (`CLASS_NAME`). */
+  readonly className: string | undefined;
+  /** Its own words: an error's or an object's string message, or the text, number or flag thrown. */
+  readonly words: string | undefined;
+  /** What stands for the words when there are none: never anything the plugin wrote. */
+  readonly none: string;
+  /** Its `status`, or else its `statusCode`, when that is a whole number from 100 to 599. */
+  readonly status: number | undefined;
+};
+
+/** A property of a thrown value, or undefined when reading it throws. */
+function field(value: object, key: string): unknown {
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
+}
+
+function readThrown(error: unknown): Thrown {
+  const plain = { accessLost: false, className: undefined, status: undefined };
+  switch (typeof error) {
+    case "string":
+      return { ...plain, words: error, none: "it threw an empty text" };
+    case "number":
+    case "boolean":
+    case "bigint":
+      return { ...plain, words: `it threw ${String(error)}, not an error`, none: "" };
+    case "object":
+    case "function":
+      if (error !== null) {
+        break;
+      }
+      return { ...plain, words: undefined, none: "it threw null, not an error" };
+    default:
+      return {
+        ...plain,
+        words: undefined,
+        none: `it threw ${typeof error === "symbol" ? "a symbol" : "undefined"}, not an error`,
+      };
+  }
+  const thrown = error as object;
+  let isError = false;
+  try {
+    isError = thrown instanceof Error;
+  } catch {
+    // A proxy whose prototype cannot be read is not an error a line can name.
+  }
+  const name = field(thrown, "name");
+  const message = field(thrown, "message");
+  const status = [field(thrown, "status"), field(thrown, "statusCode")].find(
+    (value): value is number =>
+      typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599,
+  );
+  let className: string | undefined;
+  if (isError) {
+    // A class that leaves `name` as `Error` (`class RateLimited extends Error {}`) is named by its
+    // constructor; anything that is not an identifier is left out.
+    const made = field(thrown, "constructor");
+    const constructorName = typeof made === "function" ? field(made, "name") : undefined;
+    className = [name === "Error" ? constructorName : name, name].find(
+      (candidate): candidate is string =>
+        typeof candidate === "string" && CLASS_NAME.test(candidate),
+    );
+  }
+  return {
+    accessLost: isError && name === "SourceAccessLost",
+    className,
+    words: typeof message === "string" ? message : undefined,
+    none: isError ? "with no message" : "it threw an object that is not an error, with no message",
+    status,
+  };
+}
+
+/**
+ * The most UTF-16 code units of a plugin's own words that are read at all, past the reach of the
+ * longest secret: a plugin's message can be any length, and the hide reads all of what it is given
+ * several times over. 4,096 is far past the `SHOWN_WORDS_LENGTH` shown, so the words kept after the
+ * margin below still fill what is shown.
+ */
+export const READ_WORDS_LENGTH = 4_096;
+
+/** A character a line does not show as one: a control or format character, a line break, a space. */
+const UNSEEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]/u;
+
+/** A terminal's escape sequences (CSI, and OSC to its end), which a line never shows. */
+const withoutEscapes = (text: string) =>
+  text.replace(/\p{Cc}\[[0-?]*[ -/]*[@-~]/gu, "").replace(/\p{Cc}\][^\p{Cc}]*(?:\p{Cc}\\?)?/gu, "");
+
+/**
+ * The words the hide is given, bounded before any hiding: words longer than `READ_WORDS_LENGTH` and
+ * `reach` are cut there, and then the cut words lose their tail holding `reach` characters a line
+ * shows. A secret the cut fell inside began within its longest form (`reach`) of the cut, so its
+ * head is in that tail and goes with it, however many spaces, line breaks, format characters or
+ * escapes it was padded with; what is kept holds no part of it.
+ */
+function boundedWords(
+  words: string,
+  reach: number,
+): { readonly text: string; readonly cut: boolean } {
+  const limit = READ_WORDS_LENGTH + reach;
+  if (words.length <= limit) {
+    return { text: withoutEscapes(words), cut: false };
+  }
+  const head = withoutEscapes(words.slice(0, limit));
+  let at = head.length;
+  for (let seen = 0; at > 0 && seen < reach; ) {
+    at -= 1;
+    if (!UNSEEN.test(head.charAt(at))) {
+      seen += 1;
+    }
+  }
+  return { text: head.slice(0, at), cut: true };
+}
+
+/**
+ * A plugin's own words as a line may print them: bounded first (`boundedWords`), hidden by `hide`
+ * (every secret the process knows and the ones resolved for this plugin), on one line (a terminal's
+ * escape sequences dropped, format characters taken out, every control character and line break a
+ * space), hidden again (a secret a format character split is whole once it is taken out), and only
+ * then cut at `SHOWN_WORDS_LENGTH` characters, so a secret the bound would cut in two is already
+ * hidden whole. Words that show a secret once their spaces are taken out (one split by a line
+ * break, wrapped base64) are withheld whole. The class leads when it names one, and is left out
+ * when `hide` would change it.
+ */
+function ownWords(thrown: Thrown, hide: (text: string) => string, reach: number): string {
+  const className =
+    thrown.className !== undefined && hide(thrown.className) === thrown.className
+      ? thrown.className
+      : undefined;
+  const read =
+    thrown.words === undefined ? { text: "", cut: false } : boundedWords(thrown.words, reach);
+  const line =
+    read.text === ""
+      ? ""
+      : hide(
+          hide(read.text)
+            .replace(/\p{Cf}/gu, "")
+            .replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, " ")
+            .trim()
+            .toWellFormed(),
+        );
+  // A secret the words split with a space or a line break (a wrapped line, wrapped base64) is two
+  // words, neither of them the secret: read without their spaces, the words show it whole.
+  const squeezed = line.replace(/\s+/g, "");
+  if (squeezed !== "" && hide(squeezed) !== squeezed) {
+    const withheld =
+      "its words are not shown, as a secret in them is split by a space or a line break";
+    return className === undefined ? withheld : `${className}: ${withheld}`;
+  }
+  const characters = [...line];
+  const cut = `… (cut at ${SHOWN_WORDS_LENGTH} characters)`;
+  const shown =
+    characters.length <= SHOWN_WORDS_LENGTH
+      ? `${line}${read.cut ? cut : ""}`
+      : `${characters.slice(0, SHOWN_WORDS_LENGTH).join("")}${cut}`;
+  if (shown === "") {
+    return className === undefined ? thrown.none : `${className}, ${thrown.none}`;
+  }
+  return className === undefined ? shown : `${className}: ${shown}`;
+}
 
 /**
  * One pass of a plugin's scan: a digest of each cursor its pages gave, so one given again is caught
@@ -361,20 +584,48 @@ function adapterOf(
     );
   }
 
-  /** What a plugin's failure says, in fixed words: its own message is never kept. */
+  /**
+   * What a plugin's failure says: which plugin failed where, the HTTP status the error carries, its
+   * class and its own words with every secret hidden (`ownWords`). A refused credential
+   * (`SourceAccessLost`) is said in FacetDB's words alone, naming the variables the source reads.
+   */
   function worded(step: Step, error: unknown): Error {
-    if (error instanceof Error && error.name === "SourceAccessLost") {
+    const thrown = readThrown(error);
+    if (thrown.accessLost) {
       const reads =
         hosted.variables.length === 0
           ? "the credential the plugin uses"
           : `the ${hosted.variables.length === 1 ? "variable" : "variables"} ${hosted.variables.join(" and ")}`;
-      return new SourceAccessLost(
+      const lost = new SourceAccessLost(
         `${about} lost access: the service it reads refused its credential in ${step}; check ${reads} and the rights granted to it`,
       );
+      WORDED.add(lost);
+      return lost;
     }
-    return new PluginSourceFailed(
-      `${about} failed in ${step} (its own words are not shown, as they could quote a secret it was handed)`,
+    const secrets = ownSecrets();
+    const said = ownWords(
+      thrown,
+      (text) => deps.hide.hide(text, secrets),
+      deps.hide.reach(secrets),
     );
+    return failed(
+      thrown.status === RATE_LIMITED
+        ? `${about} is rate limited: the service it reads answered HTTP ${RATE_LIMITED} in ${step} (${said})`
+        : `${about} failed in ${step}${thrown.status === undefined ? "" : ` with HTTP ${thrown.status}`} (${said})`,
+    );
+  }
+
+  /**
+   * The secrets the host resolved for this plugin, from its own context: nothing else is read. A
+   * host that no longer has the plugin (a reload took it out while its call was in hand) gives
+   * none, and the process's hide alone, which keeps every secret it ever loaded, hides its words.
+   */
+  function ownSecrets(): Readonly<Record<string, string>> {
+    try {
+      return deps.context(stop.signal).secrets;
+    } catch {
+      return {};
+    }
   }
 
   const cursor: SourceContext<unknown>["cursor"] = {
@@ -417,9 +668,7 @@ function adapterOf(
   /** The rows a plugin returned, judged: the stored states by key, and what was refused. */
   function judge(asked: readonly RecordKey[], returned: unknown) {
     if (!Array.isArray(returned)) {
-      throw new PluginSourceFailed(
-        `${about} returned something other than a list of rows from read`,
-      );
+      throw failed(`${about} returned something other than a list of rows from read`);
     }
     const wanted = new Set(asked);
     const seen = new Map<RecordKey, number>();
@@ -566,21 +815,25 @@ function adapterOf(
   /** A `watch` batch: a list, or the plugin's failure; each key in it is judged by `intake`. */
   function batchOf(value: unknown): readonly unknown[] {
     if (!Array.isArray(value)) {
-      throw new PluginSourceFailed(
-        `${about} yielded something other than a list of keys from watch`,
-      );
+      throw failed(`${about} yielded something other than a list of keys from watch`);
     }
     return value as readonly unknown[];
   }
 
   async function runPump(): Promise<void> {
-    const iterator = hosted.definition.watch(contextOf(stop.signal))[Symbol.asyncIterator]();
+    let iterator: AsyncIterator<readonly RecordKey[], void, undefined>;
+    try {
+      iterator = hosted.definition.watch(contextOf(stop.signal))[Symbol.asyncIterator]();
+    } catch (error) {
+      // A watch that throws before it hands back its iterator is worded as one that rejects.
+      throw worded("watch", error);
+    }
     try {
       while (!stopped()) {
         const next = await call("watch", () => iterator.next());
         if (next.done === true) {
           // A watch that ends notices nothing more: the source stops and is started again.
-          throw new PluginSourceFailed(
+          throw failed(
             `${about} ended its watch, so no change would be noticed; the source starts it again`,
           );
         }
@@ -668,9 +921,7 @@ function adapterOf(
       status > 599 ||
       !Array.isArray(keys)
     ) {
-      throw new PluginSourceFailed(
-        `${about} answered an event with something other than { status, keys }`,
-      );
+      throw failed(`${about} answered an event with something other than { status, keys }`);
     }
     return { status, keys: keys as readonly unknown[] };
   }
@@ -757,27 +1008,25 @@ function adapterOf(
     const rows = isObject(value) ? value["rows"] : undefined;
     const next = isObject(value) ? value["next"] : undefined;
     if (!Array.isArray(rows) || (next !== null && typeof next !== "string")) {
-      throw new PluginSourceFailed(
-        `${about} yielded something other than a page of { rows, next } from scan`,
-      );
+      throw failed(`${about} yielded something other than a page of { rows, next } from scan`);
     }
     if (next === null) {
       return { rows: rows as readonly unknown[], next };
     }
     if (next.length > MAX_CURSOR_LENGTH || next.includes("\u0000") || !next.isWellFormed()) {
-      throw new PluginSourceFailed(
+      throw failed(
         `${about} returned a page from scan whose next cursor the store cannot keep (longer than ${MAX_CURSOR_LENGTH} characters, or holding a NUL or a lone surrogate)`,
       );
     }
     const digest = digestOf(next);
     if (pass.cursors.has(digest)) {
-      throw new PluginSourceFailed(
+      throw failed(
         `${about} returned a page from scan whose next cursor repeats one it gave earlier in the same scan, so its pages would never end; nothing of the page is taken in, and the backfill's saved place stays at the page before it`,
       );
     }
     pass.empty = rows.length === 0 ? pass.empty + 1 : 0;
     if (pass.empty > MAX_EMPTY_PAGES) {
-      throw new PluginSourceFailed(
+      throw failed(
         `${about} returned more than ${MAX_EMPTY_PAGES} empty pages in a row from scan, each naming a next cursor, so its pages may never end; nothing more is taken in, and the next backfill resumes from the last page saved`,
       );
     }
