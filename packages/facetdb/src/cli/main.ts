@@ -41,6 +41,7 @@ import {
 } from "../plugin/index.ts";
 import { pluginBackfillConnector, wireBackfill, wireBackfillDryRun } from "./backfill-wiring.ts";
 import { systemBrowser } from "./browser.ts";
+import { readStoreClock } from "./clock-skew.ts";
 import { engineTarget, projectRef, sourceUrlOf, splitTable } from "./commands/database.ts";
 import { COMMANDS } from "./commands/index.ts";
 import { diskConfigFiles, gitCommand } from "./config-files.ts";
@@ -567,6 +568,8 @@ export function processDeps(
       }),
     ],
     connect,
+    // The store's clock_timestamp(), which the worker and doctor compare with `clock`.
+    storeClock: readStoreClock,
     store: (options) => {
       let url: string;
       let secret: string;

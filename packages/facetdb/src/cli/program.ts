@@ -223,6 +223,14 @@ export type CliDeps = {
    */
   readonly connect: SqlConnect;
   /**
+   * The store's own time in milliseconds since the epoch, read through one of its clients: the
+   * worker and doctor compare it with `clock`. `readStoreClock` (`clock_timestamp()`,
+   * cli/clock-skew.ts) in the process; PGlite's clock is the machine's, which no test's clock is,
+   * so a test that sets the store's clock passes that same reader over a connect whose
+   * `clock_timestamp()` it sets, and `runInProcess` keeps the store in step with the test's clock.
+   */
+  readonly storeClock: (client: Pick<StoreClient, "query">) => Promise<number>;
+  /**
    * The FacetDB store, opened on first use from `DATABASE_URL` and `FACETDB_SECRET`; a command that
    * needs no store never opens one (nor needs the secret). The caller closes it. A store refuses a
    * plaintext URL to another machine unless `allowInsecure` (`--allow-insecure`) says it is trusted.
@@ -584,7 +592,8 @@ type OptionalInTests =
   | "setEnv"
   | "pluginHost"
   | "runCommand"
-  | "importPlugin";
+  | "importPlugin"
+  | "storeClock";
 
 /**
  * The test helper: runs the program in this process with the given dependencies and captures the
@@ -710,6 +719,11 @@ export async function runInProcess(
       runCommand: () =>
         Promise.reject(new Error("this test gave the command no way to run a program")),
       importPlugin: () => Promise.reject(new Error("this test gave the command no plugin import")),
+      // The store's clock in step with the test's (PGlite's own is the machine's).
+      storeClock: () =>
+        rest.clock === undefined
+          ? Promise.reject(new Error("this test gave the command no clock"))
+          : Promise.resolve(rest.clock.now()),
       ...rest,
       io,
     },

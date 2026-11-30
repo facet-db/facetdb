@@ -252,6 +252,8 @@ describe("a source whose server never answers (doctor-timeout)", () => {
       "capture fail",
       "install fail",
       "worker fail",
+      // The silent store is the heartbeat's failure; the clock is not asked of it again.
+      "clock skip",
       "model-key ok",
       "model-reachable skip",
       "secret ok",
@@ -283,8 +285,10 @@ describe("a store whose server never answers (doctor-timeout)", () => {
       `FAIL  store: ${words} Fix: ${NOT_ANSWERED_FIX}. See ${docsLink("doctor-store")}`,
       `FAIL  pooler: ${words} Fix: ${NOT_ANSWERED_FIX}. See ${docsLink("doctor-pooler")}`,
       `FAIL  worker heartbeat: ${words} Fix: ${NOT_ANSWERED_FIX}. See ${docsLink("doctor-worker")}`,
+      // Skipped in the store check's name, never a fourth failure for the same silence.
+      "skip  clock: not checked: the store check did not pass",
       "ok    FACETDB_SECRET: FACETDB_SECRET is set",
-      "3 of 11 checks failed.",
+      "3 of 12 checks failed.",
     ]);
     // The source's own database answered: its checks keep what they found.
     for (const label of ["database", "pooler", "capture", "install"]) {

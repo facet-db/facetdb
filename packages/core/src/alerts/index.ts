@@ -42,6 +42,8 @@ export {
   ALERT_TITLES,
   ALERT_WINDOW_MS,
   alertMessage,
+  CLOCK_REFUSE_MS,
+  CLOCK_WARN_MS,
   eventKey,
   FAILURE_WINDOW_MS,
   HEARTBEAT_LOSS_MS,

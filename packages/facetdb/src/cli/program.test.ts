@@ -171,6 +171,7 @@ describe("the facetdb program", () => {
         pluginHost: () => Promise.reject(new Error("unused")),
         runCommand: () => Promise.reject(new Error("unused")),
         importPlugin: () => Promise.reject(new Error("unused")),
+        storeClock: () => Promise.reject(new Error("unused")),
       },
       COMMANDS,
       { code: 0 },

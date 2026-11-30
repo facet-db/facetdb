@@ -149,6 +149,7 @@ describe("facetdb users add", () => {
       pluginHost: unused,
       runCommand: unused,
       importPlugin: unused,
+      storeClock: unused,
     };
     expect(await runProgram(["users", "add", "maya"], deps, COMMANDS)).toBe(0);
     expect(asked).toEqual([

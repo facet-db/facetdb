@@ -24,6 +24,7 @@ import {
   PluginHostError,
   PluginProviderError,
 } from "../../plugin/index.ts";
+import { type ClockReading, clockDoctorCheck, verdictOf } from "../clock-skew.ts";
 import { DATABASES_PAGE, databaseOf, engineFor } from "../engines.ts";
 import { type CliDeps, CliError, defineCommand, docsLink, type EngineEntry } from "../program.ts";
 import {
@@ -35,6 +36,7 @@ import {
   secretsOf,
 } from "../secret-words.ts";
 import {
+  clockCheck,
   enginePlansStore,
   heartbeatCheck,
   heldVersions,
@@ -1114,6 +1116,10 @@ async function storeLines(environment: Run): Promise<readonly CheckLine[]> {
         )
       : fromCheck(pooler, group),
     fromCheck(await heartbeat(environment), group),
+    // As the pooler, read only from a store that passed its own check.
+    reached.status === "ok"
+      ? await clockLine(environment, group)
+      : line(CLOCK, skip(`not checked: the ${STORE_LABEL} check did not pass`), group),
     line(SECRET, secretCheck(deps.env), group),
   ];
 }
@@ -1160,6 +1166,67 @@ async function storeStep(
     markSilent(run, store);
   }
   return answered.value;
+}
+
+const CLOCK = {
+  id: "clock",
+  label: "clock",
+  looksAt: "compares this machine's clock with the store's (a worker stops past 30 seconds)",
+} as const;
+
+/**
+ * This machine's clock against the store's, read by the store door as a step of its own, the line
+ * beside the worker's heartbeat. `after` is the line before it that reached the store (the
+ * heartbeat's, in the one-list report; the `store:` group reads only from a store whose own check
+ * passed). A store that line could not reach is its failure: a clock the run cannot read then is
+ * skipped in that line's name, never failed a second time. A step that runs out after the store
+ * answered a read reports from the best reading in hand.
+ */
+async function clockLine(run: Run, group?: string, after?: CheckLine): Promise<CheckLine> {
+  const { deps, options } = run;
+  const unchecked = line(
+    CLOCK,
+    skip(`not checked: the ${after?.label ?? STORE_LABEL} check did not pass`),
+    group,
+  );
+  const store = storeUrlOf(deps.env);
+  const key = serverKeyOf(store);
+  if (
+    store === undefined ||
+    storeUrlProblem(store, options.allowInsecure, deps.env["PGHOST"]) !== undefined ||
+    (key !== undefined && run.silent.has(key))
+  ) {
+    return unchecked;
+  }
+  const driver = stepDriver(run);
+  // The best reading the store answered so far, which the step may run out after.
+  const heard: { best?: ClockReading } = {};
+  const ended = await bounded(
+    run,
+    () =>
+      clockCheck(driver.connect, store, deps.env, deps.clock, deps.storeClock, run.hide, (best) => {
+        heard.best = best;
+      }),
+    store,
+  );
+  let check: DoctorCheck;
+  if (ended === "late") {
+    driver.release();
+    if (heard.best === undefined) {
+      markSilent(run, store);
+      check = storeNotAnswered(run, "clock", store);
+    } else {
+      check = clockDoctorCheck(verdictOf(heard.best));
+    }
+  } else {
+    check = ended.value;
+    if (check.silent === true) {
+      markSilent(run, store);
+    }
+  }
+  return check.status === "fail" && heard.best === undefined && after?.status === "fail"
+    ? unchecked
+    : fromCheck(check, group);
 }
 
 /** The worker's heartbeat, read from the store by the store door. */
@@ -1247,7 +1314,7 @@ async function checkAll(
   }
   if (config === undefined) {
     const notChecked = skip("not checked: the config did not load");
-    for (const id of ["database", "pooler", "capture", "install", "worker"]) {
+    for (const id of ["database", "pooler", "capture", "install", "worker", "clock"]) {
       lines.push(line({ id, label: labelOf(id) }, notChecked));
     }
     lines.push(line(MODEL_KEY, notChecked), line(MODEL_REACHABLE, notChecked));
@@ -1267,15 +1334,18 @@ async function checkAll(
       tables.length === 1 &&
       (storeUrlOf(deps.env) === undefined || only.sharesStore));
   if (oneList) {
+    let worker: CheckLine;
     if (only === undefined) {
       lines.push(...(await noTableLines(environment)));
-      lines.push(fromCheck(await heartbeat(environment)));
+      worker = fromCheck(await heartbeat(environment));
     } else {
       const checked = await sourceLines(environment, config, only);
       lines.push(...checked.lines);
       // The engine reads the heartbeat when the store is its database; the store door otherwise.
-      lines.push(checked.worker ?? fromCheck(await heartbeat(environment)));
+      worker = checked.worker ?? fromCheck(await heartbeat(environment));
     }
+    // The clock beside the heartbeat, read from the store as the heartbeat is.
+    lines.push(worker, await clockLine(environment, undefined, worker));
     lines.push(...(await modelLines(environment, config, plugins)));
     lines.push(line(SECRET, secretCheck(deps.env)));
     return lines;
@@ -1327,6 +1397,7 @@ async function planned(entries: readonly EngineEntry[]): Promise<
   return [
     CONFIG_CHECK,
     ...[...checks].map(([id, looksAt]) => ({ id, label: labelOf(id), looksAt })),
+    CLOCK,
     MODEL_KEY,
     MODEL_REACHABLE,
     SECRET,

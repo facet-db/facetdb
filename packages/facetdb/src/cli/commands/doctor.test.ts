@@ -246,13 +246,14 @@ describe("facetdb doctor, when everything is in place", () => {
       "ok    capture",
       "ok    install",
       "ok    worker heartbeat",
+      "ok    clock",
       "ok    model key",
       "ok    model reachable",
       "ok    FACETDB_SECRET",
     ]);
     // The engine's line names it before its checks, and is no check of its own.
     expect(printed[1]).toBe("      engine: postgres, for Postgres");
-    expect(printed.at(-1)).toBe("All 9 checks passed.");
+    expect(printed.at(-1)).toBe("All 10 checks passed.");
     expect(lineFor(result.stdout, "worker heartbeat")).toContain("30 seconds ago");
     expect(lineFor(result.stdout, "database")).toContain(`logged in as ${WORKER_ROLE}`);
     expect(provider.callCount).toBe(1);
@@ -285,6 +286,7 @@ describe("facetdb doctor, when everything is in place", () => {
       "capture:ok",
       "install:ok",
       "worker:ok",
+      "clock:ok",
       "model-key:ok",
       "model-reachable:ok",
       "secret:ok",
@@ -829,7 +831,7 @@ describe("facetdb doctor, how far the database is", () => {
       "listings on localhost:5432/app (round trip 12 ms)",
     );
     expect(lines(result.stdout).some((text) => text.startsWith("warn"))).toBe(false);
-    expect(lines(result.stdout).at(-1)).toBe("All 9 checks passed.");
+    expect(lines(result.stdout).at(-1)).toBe("All 10 checks passed.");
   });
 
   it("takes the median, so one slow trip does not decide", async () => {
@@ -850,7 +852,7 @@ describe("facetdb doctor, how far the database is", () => {
       "warn  distance: the database answers in 190 ms; run the worker in the same region for fast answers",
     );
     expect(printed[warn - 1]).toMatch(/^ok\s+database:/);
-    expect(printed.at(-1)).toBe("All 9 checks passed.");
+    expect(printed.at(-1)).toBe("All 10 checks passed.");
     expect(result.stderr).toBe("");
   });
 
@@ -869,7 +871,7 @@ describe("facetdb doctor, how far the database is", () => {
       env: { DATABASE_URL: WORKER_URL, TYPESAFE_API_KEY: "tsk-s3cret-model-key" },
     });
     expect(failing.code).toBe(1);
-    expect(lines(failing.stdout).at(-1)).toBe("1 of 9 checks failed.");
+    expect(lines(failing.stdout).at(-1)).toBe("1 of 10 checks failed.");
     expect(lines(failing.stdout).some((text) => text.startsWith("warn  distance"))).toBe(true);
     const json = await doctor(["--json"], { connect: farAway([190]) });
     expect(json.code, json.stderr).toBe(0);
@@ -885,6 +887,7 @@ describe("facetdb doctor, how far the database is", () => {
       "capture",
       "install",
       "worker",
+      "clock",
       "model-key",
       "model-reachable",
       "secret",
@@ -911,7 +914,7 @@ describe("facetdb doctor, how far the database is", () => {
     const parsed = JSON.parse(result.stdout) as {
       details: { checks: { id: string }[]; warnings: { id: string }[] };
     };
-    expect(parsed.details.checks).toHaveLength(9);
+    expect(parsed.details.checks).toHaveLength(10);
     expect(parsed.details.warnings.map((warning) => warning.id)).toEqual(["distance"]);
   });
 
@@ -1087,8 +1090,9 @@ describe("facetdb doctor with the store in its own database", () => {
       "ok    store",
       "ok    pooler",
       "ok    worker heartbeat",
+      "ok    clock",
       "ok    FACETDB_SECRET",
-      "All 11 checks passed.",
+      "All 12 checks passed.",
     ]);
     expect(lineFor(result.stdout, "store")).toMatch(
       /^ok {4}store: the FacetDB store on localhost:5432\/facetdb is reachable and current \(schema version \d+\)$/,
@@ -1113,6 +1117,7 @@ describe("facetdb doctor with the store in its own database", () => {
       "store store",
       "store pooler",
       "store worker",
+      "store clock",
       "store secret",
     ]);
   });
@@ -1272,7 +1277,7 @@ describe("facetdb doctor reports the first failure, whatever else fails", () => 
     expect(lineFor(result.stdout, "worker heartbeat")).toMatch(/^FAIL.*DATABASE_URL is not set/);
     expect(lineFor(result.stdout, "model key")).toMatch(/^FAIL/);
     expect(lineFor(result.stdout, "FACETDB_SECRET")).toMatch(/^FAIL/);
-    expect(lines(result.stdout).at(-1)).toBe("5 of 9 checks failed.");
+    expect(lines(result.stdout).at(-1)).toBe("5 of 10 checks failed.");
 
     const json = await doctor(["--json"], { env: {} });
     expect(json.code).toBe(1);
@@ -1304,13 +1309,16 @@ describe("facetdb doctor reports the first failure, whatever else fails", () => 
       loadConfig: () => Promise.reject(new Error("a dry run loads no config")),
     });
     expect(result.code, result.stderr).toBe(0);
-    expect(lines(result.stdout)).toHaveLength(10);
+    expect(lines(result.stdout)).toHaveLength(11);
     expect(result.stdout).toContain("1. config:");
     expect(result.stdout).toContain("3. pooler:");
     expect(result.stdout).toContain(
       "4. capture: reads that changes are still queued: the facetdb schema, the jobs table and the trigger, present and enabled",
     );
-    expect(result.stdout).toContain("9. FACETDB_SECRET:");
+    expect(result.stdout).toContain(
+      "7. clock: compares this machine's clock with the store's (a worker stops past 30 seconds)",
+    );
+    expect(result.stdout).toContain("10. FACETDB_SECRET:");
     expect(result.stdout).toContain("Dry run: nothing was checked.");
     expect(provider.callCount).toBe(0);
   });
@@ -1397,8 +1405,8 @@ describe("facetdb doctor names each source's engine, then its checks under their
       "      engine: mysql, for MySQL or MariaDB; the server is MySQL 8.4.3",
     );
     expect(printed).toContain("      engine: mongodb, for MongoDB; the server is MongoDB 7.0.14");
-    // Two sources' checks, the config, the model's two and the store's four; no engine line counts.
-    expect(printed.at(-1)).toBe("All 19 checks passed.");
+    // Two sources' checks, the config, the model's two and the store's five; no engine line counts.
+    expect(printed.at(-1)).toBe("All 20 checks passed.");
     expect(result.stdout + result.stderr).not.toContain("s3cret");
 
     const json = await doctor(["--offline", "--json"], { config, moreEngines });

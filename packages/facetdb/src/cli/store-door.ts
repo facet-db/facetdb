@@ -38,8 +38,9 @@ import {
   transactionPooler,
 } from "@facetdb/postgres";
 import type { SourceConfig } from "../config/index.ts";
+import { type ClockReading, clockDoctorCheck, judgeStoreClock } from "./clock-skew.ts";
 import { databaseChanged, isPostgresUrl, schemeOf } from "./engines.ts";
-import { CliError, databaseLabel, plainMessage } from "./program.ts";
+import { CliError, databaseLabel, plainMessage, type StoreClient } from "./program.ts";
 
 // The reviewer accounts' rules: a command checks a name and hashes a password before it opens the
 // store, so a bad invocation is refused before any connection.
@@ -1070,6 +1071,37 @@ export async function heartbeatCheck(
         "start the worker with facetdb worker, or restart it, and read its log for why it stopped",
       )
     : ok("worker", `the last heartbeat was ${ageOf(age)} ago`);
+}
+
+/**
+ * This machine's clock against the store's, on a connection of its own, by the judgement a worker
+ * makes at its start (`judgeStoreClock`): ok within 5 seconds, warn past them, fail where a worker
+ * here would refuse to start. `url` is a store URL the TLS rule allows; `heard` is told the best
+ * reading after each read the store answered, so the caller can report from it when the step runs
+ * out, and tells a silent server from a slow one.
+ */
+export async function clockCheck(
+  connect: SqlConnect,
+  url: string,
+  env: Env,
+  clock: Clock,
+  read: (client: Pick<StoreClient, "query">) => Promise<number>,
+  hide: DoctorHide,
+  heard: (best: ClockReading) => void,
+): Promise<DoctorCheck> {
+  try {
+    const verdict = await withConnection(connect, url, (query) =>
+      judgeStoreClock(() => read({ query }), clock, heard),
+    );
+    return clockDoctorCheck(verdict);
+  } catch (error) {
+    const unread = fail(
+      "clock",
+      `the store's clock could not be read: ${doctorWords(error, url, env, hide)}`,
+      "run facetdb doctor again; if it repeats, check that the store's server answers (its load, a failover)",
+    );
+    return connectTimedOut(error) ? { ...unread, silent: true } : unread;
+  }
 }
 
 /**

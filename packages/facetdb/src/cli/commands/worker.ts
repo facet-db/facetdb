@@ -37,6 +37,7 @@ import {
 } from "@facetdb/model";
 import {
   type AlertFailure,
+  ApiError,
   CREDENTIAL_WORDS_WITHHELD,
   type CredentialAlertFailure,
   type CredentialLink,
@@ -106,6 +107,7 @@ import {
   pluginBackfillConnector,
   spendingUnder,
 } from "../backfill-wiring.ts";
+import { createStoreClockWatch, lookingAfterBeats } from "../clock-skew.ts";
 import { engineFor, keyWords, openConnector, requireUsableUrl, tableKeyText } from "../engines.ts";
 import { alertScope, createLinks, hostInUrl, servedStudioUrl } from "../links.ts";
 import {
@@ -517,6 +519,18 @@ export async function runWorkers(
     rebind: (bound) => alerts.rebind(bound),
     machineZone: processZone,
   });
+  // This clock against the store's, before any source opens or a job is claimed, then after every
+  // saved heartbeat. A refusal leaves nothing behind: no heartbeat row is saved yet.
+  const clockWatch = createStoreClockWatch({
+    read: () => deps.storeClock(parts.storeClient),
+    clock,
+    print,
+    report: (error) =>
+      print(`worker clock: the store's clock could not be read: ${outsideWords(error, hide)}`),
+  });
+  await clockWatch.start().catch((error: unknown) => {
+    throw hiddenError(error, hide);
+  });
   for (const note of store.migrationNotes) {
     print(`note: ${note}`);
   }
@@ -917,7 +931,8 @@ export async function runWorkers(
   // This worker's own heartbeat row, and a look at the others' every 30 seconds beside the passes;
   // a failure of either is a line here and nothing more.
   const watch = createWorkerWatch({
-    store: store.alerts,
+    // Each beat saved is followed by a look at the store's clock.
+    store: lookingAfterBeats(store.alerts, () => clockWatch.look()),
     alerts,
     clock,
     project: project.id,
@@ -1107,6 +1122,16 @@ export async function runWorkers(
             const loop = fleet.loop(name);
             if (loop === undefined || !loop.source.api || projectId !== project.id) {
               throw new Error(`the project ${projectId} has no API source named ${name}`);
+            }
+            // A worker stopping for its clock claims nothing more. The call has stored and queued
+            // the record; it is answered as one not ready yet (another worker takes it).
+            if (clockWatch.stop.aborted) {
+              throw new ApiError(
+                503,
+                "answer_pending",
+                "The record is stored, but its answer is not ready yet.",
+                "Send the same call again in a minute; an unchanged record is not asked twice.",
+              );
             }
             const connector = store.connector({
               sourceId: idOf(loop.source),
@@ -1405,8 +1430,9 @@ export async function runWorkers(
       for (const loop of fleet.loops()) {
         const onPass = tally(loop);
         // Pass after pass until the queue is empty, or a pass settles nothing (a record that keeps
-        // failing goes back to the queue; it is not asked again in the same run).
-        for (;;) {
+        // failing goes back to the queue; it is not asked again in the same run). A beat that found
+        // the clock past 30 seconds ends the run after the pass in hand.
+        while (!clockWatch.stop.aborted) {
           let report: PassReport;
           try {
             report = await loop.worker.runOnce();
@@ -1436,13 +1462,16 @@ export async function runWorkers(
           }
         }
       }
+      // The passes are over; a look at the store's clock still on its way says nothing.
+      clockWatch.end();
       await deliverPass(() => outbox.deliverDue(clock.now()), print, hide);
     } else {
       // A loop that fails stops alone and is tried again; the fleet's run rejects only for a
       // failure of the fleet itself, which stops the rest.
       const stopped = deps.stopSignal();
       const stopAll = new AbortController();
-      const signal = AbortSignal.any([stopped, stopAll.signal]);
+      // A beat that finds the clock past 30 seconds stops the worker as the signal does.
+      const signal = AbortSignal.any([stopped, stopAll.signal, clockWatch.stop]);
       const names = fleet.loops().map((loop) => loop.source.name);
       print(
         names.length === 0
@@ -1475,8 +1504,13 @@ export async function runWorkers(
       if (failed !== undefined) {
         throw failed.reason;
       }
+      // The loops have settled; a look at the store's clock still on its way says nothing.
+      clockWatch.end();
       print("Stopped: every claim was settled.");
     }
+    // A stop for the clock exits with the refusal's words once every claim is settled, its row left
+    // for the others to find, as a worker that ends in an error leaves it.
+    clockWatch.refuseIfStopped();
     // The row goes only here: on a clean stop, and at the end of a --once run that finished (a
     // source that failed under it is still a finished run). A worker that dies with an error never
     // gets here and leaves its row, for the others to find and raise.
@@ -1499,6 +1533,8 @@ export async function runWorkers(
     // A --once run that threw leaves no timer behind; its row stays (see above).
     onceBeats.abort();
     await onceBeating;
+    // A look at the store's clock still on its way is dropped, never waited for.
+    clockWatch.end();
     // A raise or a resolve still on its way off a loop's path, before the store closes.
     await raisers.settled();
     // A resolved message still on its way, before the store closes; a stop has already cut its

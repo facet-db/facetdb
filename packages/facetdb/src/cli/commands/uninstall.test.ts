@@ -167,6 +167,7 @@ async function runSeeingPrompts(
       pluginHost: () => Promise.reject(new Error("this test gave the command no plugin host")),
       runCommand: () => Promise.reject(new Error("this test gave the command no program to run")),
       importPlugin: () => Promise.reject(new Error("this test gave the command no plugin import")),
+      storeClock: () => Promise.reject(new Error("this test gave the command no store clock")),
     },
     COMMANDS,
   );

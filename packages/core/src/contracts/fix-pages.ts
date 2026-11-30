@@ -46,6 +46,7 @@ export type FixArea = keyof typeof FIX_AREAS;
 export const DOCTOR_CHECKS_BY_AREA = {
   doctor: [
     "capture",
+    "clock",
     "config",
     "database",
     "distance",
@@ -142,6 +143,7 @@ export const FIX_CODES_BY_AREA = {
   migrate: ["migrate-refused", "store-busy", "store-login", "store-newer", "store-not-current"],
   uninstall: ["prune-refused", "several-names", "store-unknown", "uninstall-refused"],
   worker: [
+    "clock",
     "connections",
     "missing-object",
     "model-call",

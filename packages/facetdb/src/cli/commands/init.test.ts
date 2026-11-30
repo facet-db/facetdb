@@ -601,8 +601,9 @@ describe("a MySQL user reaches a config and a green doctor from the prompts alon
       "ok    store",
       "ok    pooler",
       "ok    worker heartbeat",
+      "ok    clock",
       "ok    FACETDB_SECRET",
-      "All 12 checks passed.",
+      "All 13 checks passed.",
     ]);
     expect(printed[4]).toBe("      engine: mysql, for MySQL or MariaDB; the server is MySQL 8.4.3");
     expect(doctor.stdout + doctor.stderr).not.toContain("s3cret");

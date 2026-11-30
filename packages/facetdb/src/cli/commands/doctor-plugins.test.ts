@@ -106,6 +106,7 @@ describe("doctor's plugins check", () => {
       "pooler",
       "install",
       "worker",
+      "clock",
       "model-key",
       "model-reachable",
       "secret",

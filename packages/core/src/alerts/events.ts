@@ -85,6 +85,17 @@ export const WORKER_BEAT_EVERY_MS = 15_000;
 export const WORKER_CHECK_EVERY_MS = 30_000;
 
 /**
+ * A worker whose clock is more than this far from the store's prints a warning, and `facetdb
+ * doctor` warns. Every worker compares its clock with the store's, the one Postgres they all beat
+ * into, so two workers each within the refusal below are within a minute of each other, well inside
+ * the 15-minute claim lease their clocks rule.
+ */
+export const CLOCK_WARN_MS = 5_000;
+
+/** Past this, a worker refuses to start, or stops as on a stop signal; doctor fails. */
+export const CLOCK_REFUSE_MS = 30_000;
+
+/**
  * What the dashboard's health says when the project's own heartbeat is older than
  * `HEARTBEAT_LOSS_MS`. The alert for a worker that died is worded by the worker watch
  * (`dead-worker.ts`), which names the worker.
