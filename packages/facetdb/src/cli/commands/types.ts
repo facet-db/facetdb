@@ -261,6 +261,21 @@ function propertyKey(name: string): string {
   return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name);
 }
 
+/**
+ * The key a choice's option is stored under in its probabilities: the option's name, or on MongoDB
+ * (`json.keys: "escaped"`) the name with a `%`, a `.`, a NUL and a leading `$` written `%25`,
+ * `%2E`, `%00` and `%24`. @facetdb/mongodb's `probabilityField` writes the keys; this command loads
+ * no driver, so it spells the rule again, tied to that one by its test.
+ */
+export function probabilityKey(option: string, types: EngineTypes): string {
+  if (types.json.keys !== "escaped") {
+    return option;
+  }
+  return option
+    .replace(/[%.\0]/g, (found) => (found === "%" ? "%25" : found === "." ? "%2E" : "%00"))
+    .replace(/^\$/, "%24");
+}
+
 /** A column's TypeScript type as a raw read of the engine returns it. */
 function tsType(column: StoredColumn, types: EngineTypes): string {
   const type = (() => {
@@ -272,7 +287,7 @@ function tsType(column: StoredColumn, types: EngineTypes): string {
       case "text":
         return column.values.map((value) => JSON.stringify(value)).join(" | ");
       case "json": {
-        const shape = `{ ${column.values.map((value) => `${propertyKey(value)}: number`).join("; ")} }`;
+        const shape = `{ ${column.values.map((value) => `${propertyKey(probabilityKey(value, types))}: number`).join("; ")} }`;
         switch (types.json.read) {
           case "object":
             return shape;
@@ -325,6 +340,15 @@ function declarationNotes(
     parts.push(`a choice's probabilities are ${types.json.stored}, ${JSON_READ[types.json.read]}`);
   }
   const notes = [`// The source "${source.name}" is on ${database}: ${parts.join("; ")}.`];
+  const escaped = columns
+    .filter((column) => column.kind === "json")
+    .flatMap((column) => column.values)
+    .find((value) => probabilityKey(value, types) !== value);
+  if (escaped !== undefined) {
+    notes.push(
+      `// In a choice's probabilities, an option name with a ".", a "%", a NUL or a leading "$" is keyed with each written %2E, %25, %00 or %24: ${JSON.stringify(escaped)} is ${JSON.stringify(probabilityKey(escaped, types))}.`,
+    );
+  }
   if (types.statusNullUntil !== undefined) {
     notes.push(
       `// ${STATUS_COLUMN} is nullable on ${database}: ${types.statusNullUntil} reads null, which means pending.`,

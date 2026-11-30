@@ -218,13 +218,48 @@ function matches(document: Doc, filter: Sent): boolean {
   });
 }
 
+/**
+ * A value of an update as the driver sends it and the server stores it: a Map is an embedded
+ * document in the Map's own order, a plain document keeps its fields, read back as plain objects.
+ * A field name inside the value that the driver or a supported server refuses fails the whole
+ * update, as it does there: a NUL (the driver: a BSON key is a C string), a leading `$` (every
+ * server, inside an update's value), a dot (4.4, the floor, for storage).
+ */
+function stored(value: unknown, path: string): unknown {
+  const entries =
+    value instanceof Map
+      ? [...(value as Map<unknown, unknown>).entries()]
+      : isDoc(value)
+        ? Object.entries(value)
+        : undefined;
+  if (entries === undefined) {
+    return value;
+  }
+  return Object.fromEntries(
+    entries.map(([key, inner]) => {
+      const name = String(key);
+      if (name.includes("\0") || name.startsWith("$") || name.includes(".")) {
+        throw new Error(
+          `the field name ${JSON.stringify(name)} in '${path}' is not valid for storage`,
+        );
+      }
+      return [name, stored(inner, `${path}.${name}`)];
+    }),
+  );
+}
+
 function apply(document: Doc, update: Sent, inserting: boolean): void {
   for (const [operator, fields] of Object.entries(update)) {
     if (!isDoc(fields)) {
       throw new Error(`the fake MongoDB expected fields for ${operator}`);
     }
     if (operator === "$set" || (operator === "$setOnInsert" && inserting)) {
-      for (const [path, value] of Object.entries(fields)) {
+      // Every value is read before any is set: a refused one leaves the document as it was.
+      const values = Object.entries(fields).map(([path, value]): [string, unknown] => [
+        path,
+        stored(value, path),
+      ]);
+      for (const [path, value] of values) {
         setAt(document, path, value);
       }
     } else if (operator !== "$setOnInsert") {

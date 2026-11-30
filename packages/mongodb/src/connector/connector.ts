@@ -43,6 +43,7 @@ import {
 } from "./client.ts";
 import { idOf, keyOf, stateOf, stateProjection } from "./keys.ts";
 import { changePipeline, ENDING } from "./pipeline.ts";
+import { probabilitiesDocument } from "./probabilities.ts";
 
 /**
  * The MongoDB runtime connector. A collection has no trigger, so the queue is filled by `watch`
@@ -787,7 +788,8 @@ export async function createMongoConnector(
    * The fields a decision sets, each under `facetdb` (`ownedFields`): every answer field per
    * question role, the status, the decision's time, the state hash it was decided at (what a
    * reconcile compares), and `reviewed` only when the decision carries it (set once, never
-   * cleared). A choice's probability list is not in a decision; its field keeps what it has.
+   * cleared). A write that sets only the status names no answer field, so every answer field keeps
+   * what it has.
    */
   function fieldsFor(decision: RecordDecision, expectedHash: string): Record<string, unknown> {
     const out: Record<string, unknown> = {};
@@ -811,6 +813,14 @@ export async function createMongoConnector(
             out[path] = decided?.expected ?? null;
             break;
           case "probabilities":
+            // An embedded document keyed by option name (`probabilitiesDocument`), in this same
+            // `$set`. Null when `_confidence` is null, and when the answer the decision rests on
+            // cannot be tied to the present options (core leaves `probabilities` off): nothing a
+            // logged answer holds can fail this write.
+            out[path] =
+              decided?.probabilities === undefined
+                ? null
+                : probabilitiesDocument(asked, decided.probabilities);
             break;
         }
       }

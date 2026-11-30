@@ -3,12 +3,19 @@ import {
   EngineRefusal,
   type EngineTarget,
   type OnChange,
+  type Question,
   type QuestionSet,
   type RecordDecision,
   type RecordKey,
   type StateValue,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock, runConnectorContract } from "@facetdb/core/testing";
+import {
+  CONTRACT_PROBABILITIES_QUESTION,
+  CONTRACT_QUESTIONS,
+  FakeClock,
+  runConnectorContract,
+  type StoredProbabilities,
+} from "@facetdb/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   BUSY_TIMEOUT_MS,
@@ -42,18 +49,21 @@ const START = Date.parse("2026-11-04T09:00:00.000Z");
 const FIELDS = ["subject", "body"] as const;
 const PROJECT = { id: "proj_tickets", name: "Tickets" };
 
-function questionSet(): QuestionSet {
-  return { questions: CONTRACT_QUESTIONS, read: [...FIELDS], model: "jev-1.14.0", thresholds: {} };
+function questionSet(questions: readonly Question[] = CONTRACT_QUESTIONS): QuestionSet {
+  return { questions, read: [...FIELDS], model: "jev-1.14.0", thresholds: {} };
 }
 
-function ticketsTarget(onChange: OnChange = "keep"): EngineTarget {
+function ticketsTarget(
+  onChange: OnChange = "keep",
+  questions: readonly Question[] = CONTRACT_QUESTIONS,
+): EngineTarget {
   return {
     project: PROJECT,
     source: "tickets",
     table: "tickets",
     storage: "inline",
     onChange,
-    questionSet: questionSet(),
+    questionSet: questionSet(questions),
   };
 }
 
@@ -174,6 +184,18 @@ class World {
     };
   }
 
+  /** The contract choice's `team_probabilities`: its JSON text parsed, or null. */
+  probabilitiesOf(key: RecordKey): StoredProbabilities {
+    const row = this.app
+      .prepare("select team_probabilities as stored from tickets where id = ?")
+      .get(key);
+    const stored = row?.["stored"];
+    if (stored === null || stored === undefined) {
+      return null;
+    }
+    return JSON.parse(String(stored)) as StoredProbabilities;
+  }
+
   jobs(): readonly Record<string, unknown>[] {
     return this.app
       .prepare("select record_key, claimed_by, claimed_at from facetdb_jobs order by record_key")
@@ -210,7 +232,9 @@ afterEach(async () => {
 
 describe("sqlite connector contract", () => {
   runConnectorContract(async () => {
-    const made = world();
+    const made = world(
+      ticketsTarget("keep", [...CONTRACT_QUESTIONS, CONTRACT_PROBABILITIES_QUESTION]),
+    );
     // The worker and the peer that starts after it share one client: two node:sqlite handles in one
     // thread would wait on each other's write lock.
     const open = sharedClients(openNodeSqlite, (path) => path);
@@ -222,8 +246,8 @@ describe("sqlite connector contract", () => {
       peer,
       fields: [...FIELDS],
       edit: (key, state) => Promise.resolve(made.edit(key, state)),
-      // SQLite does not write `_probabilities` yet.
-      probabilities: "not-yet",
+      probabilities: "written",
+      probabilitiesOf: (key) => Promise.resolve(made.probabilitiesOf(key)),
       decisionOf: (key) => Promise.resolve(made.decisionOf(key)),
       clock: made.clock,
     };

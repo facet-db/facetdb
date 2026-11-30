@@ -40,6 +40,7 @@ import {
   type SqliteStatements,
 } from "./client.ts";
 import { LOCK_HEARTBEAT_MS, type Repeat, repeatEvery } from "./heartbeat.ts";
+import { probabilitiesText } from "./probabilities.ts";
 
 /**
  * The SQLite runtime connector. The triggers the install makes queue a changed record's key in the
@@ -516,9 +517,10 @@ export async function createSqliteConnector(
   }
 
   /**
-   * The columns a decision sets: answer columns per question role (a noul as 0 or 1), the status,
-   * the update time, and the reviewed flag only when the decision carries it (set once, never
-   * cleared). A choice's probability list is not in a decision; its column keeps what it holds.
+   * The columns a decision sets: answer columns per question role (a noul as 0 or 1, a choice's
+   * probabilities as JSON text), the status, the update time, and the reviewed flag only when the
+   * decision carries it (set once, never cleared). A write that sets only the status names no
+   * answer column, so every answer column keeps what it holds.
    */
   function assignmentsFor(decision: RecordDecision): (readonly [string, SqliteParam])[] {
     const out: (readonly [string, SqliteParam])[] = [];
@@ -543,6 +545,15 @@ export async function createSqliteConnector(
             out.push([column.name, decided?.expected ?? null]);
             break;
           case "probabilities":
+            // JSON text, bound as a parameter, in this same update. NULL when `_confidence` is
+            // NULL, and when the answer the decision rests on cannot be tied to the present options
+            // (core leaves `probabilities` off): nothing a logged answer holds can fail this write.
+            out.push([
+              column.name,
+              decided?.probabilities === undefined
+                ? null
+                : probabilitiesText(asked, decided.probabilities),
+            ]);
             break;
         }
       }

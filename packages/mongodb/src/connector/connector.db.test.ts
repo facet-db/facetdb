@@ -3,12 +3,19 @@ import type {
   CursorStore,
   EngineDeps,
   EngineTarget,
+  Question,
   QuestionSet,
   RecordDecision,
   RecordKey,
   StateValue,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock, runConnectorContract } from "@facetdb/core/testing";
+import {
+  CONTRACT_PROBABILITIES_QUESTION,
+  CONTRACT_QUESTIONS,
+  FakeClock,
+  runConnectorContract,
+  type StoredProbabilities,
+} from "@facetdb/core/testing";
 import { type Db, Double, Long, MongoClient, type ObjectId } from "mongodb";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMongoEngine } from "../engine/index.ts";
@@ -28,6 +35,8 @@ import {
   createMongoConnector,
   idOf,
   type MongoConnector,
+  optionOfField,
+  probabilityField,
   tokenRun,
 } from "./index.ts";
 
@@ -76,6 +85,12 @@ function ticketsTarget(
     questionSet: { ...questionSet, read: [...read] },
     urlVariable: "TICKETS_URL",
   };
+}
+
+/** The tickets source asking `questions`. */
+function withQuestions(questions: readonly Question[]): EngineTarget {
+  const base = ticketsTarget();
+  return { ...base, questionSet: { ...base.questionSet, questions } };
 }
 
 function deps(clock: FakeClock): EngineDeps {
@@ -299,6 +314,23 @@ class World {
     };
   }
 
+  /** The stored `team_probabilities`, its fields read back to option names, or null. */
+  async probabilitiesOf(key: RecordKey): Promise<StoredProbabilities> {
+    const document = await this.tickets.findOne({ _id: idOf(key) ?? key });
+    const sub: unknown = document?.["facetdb"];
+    const stored: unknown =
+      typeof sub === "object" && sub !== null ? Reflect.get(sub, "team_probabilities") : undefined;
+    if (stored === null || stored === undefined) {
+      return null;
+    }
+    return Object.fromEntries(
+      Object.entries(stored as Record<string, number>).map(([field, value]) => [
+        optionOfField(field),
+        value,
+      ]),
+    );
+  }
+
   /** The collection's jobs: key, owner and token, by key. */
   async queue(): Promise<
     readonly { readonly key: unknown; readonly by: unknown; readonly token: unknown }[]
@@ -348,7 +380,9 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the connector on MONGODB_URL", () =>
 
   describe("contract", () => {
     runConnectorContract(async () => {
-      const made = await world();
+      const made = await world(
+        withQuestions([...CONTRACT_QUESTIONS, CONTRACT_PROBABILITIES_QUESTION]),
+      );
       // The worker login exists only once install created it, so the fixture installs first; the
       // suite's own install is then the second, which plans nothing.
       await made.install();
@@ -367,12 +401,66 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the connector on MONGODB_URL", () =>
           await made.edit(key, state);
           await watcher.until([key], before);
         },
-        // MongoDB does not write `_probabilities` yet.
-        probabilities: "not-yet",
+        probabilities: "written",
+        probabilitiesOf: (key) => made.probabilitiesOf(key),
         decisionOf: (key) => made.decisionOf(key),
         clock: made.clock,
       };
     });
+  });
+
+  it("stores a choice's probabilities keyed by escaped option names, in option order, read back to the names", async () => {
+    const names = ["sales.emea", "$price", "nul\u0000end", "50%", "__proto__", "US$", "42"];
+    const teamQuestion: Question = {
+      type: "choice",
+      name: "team",
+      instructions: "Which team should handle this?",
+      options: names.map((name) => ({ name, description: `The ${name} team` })),
+      stakes: "low",
+      storeProbabilities: true,
+    };
+    const made = await world(withQuestions([...CONTRACT_QUESTIONS, teamQuestion]));
+    await made.install();
+    const connector = await made.connector("w1");
+    await made.edit("t1", { subject: "Refund", body: "Twice" });
+    const hash = (await connector.read(["t1"])).rows[0]?.hash ?? "";
+    const keyed = Object.fromEntries(names.map((name, index) => [name, (index + 1) / 28]));
+
+    expect(
+      await connector.write(
+        "t1",
+        {
+          decisions: {
+            team: {
+              kind: "decided",
+              value: "$price",
+              probabilityOrConfidence: 0.1,
+              probabilities: keyed,
+            },
+          },
+          status: "done",
+        },
+        hash,
+      ),
+    ).toEqual({ written: true });
+
+    // The stored document's own order, as the server holds it: the option order.
+    const [order] = await made.tickets
+      .aggregate([
+        { $match: { _id: "t1" } },
+        { $project: { fields: { $objectToArray: "$facetdb.team_probabilities" } } },
+      ])
+      .toArray();
+    expect(order?.["fields"]).toEqual(
+      names.map((name, index) => ({ k: probabilityField(name), v: (index + 1) / 28 })),
+    );
+    expect(await made.probabilitiesOf("t1")).toEqual(keyed);
+    // A plain path reaches each field: the escaped dot is no path separator.
+    expect(
+      await made.tickets.countDocuments({
+        "facetdb.team_probabilities.sales%2Eemea": 1 / 28,
+      }),
+    ).toBe(1);
   });
 
   it("installs by the plan on a real server, plans nothing the second time, logs the worker in, and uninstalls to nothing", async () => {

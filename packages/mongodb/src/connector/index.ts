@@ -36,3 +36,4 @@ export {
   valueAt,
 } from "./keys.ts";
 export { changePipeline, ENDING, statePathPattern } from "./pipeline.ts";
+export { optionOfField, probabilitiesDocument, probabilityField } from "./probabilities.ts";

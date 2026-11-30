@@ -6,7 +6,13 @@ import type {
   QuestionSet,
   RecordDecision,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock, runConnectorContract } from "@facetdb/core/testing";
+import {
+  CONTRACT_PROBABILITIES_QUESTION,
+  CONTRACT_QUESTIONS,
+  FakeClock,
+  runConnectorContract,
+  type StoredProbabilities,
+} from "@facetdb/core/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createSqliteConnector, type SqliteClient, sharedClients } from "../connector/index.ts";
 import { createSqliteEngine } from "../engine/index.ts";
@@ -416,7 +422,7 @@ describe("the libSQL engine on sqld", () => {
   describe("connector contract", () => {
     const FIELDS = ["subject", "body"] as const;
     const questionSet: QuestionSet = {
-      questions: CONTRACT_QUESTIONS,
+      questions: [...CONTRACT_QUESTIONS, CONTRACT_PROBABILITIES_QUESTION],
       read: [...FIELDS],
       model: "jev-1.14.0",
       thresholds: {},
@@ -476,8 +482,20 @@ describe("the libSQL engine on sqld", () => {
             [key, state["subject"] ?? null, state["body"] ?? null],
           );
         },
-        // libSQL does not write `_probabilities` yet.
-        probabilities: "not-yet",
+        probabilities: "written",
+        probabilitiesOf: async (key) => {
+          const [row] = await app.all(
+            "select team_probabilities as stored, json_valid(team_probabilities) as valid from tickets where id = ?",
+            [key],
+          );
+          const stored = row?.["stored"];
+          if (stored === null || stored === undefined) {
+            return null;
+          }
+          // JSON text the server itself reads as JSON, as an application's json_extract would.
+          expect(row?.["valid"]).toBe(1);
+          return JSON.parse(String(stored)) as StoredProbabilities;
+        },
         decisionOf: async (key) => {
           const [row] = await app.all(
             `select facetdb_status as status, facetdb_updated_at as written, not_priority as value,

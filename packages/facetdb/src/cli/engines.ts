@@ -68,6 +68,12 @@ export type EngineTypes = {
   readonly json: {
     readonly stored: string;
     readonly read: "object" | "text" | "object or text" | "clob fetched as text";
+    /**
+     * `escaped` on MongoDB: an option name that is not a plain field name keys its number escaped,
+     * a `%`, a `.`, a NUL and a leading `$` written `%25`, `%2E`, `%00` and `%24`
+     * (@facetdb/mongodb's `probabilityField`). Absent: every key is the option's name as it is.
+     */
+    readonly keys?: "escaped";
   };
   /** Where the answers live: columns of the table, or fields of each document's `facetdb` subdocument. */
   readonly answersIn: "columns" | "subdocument";
@@ -211,7 +217,7 @@ export const DATABASES: readonly KnownDatabase[] = [
       prisma: "mongodb",
       boolean: { stored: "a BSON boolean", read: "boolean" },
       real: "a double",
-      json: { stored: "an embedded document", read: "object" },
+      json: { stored: "an embedded document", read: "object", keys: "escaped" },
       answersIn: "subdocument",
       // Written only as true, once a person decides; absent until then.
       reviewed: { nullable: true, defaultFalse: false },
