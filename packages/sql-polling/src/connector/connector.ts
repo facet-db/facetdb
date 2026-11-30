@@ -497,7 +497,19 @@ export function createPollingConnector(
               set(column.name, decided ? (answer.expected ?? null) : null);
               break;
             case "probabilities":
-              // The decision carries no probability list; the column keeps what it holds.
+              // As the trigger connector: the object core keyed by option name, as JSON text
+              // through the dialect's json bind. NULL when `_confidence` is NULL, and when the
+              // answer behind the decision cannot be tied to the present options (core leaves
+              // `probabilities` off): nothing a logged answer holds can fail this write. Never part
+              // of the state select, so the hash a poll compares is the same after it.
+              params.push(
+                decided && answer.probabilities !== undefined
+                  ? JSON.stringify(answer.probabilities)
+                  : null,
+              );
+              assignments.push(
+                `${dialect.quoteIdent(column.name)} = ${dialect.jsonBind(placeholder(params.length))}`,
+              );
               break;
           }
         }

@@ -6,6 +6,7 @@ import {
   type EngineTarget,
   type PlanResult,
   type QuestionSet,
+  type RecordDecision,
 } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
 import { pollingEngine } from "@facetdb/sql-polling";
@@ -658,6 +659,71 @@ describe("the polling engine's open and doctor on Postgres, as the worker login"
     expect(after?.status).toBe("ok");
     const connector = await worker.open(target(), WORKER_URL, deps);
     await connector.close();
+  });
+
+  it("the worker writes a choice's probabilities through its grants; on a table migrated before the question stored its list, doctor names the column and the write fails naming it until migrate adds it", async () => {
+    const category = {
+      type: "choice",
+      name: "category",
+      instructions: "Which kind of listing is this?",
+      options: [
+        { name: "vehicle", description: "A car, a bike or a boat" },
+        { name: `O'Brien "home" \\ flat`, description: "A place to live" },
+      ],
+      stakes: "low",
+      storeProbabilities: false,
+    } as const;
+    const withoutList = target({ questionSet: { ...listings, questions: [category] } });
+    const withList = target({
+      questionSet: { ...listings, questions: [{ ...category, storeProbabilities: true }] },
+    });
+    await createListings();
+    await migrate({ questionSet: withoutList.questionSet });
+    await world.client.query("insert into public.listings (id, title) values ('7', 'a bike')");
+    const keyed = { vehicle: 0.9000000000000001, [`O'Brien "home" \\ flat`]: 0.1 };
+    const decision: RecordDecision = {
+      decisions: {
+        category: {
+          kind: "decided",
+          value: "vehicle",
+          probabilityOrConfidence: 0.8,
+          probabilities: keyed,
+        },
+      },
+      status: "done",
+    };
+
+    const before = (await worker.doctor(withList, WORKER_URL, deps)).find(
+      (check) => check.name === "install",
+    );
+    expect(before).toMatchObject({
+      status: "fail",
+      detail: "listings: public.listings lacks the answer columns category_probabilities",
+      fix: "run facetdb migrate: it prints the SQL first and installs what is missing",
+    });
+    const early = await worker.open(withList, WORKER_URL, deps);
+    const hash = (await early.read(["7"])).rows[0]?.hash ?? "";
+    await expect(early.write("7", decision, hash)).rejects.toThrow(/category_probabilities/);
+    await early.close();
+    const untouched = await world.client.query(
+      "select category, facetdb_status from public.listings where id = '7'",
+    );
+    expect(untouched[0]).toEqual({ category: null, facetdb_status: null });
+
+    await migrate({ questionSet: withList.questionSet });
+    expect(await workerRights()).toContain("UPDATE:category_probabilities");
+    const after = (await worker.doctor(withList, WORKER_URL, deps)).find(
+      (check) => check.name === "install",
+    );
+    expect(after?.status).toBe("ok");
+    const connector = await worker.open(withList, WORKER_URL, deps);
+    expect(await connector.write("7", decision, hash)).toEqual({ written: true });
+    await connector.close();
+    const stored = await world.client.query(
+      "select jsonb_typeof(category_probabilities) as kind, category_probabilities::text as text from public.listings where id = '7'",
+    );
+    expect(stored[0]?.["kind"]).toBe("object");
+    expect(JSON.parse(String(stored[0]?.["text"]))).toEqual(keyed);
   });
 
   it("doctor warns of the hourly scan without a column to poll by, and fails a table with no project mark yet", async () => {

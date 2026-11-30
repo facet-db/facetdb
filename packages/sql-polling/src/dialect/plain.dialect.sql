@@ -259,3 +259,15 @@ select cast("id" as varchar(4000)) as k, cast("title" as varchar(4000)) as s0, c
 -- connector, scan: the page after a cursor
 select cast("id" as varchar(4000)) as k, cast("title" as varchar(4000)) as s0, cast("description" as varchar(4000)) as s1, "facetdb_state_hash" as h, false as x, cast("updated_at" as varchar(4000)) as c from "main"."listings" where "id" < :1 order by "id" desc fetch first :2 rows only;
 -- binds: ["9",3]
+
+-- connector, write: a choice decided, its probabilities as JSON text beside its confidence
+select cast("id" as varchar(4000)) as k, cast("title" as varchar(4000)) as s0, cast("description" as varchar(4000)) as s1, "facetdb_state_hash" as h, false as x, cast("updated_at" as varchar(4000)) as c from "main"."listings" where "id" = :1 for update;
+-- binds: ["1"]
+update "main"."listings" set "category" = :2, "category_confidence" = :3, "category_probabilities" = :4, "facetdb_status" = :5, "facetdb_updated_at" = timestamp '1970-01-01 00:00:00' + :6 * interval '0.001' second, "facetdb_state_hash" = :7 where "id" = :1;
+-- binds: ["1","vehicle",0.85,"{\"vehicle\":0.9,\"O'Brien \\\"home\\\" \\\\ flat\":0.0625,\"équipement ✓\":0.0375}","done",1700000000000,"0d5a7e381f0afa9fe6c56f5f7669d3849c7a0dbce8e8c71c5f501004390418bb"]
+
+-- connector, write: the choice in review, its probabilities NULL
+select cast("id" as varchar(4000)) as k, cast("title" as varchar(4000)) as s0, cast("description" as varchar(4000)) as s1, "facetdb_state_hash" as h, false as x, cast("updated_at" as varchar(4000)) as c from "main"."listings" where "id" = :1 for update;
+-- binds: ["1"]
+update "main"."listings" set "category" = :2, "category_confidence" = :3, "category_probabilities" = :4, "facetdb_status" = :5, "facetdb_updated_at" = timestamp '1970-01-01 00:00:00' + :6 * interval '0.001' second, "facetdb_state_hash" = :7 where "id" = :1;
+-- binds: ["1",null,null,null,"needs_review",1700000000000,"0d5a7e381f0afa9fe6c56f5f7669d3849c7a0dbce8e8c71c5f501004390418bb"]

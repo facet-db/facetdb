@@ -328,6 +328,10 @@ export const oracleDialect: SqlDialect = {
       );
     },
   },
+  // A choice's probabilities go to a `clob` (no `is json` check: the text is always JSON.stringify's):
+  // a string bound to a CLOB column in an update is written whole, past VARCHAR2's 4000 bytes, and
+  // a NULL bind is a NULL CLOB (oracle.db.test.ts reads both back).
+  jsonBind: (placeholder) => placeholder,
   // Plain arithmetic on a timestamp without a time zone: the stored time is UTC by construction.
   timeFromMs: (placeholder) =>
     `timestamp '1970-01-01 00:00:00' + numtodsinterval(${placeholder} / 1000, 'SECOND')`,

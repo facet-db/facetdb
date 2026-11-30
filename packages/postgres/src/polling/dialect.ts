@@ -254,6 +254,8 @@ export function createPostgresDialect(options: PostgresDialectOptions): SqlDiale
       hash: "text",
     },
     falseValue: "false",
+    // JSON text cast to the `jsonb` column, as the trigger connector binds it.
+    jsonBind: (placeholder) => `${placeholder}::jsonb`,
     timeFromMs: (placeholder) => `to_timestamp(${placeholder}::double precision / 1000)`,
     msOfTime: (column) => `round(extract(epoch from ${quoteIdent(column)}) * 1000)::bigint::text`,
     excluded: (where) => (where === undefined ? "false" : `not coalesce((${where}), false)`),

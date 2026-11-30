@@ -463,6 +463,8 @@ export const cockroachDialect: SqlDialect = {
     hash: "text",
   },
   falseValue: "false",
+  // JSON text cast to the `jsonb` column; the client sends a json parameter as the text it is given.
+  jsonBind: (placeholder) => `${placeholder}::jsonb`,
   timeFromMs: (placeholder) => `to_timestamp(${placeholder}::double precision / 1000)`,
   msOfTime: (column) => `round(extract(epoch from ${quoteIdent(column)}) * 1000)::bigint::text`,
   excluded: (where) => (where === undefined ? "false" : `not coalesce((${where}), false)`),

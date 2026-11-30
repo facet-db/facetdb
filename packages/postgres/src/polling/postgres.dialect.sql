@@ -346,3 +346,15 @@ select "id"::text as k, "title"::text as s0, "description"::text as s1, "facetdb
 -- connector, scan: the page after a cursor
 select "id"::text as k, "title"::text as s0, "description"::text as s1, "facetdb_state_hash" as h, false as x, "updated_at"::text as c from "public"."listings" where "id" < $1 order by "id" desc limit $2;
 -- binds: ["9",3]
+
+-- connector, write: a choice decided, its probabilities as JSON text beside its confidence
+select "id"::text as k, "title"::text as s0, "description"::text as s1, "facetdb_state_hash" as h, false as x, "updated_at"::text as c from "public"."listings" where "id" = $1 for update;
+-- binds: ["1"]
+update "public"."listings" set "category" = $2, "category_confidence" = $3, "category_probabilities" = $4::jsonb, "facetdb_status" = $5, "facetdb_updated_at" = to_timestamp($6::double precision / 1000), "facetdb_state_hash" = $7 where "id" = $1;
+-- binds: ["1","vehicle",0.85,"{\"vehicle\":0.9,\"O'Brien \\\"home\\\" \\\\ flat\":0.0625,\"équipement ✓\":0.0375}","done",1700000000000,"0d5a7e381f0afa9fe6c56f5f7669d3849c7a0dbce8e8c71c5f501004390418bb"]
+
+-- connector, write: the choice in review, its probabilities NULL
+select "id"::text as k, "title"::text as s0, "description"::text as s1, "facetdb_state_hash" as h, false as x, "updated_at"::text as c from "public"."listings" where "id" = $1 for update;
+-- binds: ["1"]
+update "public"."listings" set "category" = $2, "category_confidence" = $3, "category_probabilities" = $4::jsonb, "facetdb_status" = $5, "facetdb_updated_at" = to_timestamp($6::double precision / 1000), "facetdb_state_hash" = $7 where "id" = $1;
+-- binds: ["1",null,null,null,"needs_review",1700000000000,"0d5a7e381f0afa9fe6c56f5f7669d3849c7a0dbce8e8c71c5f501004390418bb"]

@@ -7,7 +7,12 @@ import type {
   RecordKey,
   StateValue,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock, runConnectorContract } from "@facetdb/core/testing";
+import {
+  CONTRACT_PROBABILITIES_QUESTION,
+  CONTRACT_QUESTIONS,
+  FakeClock,
+  runConnectorContract,
+} from "@facetdb/core/testing";
 import {
   createPollingConnector,
   type PollingConnector,
@@ -162,6 +167,29 @@ class World {
     };
   }
 
+  /**
+   * A choice's stored `<question>_probabilities`, read as the jsonb's own text and parsed, so a
+   * value stored as a JSON string (the text encoded twice) fails as not an object.
+   */
+  async probabilitiesOf(
+    key: RecordKey,
+    question: string,
+  ): Promise<Readonly<Record<string, number>> | null> {
+    const { rows } = await this.db.query<{ kind: string | null; text: string | null }>(
+      `select jsonb_typeof("${question}_probabilities") as kind, "${question}_probabilities"::text as text
+         from listings where id = $1`,
+      [key],
+    );
+    const row = rows[0];
+    if (row?.text === null || row?.text === undefined) {
+      return null;
+    }
+    if (row.kind !== "object") {
+      throw new Error(`${question}_probabilities holds a JSON ${String(row.kind)}, not an object`);
+    }
+    return JSON.parse(row.text) as Readonly<Record<string, number>>;
+  }
+
   async statusOf(key: RecordKey): Promise<string | null> {
     const { rows } = await this.db.query<{ status: string | null }>(
       "select facetdb_status as status from listings where id = $1",
@@ -251,8 +279,11 @@ async function yieldedWithin(pending: Next, clock: FakeClock, polls: number) {
 
 describe("polling connector contract", () => {
   runConnectorContract(async () => {
-    // The suite's questions, one of each type, so `current` reads every kind of answer column.
-    const world = await new World({ questions: CONTRACT_QUESTIONS }).create();
+    // The suite's questions, one of each type, so `current` reads every kind of answer column, and
+    // the choice that stores its option probabilities.
+    const world = await new World({
+      questions: [...CONTRACT_QUESTIONS, CONTRACT_PROBABILITIES_QUESTION],
+    }).create();
     const connector = world.connector({ pageSize: 10 });
     return {
       connector,
@@ -260,8 +291,8 @@ describe("polling connector contract", () => {
       peer: world.connector({ pageSize: 10 }),
       fields: world.questionSet.read,
       edit: (key, state) => world.edit(key, state),
-      // The polling connector does not write `_probabilities` yet.
-      probabilities: "not-yet",
+      probabilities: "written",
+      probabilitiesOf: (key) => world.probabilitiesOf(key, CONTRACT_PROBABILITIES_QUESTION.name),
       decisionOf: (key) => world.decisionOf(key),
       clock: world.clock,
       close: () => world.close(),
@@ -629,5 +660,105 @@ describe("polling connector read, write and scan", () => {
          from listings where id = 'r1'`,
     );
     expect(rows[0]).toEqual({ title: "title:one", stamp: hash, at: 5 });
+  });
+});
+
+describe("a choice's _probabilities written by the polling connector on Postgres", () => {
+  /** A choice storing its list: 255 options with quotes, backslashes and non-ASCII letters, past 32,767 bytes. */
+  const options = Array.from({ length: 255 }, (_, index) => ({
+    name: `option ${index} O'Brien "q" \\ ${"é".repeat(60)} ✓`,
+    description: `Option ${index}`,
+  }));
+  const kind: Question = {
+    type: "choice",
+    name: "kind",
+    instructions: "Which kind of listing is this?",
+    options,
+    stakes: "low",
+    storeProbabilities: true,
+  };
+  // Unrounded: each option's number to the last digit a double holds.
+  const keyed = Object.fromEntries(options.map((option, index) => [option.name, 1 / (index + 3)]));
+  const decidedKind = (value = options[0]?.name ?? ""): RecordDecision => ({
+    decisions: {
+      kind: { kind: "decided", value, probabilityOrConfidence: 0.6, probabilities: keyed },
+    },
+    status: "done",
+  });
+
+  it("reads back as the object keyed by option name, whole and unrounded, and NULL with the confidence in review", async () => {
+    const world = await newWorld({ questions: [kind] });
+    const connector = world.connector();
+    await connector.install();
+    await world.edit("r1", states("one"));
+    const hash = (await connector.read(["r1"])).rows[0]?.hash ?? "";
+
+    expect(await connector.write("r1", decidedKind(), hash)).toEqual({ written: true });
+    expect(Buffer.byteLength(JSON.stringify(keyed))).toBeGreaterThan(32_767);
+    expect(await world.probabilitiesOf("r1", "kind")).toEqual(keyed);
+
+    const review: RecordDecision = {
+      decisions: { kind: { kind: "needs_review" } },
+      status: "needs_review",
+    };
+    expect(await connector.write("r1", review, hash)).toEqual({ written: true });
+    const { rows } = await world.db.query<{ confidence: number | null }>(
+      "select kind_confidence as confidence from listings where id = 'r1'",
+    );
+    expect(rows[0]?.confidence).toBeNull();
+    expect(await world.probabilitiesOf("r1", "kind")).toBeNull();
+  });
+
+  it("@timing writing the column changes nothing a poll sees: the next polls find no change, before and after an updated_at bump", async () => {
+    const world = await newWorld({ questions: [kind] });
+    const connector = world.connector();
+    await connector.install();
+    await world.edit("r1", states("one"));
+    const iterator = connector.watch()[Symbol.asyncIterator]();
+    expect(await yieldedWithin(iterator.next(), world.clock, 1)).toEqual(["r1"]);
+
+    const [claimed] = await connector.claim(1);
+    expect(claimed).toBe("r1");
+    const hash = (await connector.read(["r1"])).rows[0]?.hash ?? "";
+    expect(await connector.write("r1", decidedKind(), hash)).toEqual({ written: true });
+    await connector.ack(["r1"]);
+    expect(await world.probabilitiesOf("r1", "kind")).toEqual(keyed);
+
+    // The row's state hashes as before the write: the column is not part of the state.
+    expect((await connector.read(["r1"])).rows[0]?.hash).toBe(hash);
+    const quiet = iterator.next();
+    expect(await yieldedWithin(quiet, world.clock, 4)).toBe("quiet");
+    await world.bump("r1");
+    expect(await yieldedWithin(quiet, world.clock, 4)).toBe("quiet");
+    // A worker started afresh, whose first poll reads the whole table, finds nothing either.
+    const fresh = world.connector().watch()[Symbol.asyncIterator]();
+    expect(await yieldedWithin(fresh.next(), world.clock, 4)).toBe("quiet");
+    expect(await world.statusOf("r1")).toBe("done");
+  });
+
+  it("on a table installed before the question stored its list, the write fails naming the column and changes nothing until the install adds it", async () => {
+    const world = await newWorld({ questions: [{ ...kind, storeProbabilities: false }] });
+    await world.connector().install();
+    await world.edit("r1", states("one"));
+    const before = world.connector();
+    const hash = (await before.read(["r1"])).rows[0]?.hash ?? "";
+    expect(await before.write("r1", decidedKind(), hash)).toEqual({ written: true });
+
+    // The config now stores the list; nothing ran migrate yet.
+    const later = new World({ questions: [kind] });
+    later.db = world.db;
+    const connector = later.connector();
+    world.open.push(connector);
+    const other = decidedKind(options[1]?.name);
+    await expect(connector.write("r1", other, hash)).rejects.toThrow(/kind_probabilities/);
+    const { rows } = await world.db.query<{ value: string | null }>(
+      "select kind as value from listings where id = 'r1'",
+    );
+    expect(rows[0]?.value).toBe(options[0]?.name);
+
+    // `facetdb migrate` adds the column (the connector's own install here); the write lands.
+    await connector.install();
+    expect(await connector.write("r1", other, hash)).toEqual({ written: true });
+    expect(await world.probabilitiesOf("r1", "kind")).toEqual(keyed);
   });
 });

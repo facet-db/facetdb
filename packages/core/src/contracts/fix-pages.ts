@@ -2,9 +2,10 @@
  * Every docs page FacetDB's own words link to: each code a `see:` line, a doctor line or an alert's
  * fallback link can print as `https://docs.facetdb.dev/fix/<code>`, and the two pages that are not
  * fix pages. Plain data, with no import: the CLI and the engines make their codes where they always
- * have, and fix-pages.test.ts reads their sources and fails when one makes a code this table lacks,
- * or when the table holds one nothing makes. A change that adds a code a link can print adds it
- * here.
+ * have, and packages/facetdb/src/cli/fix-pages-scan.test.ts reads their sources and fails when one
+ * makes a code this table lacks, or when the table holds one nothing makes (it lives in the package
+ * that depends on every scanned one, so a change to any of them runs it); fix-pages.test.ts beside
+ * this file holds the table's own shape. A change that adds a code a link can print adds it here.
  *
  * Each code sits in the docs area that owns its page. A code only the MySQL, MariaDB, SQL Server
  * and Azure SQL engines give (packages/mysql, packages/mssql) is `mysql-sqlserver`'s; one only

@@ -1,11 +1,13 @@
 import { readFile, writeFile } from "node:fs/promises";
 import {
   type DatabaseEngine,
+  type Decision,
   type EngineDeps,
   type EnginePlan,
   type EngineTarget,
   OWNED_MARK,
   type QuestionSet,
+  type RecordDecision,
   STATE_HASH_COLUMN,
   stateHash,
 } from "@facetdb/core";
@@ -54,6 +56,29 @@ const LISTINGS_LATER: QuestionSet = {
     { type: "noul", name: "is_spam", instructions: "Is this listing spam?", stakes: "low" },
   ],
   read: ["title"],
+};
+
+/**
+ * The listings with a choice that stores its option probabilities: what `write` binds for
+ * `category_probabilities`, through the dialect's `jsonBind`. Its option names hold a quote, a
+ * backslash and non-ASCII letters, which travel inside the bound JSON text, never in the SQL.
+ */
+const LISTINGS_CATEGORY: QuestionSet = {
+  ...LISTINGS,
+  questions: [
+    {
+      type: "choice",
+      name: "category",
+      instructions: "Which kind of listing is this?",
+      options: [
+        { name: "vehicle", description: "A car, a bike or a boat" },
+        { name: `O'Brien "home" \\ flat`, description: "A place to live" },
+        { name: "équipement ✓", description: "Tools and equipment" },
+      ],
+      stakes: "low",
+      storeProbabilities: true,
+    },
+  ],
 };
 
 const PROJECT = { id: "proj_listings", name: "Listings" };
@@ -279,19 +304,23 @@ function stateRow(
 async function connectorStatements(
   dialect: SqlDialect,
 ): Promise<readonly (readonly [string, readonly RecordedStatement[]])[]> {
-  const target = { ...targetOf(LISTINGS), key: "id" };
   const row = (key: string, state: readonly [string, string], changed?: string) =>
     stateRow(dialect, key, state, changed);
-  const open = (lastChangedColumn?: string) => {
+  const open = (lastChangedColumn?: string, questionSet: QuestionSet = LISTINGS) => {
     const client = recordingClient();
     // The catalog's columns as the engine's `open` passes them: the connector reads none itself.
-    const connector = createPollingConnector(dialect, client, target, {
-      ...(lastChangedColumn === undefined ? {} : { lastChangedColumn }),
-      columns: inDialect(dialect, APP_COLUMNS),
-      pageSize: 2,
-      clock: new FakeClock(1_700_000_000_000),
-      warn: () => undefined,
-    });
+    const connector = createPollingConnector(
+      dialect,
+      client,
+      { ...targetOf(questionSet), key: "id" },
+      {
+        ...(lastChangedColumn === undefined ? {} : { lastChangedColumn }),
+        columns: inDialect(dialect, APP_COLUMNS),
+        pageSize: 2,
+        clock: new FakeClock(1_700_000_000_000),
+        warn: () => undefined,
+      },
+    );
     return { client, connector };
   };
   const sections: [string, readonly RecordedStatement[]][] = [];
@@ -348,6 +377,35 @@ async function connectorStatements(
   await take("scan: the first page, newest first", client, () => connector.scan(null));
   await take("scan: the page after a cursor", client, () => connector.scan("9"));
   await connector.close();
+
+  // A choice's probabilities, JSON text in the same update as its confidence.
+  const chosen = open("updated_at", LISTINGS_CATEGORY);
+  const category = (decision: Decision, status: RecordDecision["status"]) =>
+    chosen.connector.write("1", { decisions: { category: decision }, status }, hash);
+  chosen.client.answer([row("1", ["a", "b"], first)]);
+  await take(
+    "write: a choice decided, its probabilities as JSON text beside its confidence",
+    chosen.client,
+    () =>
+      category(
+        {
+          kind: "decided",
+          value: "vehicle",
+          probabilityOrConfidence: 0.85,
+          probabilities: {
+            vehicle: 0.9,
+            [`O'Brien "home" \\ flat`]: 0.0625,
+            "équipement ✓": 0.0375,
+          },
+        },
+        "done",
+      ),
+  );
+  chosen.client.answer([row("1", ["a", "b"], first)]);
+  await take("write: the choice in review, its probabilities NULL", chosen.client, () =>
+    category({ kind: "needs_review" }, "needs_review"),
+  );
+  await chosen.connector.close();
   return sections;
 }
 

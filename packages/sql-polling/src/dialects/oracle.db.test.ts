@@ -8,7 +8,12 @@ import {
   type RecordDecision,
   stateHash,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock, runConnectorContract } from "@facetdb/core/testing";
+import {
+  CONTRACT_PROBABILITIES_QUESTION,
+  CONTRACT_QUESTIONS,
+  FakeClock,
+  runConnectorContract,
+} from "@facetdb/core/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPollingConnector } from "../connector/index.ts";
 import type { PollingClient, PollingConnect } from "../dialect/index.ts";
@@ -175,6 +180,107 @@ describe.skipIf(skipUnless("ORACLE_URL"))("Oracle as a polling dialect", { timeo
     opened.push(connector);
     return connector;
   }
+
+  /**
+   * A choice's stored `<question>_probabilities`: the CLOB as the client fetches it, whole, as text
+   * (oracle-connect.ts), and its length as Oracle counts it, so a value cut at a VARCHAR2's 4000
+   * bytes fails; null for SQL NULL.
+   */
+  async function probabilitiesOf(
+    table: string,
+    question: string,
+    key: string,
+  ): Promise<Readonly<Record<string, number>> | null> {
+    const column = `"${question}_probabilities"`;
+    const [row] = await admin.query(
+      `select ${column} as text, dbms_lob.getlength(${column}) as n from "${OWNER}"."${table}" where "id" = :1`,
+      [key],
+    );
+    if (row === undefined || row["text"] === null) {
+      return null;
+    }
+    const text = String(row["text"]);
+    // `getlength` of a CLOB counts characters (every one here is in the BMP: one UTF-16 unit each).
+    expect(row["n"]).toBe(text.length);
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`${question}_probabilities holds ${text.slice(0, 40)}, not a JSON object`);
+    }
+    return parsed as Readonly<Record<string, number>>;
+  }
+
+  it("writes a choice's probabilities to its CLOB as the worker login: 255 options past 32,767 bytes read back whole, keyed and unrounded, NULL in review, and the stored hash still the state's", async () => {
+    const options = Array.from({ length: 255 }, (_, index) => ({
+      name: `option ${index} O'Brien "q" \\ ${"é".repeat(60)} ✓`,
+      description: `Option ${index}`,
+    }));
+    const kinds: QuestionSet = {
+      ...LOWER_SET,
+      questions: [
+        {
+          type: "choice",
+          name: "kind",
+          instructions: "Which kind of listing is this?",
+          options,
+          stakes: "low",
+          storeProbabilities: true,
+        },
+      ],
+    };
+    const keyed = Object.fromEntries(
+      options.map((option, index) => [option.name, 1 / (index + 3)]),
+    );
+    expect(Buffer.byteLength(JSON.stringify(keyed))).toBeGreaterThan(32_767);
+    // A table of this case's own ("kinds" is a later case's, in the same scratch schema).
+    await admin.query(`create table "${OWNER}"."choices" (
+      "id" number(10) primary key,
+      "title" varchar2(200),
+      "description" varchar2(200),
+      "updated_at" timestamp(6) default systimestamp not null
+    )`);
+    const plan = await install("choices", kinds);
+    expect(engine.render(plan)).toContain(`"kind_probabilities" clob`);
+    await admin.query(
+      `insert into "${OWNER}"."choices" ("id", "title", "description") values (1, 'Puppy', 'Gift card')`,
+    );
+    const connector = await open("choices", kinds);
+    const watch = connector.watch()[Symbol.asyncIterator]();
+    expect((await watch.next()).value).toEqual(["1"]);
+    await watch.return?.();
+    const hash = (await connector.read(["1"])).rows[0]?.hash ?? "";
+    const chosen: RecordDecision = {
+      decisions: {
+        kind: {
+          kind: "decided",
+          value: options[0]?.name ?? "",
+          probabilityOrConfidence: 0.6,
+          probabilities: keyed,
+        },
+      },
+      status: "done",
+    };
+    expect(await connector.write("1", chosen, hash)).toEqual({ written: true });
+    expect(await probabilitiesOf("choices", "kind", "1")).toEqual(keyed);
+
+    // The column is not part of the state: the row hashes as before, and the stored hash a poll
+    // compares it with is that hash, so no poll asks it again (the rule PGlite runs end to end).
+    expect((await connector.read(["1"])).rows[0]?.hash).toBe(hash);
+    const [stamp] = await admin.query(
+      `select "facetdb_state_hash" as h from "${OWNER}"."choices" where "id" = 1`,
+    );
+    expect(stamp?.["h"]).toBe(hash);
+
+    const review: RecordDecision = {
+      decisions: { kind: { kind: "needs_review" } },
+      status: "needs_review",
+    };
+    expect(await connector.write("1", review, hash)).toEqual({ written: true });
+    const [row] = await admin.query(
+      `select "kind_confidence" as c from "${OWNER}"."choices" where "id" = 1`,
+    );
+    expect(row?.["c"]).toBeNull();
+    expect(await probabilitiesOf("choices", "kind", "1")).toBeNull();
+  });
 
   it.each([
     ["listings", LOWER_SET, '"listings"', "1"],
@@ -575,7 +681,7 @@ describe.skipIf(skipUnless("ORACLE_URL"))("Oracle as a polling dialect", { timeo
 
   describe("the connector contract", () => {
     const questionSet: QuestionSet = {
-      questions: CONTRACT_QUESTIONS,
+      questions: [...CONTRACT_QUESTIONS, CONTRACT_PROBABILITIES_QUESTION],
       read: ["subject", "body"],
       model: "jev-1.14.0",
       thresholds: {},
@@ -638,8 +744,8 @@ describe.skipIf(skipUnless("ORACLE_URL"))("Oracle as a polling dialect", { timeo
               [key, state["subject"] ?? null, state["body"] ?? null],
             );
           },
-          // The polling connector does not write `_probabilities` yet.
-          probabilities: "not-yet",
+          probabilities: "written",
+          probabilitiesOf: (key) => probabilitiesOf("tickets", "team", key),
           decisionOf: async (key) => {
             const found = (await connector.current([key])).get(key);
             return found === undefined

@@ -10,7 +10,12 @@ import type {
   RecordKey,
   StateValue,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock, runConnectorContract } from "@facetdb/core/testing";
+import {
+  CONTRACT_PROBABILITIES_QUESTION,
+  CONTRACT_QUESTIONS,
+  FakeClock,
+  runConnectorContract,
+} from "@facetdb/core/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createPollingConnector } from "../connector/index.ts";
 import type { PollingClient, PollingConnect, SqlDialect } from "../dialect/index.ts";
@@ -258,10 +263,128 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     );
   }
 
-  async function workerConnector(): Promise<OpenConnector> {
-    const connector = await engine.open(target, workerUrl, deps);
+  async function workerConnector(at: EngineTarget = target): Promise<OpenConnector> {
+    const connector = await engine.open(at, workerUrl, deps);
     opened.push(connector);
     return connector;
+  }
+
+  /**
+   * A choice's stored `<question>_probabilities`, read as the jsonb's own text and parsed: NULL is
+   * null, and a value stored as a JSON string (the text encoded twice) fails.
+   */
+  async function probabilitiesOf(
+    table: string,
+    question: string,
+    key: RecordKey,
+  ): Promise<Readonly<Record<string, number>> | null> {
+    const [row] = await admin.query(
+      `select jsonb_typeof("${question}_probabilities") as kind, "${question}_probabilities"::text as text from ${table} where id = $1`,
+      [key],
+    );
+    if (row === undefined || row["text"] === null) {
+      return null;
+    }
+    if (row["kind"] !== "object") {
+      throw new Error(
+        `${question}_probabilities holds a JSON ${String(row["kind"])}, not an object`,
+      );
+    }
+    return JSON.parse(String(row["text"])) as Readonly<Record<string, number>>;
+  }
+
+  it("writes a choice's probabilities as the worker login: 255 options past 32,767 bytes read back keyed and unrounded, NULL in review, and the next poll finds nothing changed", async () => {
+    const options = Array.from({ length: 255 }, (_, index) => ({
+      name: `option ${index} O'Brien "q" \\ ${"é".repeat(60)} ✓`,
+      description: `Option ${index}`,
+    }));
+    const kinds: EngineTarget = {
+      ...target,
+      questionSet: {
+        ...listings,
+        questions: [
+          {
+            type: "choice",
+            name: "kind",
+            instructions: "Which kind of listing is this?",
+            options,
+            stakes: "low",
+            storeProbabilities: true,
+          },
+        ],
+      },
+    };
+    const keyed = Object.fromEntries(
+      options.map((option, index) => [option.name, 1 / (index + 3)]),
+    );
+    expect(Buffer.byteLength(JSON.stringify(keyed))).toBeGreaterThan(32_767);
+    await createListings();
+    // The worker login this case needs is its own: made here and removed in the `finally`, so a
+    // case after it (the first install's, which needs the login missing) finds the node as before.
+    const loginWasThere =
+      (await root.query("select 1 from [show users] where username = 'facetdb_worker'")).length > 0;
+    await root.query("create user if not exists facetdb_worker");
+    try {
+      await answerWithProbabilities(kinds, options, keyed);
+    } finally {
+      for (const connector of opened.splice(0)) {
+        await connector.close();
+      }
+      if (!loginWasThere) {
+        // Its rights first: CockroachDB drops no user that still holds a grant.
+        await admin.query("drop table if exists listings");
+        await admin.query("revoke usage on schema public from facetdb_worker");
+        await root.query("drop user if exists facetdb_worker");
+      }
+    }
+    expect(
+      (await root.query("select 1 from [show users] where username = 'facetdb_worker'")).length > 0,
+    ).toBe(loginWasThere);
+  });
+
+  /** As the worker login: install, poll, answer with the list, poll again, review. */
+  async function answerWithProbabilities(
+    kinds: EngineTarget,
+    options: readonly { readonly name: string }[],
+    keyed: Readonly<Record<string, number>>,
+  ): Promise<void> {
+    const plan = planned(await engine.planInstall(kinds, adminUrl, deps));
+    expect((await engine.run(kinds, plan, adminUrl, deps)).stopped).toBeUndefined();
+    await edit("1", "Puppy for sale", 1_700_000_001);
+
+    const connector = await workerConnector(kinds);
+    const iterator = connector.watch()[Symbol.asyncIterator]();
+    expect(await yieldedWithin(iterator.next(), clock, 1)).toEqual(["1"]);
+    const [claimed] = await connector.claim(1);
+    expect(claimed).toBe("1");
+    const hash = (await connector.read(["1"])).rows[0]?.hash ?? "";
+    const chosen: RecordDecision = {
+      decisions: {
+        kind: {
+          kind: "decided",
+          value: options[0]?.name ?? "",
+          probabilityOrConfidence: 0.6,
+          probabilities: keyed,
+        },
+      },
+      status: "done",
+    };
+    expect(await connector.write("1", chosen, hash)).toEqual({ written: true });
+    await connector.ack(["1"]);
+    expect(await probabilitiesOf("listings", "kind", "1")).toEqual(keyed);
+
+    // The column is not part of the state: the row hashes as before, and no poll asks it again.
+    expect((await connector.read(["1"])).rows[0]?.hash).toBe(hash);
+    expect(await yieldedWithin(iterator.next(), clock, 3)).toBe("quiet");
+
+    const review: RecordDecision = {
+      decisions: { kind: { kind: "needs_review" } },
+      status: "needs_review",
+    };
+    expect(await connector.write("1", review, hash)).toEqual({ written: true });
+    const [row] = await admin.query("select kind_confidence from listings where id = '1'");
+    expect(row?.["kind_confidence"]).toBeNull();
+    expect(await probabilitiesOf("listings", "kind", "1")).toBeNull();
   }
 
   it("installs the listings fixture by the polling engine's plan: on the --insecure node the login's statement is refused for its password after the columns ran, and a fresh plan, once the login is made by hand, completes it", async () => {
@@ -611,7 +734,7 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
             key: "id",
             onChange: "keep",
             questionSet: {
-              questions: CONTRACT_QUESTIONS,
+              questions: [...CONTRACT_QUESTIONS, CONTRACT_PROBABILITIES_QUESTION],
               read: ["subject", "body"],
               model: "jev-1.14.0",
               thresholds: {},
@@ -638,8 +761,8 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
             [key, state["subject"], state["body"], tick],
           );
         },
-        // The polling connector does not write `_probabilities` yet.
-        probabilities: "not-yet",
+        probabilities: "written",
+        probabilitiesOf: (key: RecordKey) => probabilitiesOf("tickets", "team", key),
         decisionOf: async (key: RecordKey): Promise<RecordDecision | null> => {
           const [row] = await admin.query(
             `select facetdb_status as status, not_priority as value, not_priority_probability::text as probability,

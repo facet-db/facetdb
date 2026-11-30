@@ -297,6 +297,14 @@ export type SqlDialect = {
     /** A boolean as the driver returned it, read back; anything else is a boundary error. */
     read(value: unknown): boolean;
   };
+  /**
+   * A JSON value bound as text into a `json` column (`types.json`), the placeholder as `write` puts
+   * it in its `set` list: a choice's `<name>_probabilities`. Postgres and CockroachDB cast it
+   * (`$3::jsonb`); Oracle, whose `json` column is a `clob`, takes the bare placeholder, the driver
+   * binding a string of any length to the CLOB (never cut at a VARCHAR2's 4000 bytes). A NULL bind
+   * passes through the same text.
+   */
+  jsonBind(placeholder: string): string;
   /** The time a bind parameter holds as milliseconds since the epoch: what `write` stamps. */
   timeFromMs(placeholder: string): string;
   /** A time column as milliseconds since the epoch, as text: what `current` reads back. */

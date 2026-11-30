@@ -148,6 +148,8 @@ export const plainDialect: SqlDialect = {
     hash: "varchar(64)",
   },
   falseValue: "false",
+  // Its `json` is a `clob`: JSON text binds to it as it is, as on Oracle.
+  jsonBind: (placeholder) => placeholder,
   timeFromMs: (placeholder) =>
     `timestamp '1970-01-01 00:00:00' + ${placeholder} * interval '0.001' second`,
   msOfTime: (column) => `cast(epoch_ms(${quoteIdent(column)}) as varchar(20))`,
