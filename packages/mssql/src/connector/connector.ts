@@ -32,7 +32,13 @@ import {
   readKey,
   tableNames,
 } from "../install/index.ts";
-import { type MssqlClient, type MssqlRow, quoteName, quoteString } from "../sql/index.ts";
+import {
+  type MssqlClient,
+  type MssqlRow,
+  quoteName,
+  quoteString,
+  temporaryError,
+} from "../sql/index.ts";
 import {
   createTrackedCapture,
   NO_CURSORS,
@@ -40,7 +46,14 @@ import {
   type TrackedCapture,
   warnOnStderr,
 } from "./change-tracking.ts";
-import { connectMssqlPool, DEFAULT_MAX_CONNECTIONS, type MssqlPoolConnect } from "./client.ts";
+import {
+  connectMssqlPool,
+  DEFAULT_MAX_CONNECTIONS,
+  databaseOf,
+  type MssqlPoolConnect,
+  outlasted,
+  TEMPORARY_WINDOW_MS,
+} from "./client.ts";
 
 /**
  * The SQL Server and Azure SQL runtime connector. The trigger the install makes queues a changed
@@ -151,6 +164,10 @@ export type MssqlConnectorDeps = {
   readonly warn?: (line: string) => void;
   /** Where the line saying whether this worker polls Change Tracking goes: stderr by default. */
   readonly note?: (line: string) => void;
+  /** The process's stop (`OpenOptions.stopSignal`): it ends a reconnect's wait at once. */
+  readonly stopSignal?: () => AbortSignal;
+  /** The reconnect backoff's jitter source; `Math.random` when absent. */
+  readonly random?: () => number;
 };
 
 export type MssqlConnector = OpenConnector & {
@@ -359,7 +376,14 @@ export async function createMssqlConnector(
       fix: 'remove storage: "side-table" or capture: "change-tracking" from the source in facetdb.config.ts, then run facetdb migrate',
     });
   }
+  // Both pools wait out a temporary error on the worker's clock, and stop waiting at its stop.
+  const poolOptions = {
+    clock,
+    ...(deps.stopSignal === undefined ? {} : { stopSignal: deps.stopSignal }),
+    ...(deps.random === undefined ? {} : { random: deps.random }),
+  };
   const pool: MssqlClient = (deps.connect ?? connectMssqlPool)(url, {
+    ...poolOptions,
     maxConnections: deps.maxConnections ?? DEFAULT_MAX_CONNECTIONS,
   });
   let facts: TableFacts;
@@ -455,7 +479,7 @@ export async function createMssqlConnector(
   // The poller's lock lives in a session of its own, kept while the connector is open.
   const lockSession: MssqlClient | undefined =
     target.capture === "change-tracking"
-      ? (deps.connect ?? connectMssqlPool)(url, { maxConnections: 1 })
+      ? (deps.connect ?? connectMssqlPool)(url, { ...poolOptions, maxConnections: 1 })
       : undefined;
   const tracking: TrackedCapture | undefined =
     lockSession !== undefined
@@ -583,19 +607,40 @@ export async function createMssqlConnector(
     // Keys already announced and still waiting are not announced again; a key claimed and queued
     // again is.
     let announced = new Set<RecordKey>();
+    /** When the ticks began failing with a temporary error, in a row; undefined while they work. */
+    let failingSince: number | undefined;
     while (!isClosed()) {
-      // With Change Tracking no trigger queues a change: the poll does, first.
-      await tracking?.poll();
-      const waiting = (
-        await pool.query(
-          `select top (@p2) j.[record_key] as record_key from ${jobs} j with (readpast) where j.[table_name] = @p1 and j.[claimed_at] is null`,
-          [queued, WATCH_BATCH],
-        )
-      ).map((row) => textOf(row, "record_key"));
-      const fresh = waiting.filter((one) => !announced.has(one));
-      announced = new Set(waiting);
-      if (fresh.length > 0) {
-        yield fresh;
+      let waiting: RecordKey[] | undefined;
+      try {
+        // With Change Tracking no trigger queues a change: the poll does, first.
+        await tracking?.poll();
+        waiting = (
+          await pool.query(
+            `select top (@p2) j.[record_key] as record_key from ${jobs} j with (readpast) where j.[table_name] = @p1 and j.[claimed_at] is null`,
+            [queued, WATCH_BATCH],
+          )
+        ).map((row) => textOf(row, "record_key"));
+        failingSince = undefined;
+      } catch (error) {
+        // A statement the server answered with a temporary error (40501 busy, 40197 during a
+        // reconfiguration) is a tick that read nothing, tried again at the next: the announcement
+        // reads only, and the poll reads the same changes again (at least once). Two minutes of
+        // them in a row, and the watch ends in words that say it is temporary.
+        const number = temporaryError(error);
+        if (number === undefined) {
+          throw error;
+        }
+        failingSince ??= clock.now();
+        if (clock.now() - failingSince >= TEMPORARY_WINDOW_MS) {
+          throw outlasted(number, databaseOf(url), error);
+        }
+      }
+      if (waiting !== undefined) {
+        const fresh = waiting.filter((one) => !announced.has(one));
+        announced = new Set(waiting);
+        if (fresh.length > 0) {
+          yield fresh;
+        }
       }
       if (isClosed()) {
         return;

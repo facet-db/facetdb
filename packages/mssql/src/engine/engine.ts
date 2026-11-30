@@ -102,27 +102,25 @@ export function createMssqlEngine(options: MssqlEngineOptions = {}): DatabaseEng
       if (refused !== undefined) {
         throw new EngineRefusal(refused);
       }
-      if (target.capture !== "change-tracking") {
-        return createMssqlConnector(target, url, {
-          clock: openOptions.clock,
-          connect: pool,
-          ...(openOptions.workerId === undefined ? {} : { workerId: openOptions.workerId }),
-          ...(openOptions.maxConnections === undefined
-            ? {}
-            : { maxConnections: openOptions.maxConnections }),
-        });
-      }
-      const store = lazyCursors(openCursors, openOptions.allowInsecure);
-      const connector = await createMssqlConnector(target, url, {
+      const shared = {
         clock: openOptions.clock,
         connect: pool,
-        cursors: store.cursors,
-        warn,
-        note,
         ...(openOptions.workerId === undefined ? {} : { workerId: openOptions.workerId }),
         ...(openOptions.maxConnections === undefined
           ? {}
           : { maxConnections: openOptions.maxConnections }),
+        // The worker's stop ends a reconnect's backoff at once.
+        ...(openOptions.stopSignal === undefined ? {} : { stopSignal: openOptions.stopSignal }),
+      };
+      if (target.capture !== "change-tracking") {
+        return createMssqlConnector(target, url, shared);
+      }
+      const store = lazyCursors(openCursors, openOptions.allowInsecure);
+      const connector = await createMssqlConnector(target, url, {
+        ...shared,
+        cursors: store.cursors,
+        warn,
+        note,
       });
       return {
         ...connector,

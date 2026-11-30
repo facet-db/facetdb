@@ -391,7 +391,10 @@ describe.skipIf(skipUnless("MSSQL_URL"))("the connector on MSSQL_URL", () => {
   it("runs every pooled session at read committed with xact_abort on and deadlock_priority low, so a deadlock with the application ends the worker's statement", async () => {
     const made = await world();
     await made.install();
-    const pool = connectMssqlPool(made.urls.worker, { maxConnections: 2 });
+    const pool = connectMssqlPool(made.urls.worker, {
+      maxConnections: 2,
+      clock: new FakeClock(START),
+    });
     try {
       const sessions = await Promise.all(
         [1, 2, 3].map(() =>

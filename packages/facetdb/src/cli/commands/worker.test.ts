@@ -574,12 +574,25 @@ describe("facetdb worker", () => {
       });
       return {
         database,
+        engine: mongo,
         options: {
           config: mongoConfig,
           engines: [lazyEngine("mongodb", () => Promise.resolve(mongo))],
         },
       };
     }
+
+    it("hands the process's stop to the engine's open, so a connector's own wait ends with it", async () => {
+      const { engine, options } = mongoWorld();
+      const stop = new AbortController();
+
+      await run(["worker", "--once", "--no-http"], { ...options, stop: stop.signal });
+
+      expect(engine.openedWith.length).toBeGreaterThan(0);
+      for (const given of engine.openedWith) {
+        expect(given.stopSignal?.()).toBe(stop.signal);
+      }
+    });
 
     it("prints its keys as the user writes them in the answered lines, never its tags", async () => {
       const { database, options } = mongoWorld();

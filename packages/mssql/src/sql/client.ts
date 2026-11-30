@@ -65,6 +65,98 @@ function errorNumber(error: unknown): number | undefined {
 }
 
 /**
+ * Azure SQL's temporary errors, by the server's number, as Microsoft's "Troubleshoot transient
+ * connection errors" for Azure SQL Database lists them: 40613 (the database is not currently
+ * available: a reconfiguration, a failover, a serverless database resuming), 4060 (cannot open the
+ * database the login asked for: the same moments, or a name that is wrong for good), 40197 (the
+ * service met an error processing the request, sent during a reconfiguration), 40501 (the service
+ * is busy: retry after 10 seconds), and 49918, 49919, 49920 (not enough resources, too many create
+ * or update operations, too many operations in progress). tedious's own list
+ * (`transient-error-lookup.js`) holds 4060, 40197, 40501 and 40613, and the elastic-pool limits
+ * 10928 and 10929, which are left out here: a pool at its session limit stays there until its
+ * sessions end, which a two-minute wait does not mend.
+ */
+export const TEMPORARY_ERRORS: ReadonlySet<number> = new Set([
+  40613, 4060, 40197, 40501, 49918, 49919, 49920,
+]);
+
+/** The temporary errors that say the service is busy rather than the database away. */
+const BUSY_ERRORS: ReadonlySet<number> = new Set([40501, 49918, 49919, 49920]);
+
+/**
+ * The server's error numbers of a failed login, as `openSession` keeps them on tedious's error.
+ * tedious reports every refused login as one `ConnectionError` with the code `ELOGIN` and the
+ * message of the server's last error message alone, no number (`Login7TokenHandler.onErrorMessage`
+ * in `lib/token/handler.js`); SQL Server answers a database it cannot open with two (4060, then
+ * 18456 "Login failed for user"), so the message says only that the login failed. Each of the
+ * server's error messages is emitted as `errorMessage` with its number first, which `openSession`
+ * gathers for the login: the number, never the words, which follow the server's language.
+ */
+const LOGIN_ERRORS = "loginErrors";
+
+/** The numbers `openSession` kept on a failed login's error (a boundary: read, not trusted). */
+function loginErrors(error: unknown): readonly number[] {
+  if (typeof error !== "object" || error === null || !(LOGIN_ERRORS in error)) {
+    return [];
+  }
+  const numbers: unknown = (error as Readonly<Record<string, unknown>>)[LOGIN_ERRORS];
+  return Array.isArray(numbers)
+    ? numbers.filter((one): one is number => typeof one === "number")
+    : [];
+}
+
+/** tedious's code on its own errors (`ELOGIN`, `ESOCKET`, …), when it has one. */
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) {
+    return undefined;
+  }
+  return typeof error.code === "string" ? error.code : undefined;
+}
+
+/**
+ * The temporary error a driver's error is (`TEMPORARY_ERRORS`), by its number, or undefined for
+ * any other: the server's `number` on a statement's error (tedious's `RequestError`, or the one
+ * `serverFailure` makes of several), else, on a refused login (`ELOGIN`, which has no number), the
+ * numbers of the login's own error messages (`openSession`). Nothing is read from a message's
+ * words, so a server answering in another language is read the same; a login error with no number
+ * at all (tedious's own "Login failed.") is not temporary, and stays what it was: a refusal.
+ */
+export function temporaryError(error: unknown): number | undefined {
+  const number = errorNumber(error);
+  if (number !== undefined) {
+    return TEMPORARY_ERRORS.has(number) ? number : undefined;
+  }
+  if (errorCode(error) !== "ELOGIN") {
+    return undefined;
+  }
+  return loginErrors(error).find((one) => TEMPORARY_ERRORS.has(one));
+}
+
+/**
+ * What a temporary error says of the database, the connector's words once its two minutes are over
+ * and doctor's alike: not available yet, and why that is temporary. 4060 says only that the login
+ * could not open the database, which has three causes the number cannot tell apart: the database
+ * not available yet, a wrong name, or a login with no user in that database (a dropped user on SQL
+ * Server or Managed Instance); the words name all three.
+ */
+export function unavailableWords(number: number, database: string): string {
+  if (BUSY_ERRORS.has(number)) {
+    return `the database ${database} is too busy to take a connection (Azure SQL, SQL Server error ${number})`;
+  }
+  return number === 4060
+    ? `the worker login cannot open the database ${database} (SQL Server error 4060): it is not available yet (Azure SQL reconfiguring, or a serverless database resuming), its name in the connection string is wrong, or the login has no user in it`
+    : `the database ${database} is not available yet (Azure SQL reconfiguring, or a serverless database resuming; SQL Server error ${number})`;
+}
+
+/** The error of a login that failed, with the server's numbers for it kept (`LOGIN_ERRORS`). */
+export function withLoginErrors(error: unknown, numbers: readonly number[]): unknown {
+  if (numbers.length === 0 || typeof error !== "object" || error === null) {
+    return error;
+  }
+  return Object.assign(error, { [LOGIN_ERRORS]: [...numbers] });
+}
+
+/**
  * A server failure as one error. SQL Server often answers one statement with several errors (a
  * column drop that an index depends on says 5074, then 4922), and tedious hands them over as an
  * AggregateError with no message and no number: its messages are joined and the first one's number
@@ -206,7 +298,20 @@ export async function openSession(config: ConnectionConfiguration): Promise<Mssq
     session.broken = error;
     session.fail?.(error);
   });
-  await settled((done) => connection.connect(done));
+  // The server's error messages during the login, by number: tedious's `ELOGIN` keeps only the last
+  // one's words, and a temporary error is told by its number (`temporaryError`).
+  const refusedBy: number[] = [];
+  const onLoginError = (message: { readonly number: number }) => {
+    refusedBy.push(message.number);
+  };
+  connection.on("errorMessage", onLoginError);
+  try {
+    await settled((done) => connection.connect(done));
+  } catch (error) {
+    throw withLoginErrors(error, refusedBy);
+  } finally {
+    connection.removeListener("errorMessage", onLoginError);
+  }
   const query: MssqlQuery = (text, params = []) => execute(session, text, params);
   return {
     query,

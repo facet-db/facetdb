@@ -9,6 +9,7 @@ import {
   type PassReport,
 } from "@facetdb/core";
 import { FakeAlertStore } from "@facetdb/core/testing";
+import { MssqlUnavailableError } from "@facetdb/mssql";
 import { doctorVerdict, hideSecrets, losesAccess, secretParts } from "@facetdb/server";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { facetdb, noul, type ProjectConfig, type SourceConfig } from "../../config/index.ts";
@@ -694,6 +695,24 @@ describe("Connector lost access at the failure of a loop", () => {
     // One stop after another, inside 30 minutes: the one alert.
     expect(t.store.history.map((line) => line.event.kind)).toEqual(["source_stopped"]);
     expect(t.store.active.has(lostKey)).toBe(false);
+  });
+
+  it("reads Azure SQL's temporary error past its two minutes as no refused login: Source stopped, tried again", async () => {
+    const t = setup();
+    const away = new MssqlUnavailableError(
+      "the database listings is not available yet (Azure SQL reconfiguring, or a serverless database resuming; SQL Server error 40613): temporary, but still so after 2 minutes of retries",
+      40613,
+      {
+        cause: Object.assign(new Error("Database 'listings' is not available"), { code: "ELOGIN" }),
+      },
+    );
+    expect(refusalOf(away)).toBeUndefined();
+    t.raisers.stopped(LISTINGS, away, { why: away.message, retryAt: START + 60_000 });
+    await t.raisers.settled();
+    expect(t.store.history.map((line) => line.event.kind)).toEqual(["source_stopped"]);
+    expect(t.store.active.has(lostKey)).toBe(false);
+    expect(JSON.stringify(t.store.history)).toContain("Retrying on its own.");
+    expect(JSON.stringify(t.store.history)).not.toContain("password");
   });
 
   it("raises a plugin's refused credential in the source connector's words, and a SourceAccessLost in other words not at all", async () => {

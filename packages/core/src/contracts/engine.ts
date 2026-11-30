@@ -458,6 +458,13 @@ export type OpenOptions = EngineDeps & {
    * two, so no lane waits for a connection.
    */
   readonly maxConnections?: number;
+  /**
+   * The process's stop: a wait of the connector's own, such as a reconnect's backoff while the
+   * database is temporarily unavailable, ends at once when it aborts, failing the call that waited,
+   * so a worker told to stop never sits out a retry. Asked for only when such a wait begins;
+   * without it a wait ends with `close` or its own bound.
+   */
+  readonly stopSignal?: () => AbortSignal;
 };
 
 /** How many rows an inspection samples from the chosen table. */

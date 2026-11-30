@@ -9,6 +9,10 @@ export {
   type MssqlSession,
   openSession,
   serverFailure,
+  TEMPORARY_ERRORS,
+  temporaryError,
+  unavailableWords,
+  withLoginErrors,
 } from "./client.ts";
 export { qualifiedName, quoteName, quoteString } from "./identifier.ts";
 export {

@@ -31,6 +31,8 @@ import {
   type MssqlQuery,
   parseMssqlUrl,
   quoteName,
+  temporaryError,
+  unavailableWords,
   withoutSecrets,
   workerUrlRefusal,
 } from "../sql/index.ts";
@@ -599,16 +601,28 @@ export async function doctorChecks(
   } catch (error) {
     const message = withoutSecrets(error instanceof Error ? error.message : String(error), [url]);
     const done = checks.filter((check) => order.some(({ name }) => name === check.name));
-    if (done.length > 0) {
-      // Connected, then a read of the catalog failed: that check fails, the rest are not looked at.
+    // Azure SQL's temporary errors, in the connector's words, with no wait here: doctor answers
+    // within its step, and says to try again; 4060's other two causes, a wrong name and a login
+    // with no user in the database, are named too, since the number cannot tell them apart.
+    const temporary = temporaryError(error);
+    if (temporary !== undefined || done.length > 0) {
+      // The check in hand fails and the rest are not looked at: a temporary error at any check, the
+      // database check among them, or a read of the catalog that failed once connected.
       const at = order[done.length]?.name ?? "queue";
+      const failed = fail(
+        at,
+        temporary === undefined
+          ? `reading ${names.label} as the worker login failed: ${message}`
+          : `"${target.source}": ${unavailableWords(temporary, where)}`,
+        temporary === undefined
+          ? "run facetdb migrate, which grants the worker what it needs, then run facetdb doctor again"
+          : temporary === 4060
+            ? `run facetdb doctor again in a minute; if it still fails, check the database name in ${subject} and that the worker login has a user in that database (run facetdb migrate to make it)`
+            : "this is temporary: run facetdb doctor again in a minute",
+      );
       return [
         ...checks,
-        fail(
-          at,
-          `reading ${names.label} as the worker login failed: ${message}`,
-          "run facetdb migrate, which grants the worker what it needs, then run facetdb doctor again",
-        ),
+        done.length === 0 ? { ...failed, unreachable: true } : failed,
         ...skipped(done.length + 1, `not checked: the ${at} check could not finish`),
       ];
     }

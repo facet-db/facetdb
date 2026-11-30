@@ -1,4 +1,4 @@
-import type { Clock } from "@facetdb/core";
+import { backoffDelayMs, type Clock } from "@facetdb/core";
 import { RetryableError } from "../errors.ts";
 
 // TypeSafe's rules (https://docs.typesafe.ai/api/errors.md): only 429 and 529 are retried. 400, 401,
@@ -61,8 +61,7 @@ export function createBackoff(options: BackoffOptions): Backoff {
     if (error.retryAfterMs !== undefined) {
       return error.retryAfterMs;
     }
-    const grown = Math.min(maxMs, baseMs * factor ** attempt);
-    return Math.round(grown * (1 - jitter * random()));
+    return backoffDelayMs({ baseMs, factor, maxMs, jitter }, attempt, random);
   }
 
   async function run<T>(

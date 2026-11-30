@@ -18,7 +18,14 @@ import {
   type TableNames,
   versionText,
 } from "../install/index.ts";
-import { type MssqlClient, type MssqlRow, quoteName, quoteString } from "../sql/index.ts";
+import {
+  type MssqlClient,
+  type MssqlRow,
+  quoteName,
+  quoteString,
+  temporaryError,
+} from "../sql/index.ts";
+import { MssqlUnavailableError } from "./client.ts";
 
 /**
  * The worker's half of Change Tracking as the capture. With no trigger on the table, the
@@ -73,7 +80,11 @@ import { type MssqlClient, type MssqlRow, quoteName, quoteString } from "../sql/
  * `kill` mid-statement): that tick reads it as not held, the pool of one lets go of the dead
  * connection, and the next tick asks for the lock on a new one, so the watch goes on. A connection
  * the server refuses to make again (`ELOGIN`: the login disabled, its password changed) ends the
- * watch in words, since every later tick would meet it too and poll nothing.
+ * watch in words, since every later tick would meet it too and poll nothing. Azure SQL's temporary
+ * errors (40613, 4060 and the others of `TEMPORARY_ERRORS`) are not such a refusal, though tedious
+ * reports a login's as `ELOGIN` too: the pool of one waits them out for two minutes, and one still
+ * met then, or met by the lock's statement itself, reads as a dropped connection, the lock asked
+ * for again at the next tick.
  *
  * Retention is the risk: the database keeps changes for its retention (two days at least, install
  * refuses less), and a stored version older than `change_tracking_min_valid_version` means the
@@ -570,10 +581,10 @@ select top (@p2) ${changedKey} as k, convert(nvarchar(20), ct.sys_change_version
 
   /**
    * The lock's statement on its own session: whether the session holds the lock, or the driver's
-   * words when the connection was dropped (`droppedConnection`). Anything else ends the watch: a
-   * server's error below severity 20 (a right refused, a statement it cannot run), and a connection
-   * the server refused to make again (a login disabled or its password changed, `ELOGIN`), which
-   * every later tick would meet the same way, polling nothing.
+   * words when the connection was dropped (`droppedConnection`) or is away for a temporary error.
+   * Anything else ends the watch: a server's error below severity 20 (a right refused, a statement
+   * it cannot run), and a connection the server refused to make again (a login disabled or its
+   * password changed, `ELOGIN`), which every later tick would meet the same way, polling nothing.
    */
   async function askLock(
     text: string,
@@ -583,7 +594,14 @@ select top (@p2) ${changedKey} as k, convert(nvarchar(20), ct.sys_change_version
       return row?.["held"] === 1 ? { held: true } : { held: false };
     } catch (error) {
       const words = error instanceof Error ? error.message : String(error);
-      if (droppedConnection(error)) {
+      // Azure SQL's temporary errors (a reconfiguration, a serverless database resuming) come as
+      // `ELOGIN` too, after the pool's two minutes of retries as MssqlUnavailableError: the
+      // connection is away for now, not refused, so the lock is asked for again at the next tick.
+      if (
+        droppedConnection(error) ||
+        temporaryError(error) !== undefined ||
+        error instanceof MssqlUnavailableError
+      ) {
         return { held: false, dropped: words };
       }
       if (errorCode(error) === "ELOGIN") {

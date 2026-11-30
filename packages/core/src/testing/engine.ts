@@ -183,6 +183,8 @@ export class FakeEngine implements DatabaseEngine {
   readonly inspected: (string | null)[] = [];
   readonly runs: FakeRun[] = [];
   readonly opened: FakeOpenConnector[] = [];
+  /** The options each `open` was given, in order (the stop a connector's waits end on). */
+  readonly openedWith: OpenOptions[] = [];
   readonly #label: (target: EngineTarget, url: string) => string;
   readonly #plans: FakePlans;
   readonly #runNotes: ((target: EngineTarget, plan: EnginePlan) => readonly string[]) | undefined;
@@ -371,6 +373,7 @@ export class FakeEngine implements DatabaseEngine {
     }
     const connector = new FakeOpenConnector(this.#database);
     this.opened.push(connector);
+    this.openedWith.push(options);
     return connector;
   }
 

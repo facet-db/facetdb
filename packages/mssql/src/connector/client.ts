@@ -1,3 +1,4 @@
+import { type BackoffCurve, backoffDelayMs, type Clock } from "@facetdb/core";
 import type { ConnectionConfiguration } from "tedious";
 import {
   connectionConfig,
@@ -5,6 +6,8 @@ import {
   type MssqlSession,
   openSession,
   parseMssqlUrl,
+  temporaryError,
+  unavailableWords,
 } from "../sql/index.ts";
 
 /**
@@ -27,6 +30,12 @@ import {
 export type MssqlPoolOptions = {
   /** The most connections open at once: the worker's in-flight limit plus two (`OpenOptions`). */
   readonly maxConnections: number;
+  /** The clock a reconnect's backoff waits on and its two minutes are counted by. */
+  readonly clock: Clock;
+  /** The process's stop (`OpenOptions.stopSignal`): a backoff's wait ends at once when it aborts. */
+  readonly stopSignal?: () => AbortSignal;
+  /** The jitter's random source, a number in [0, 1); `Math.random` when absent. */
+  readonly random?: () => number;
 };
 
 /** Opens a pool for the worker login's connection string: the composition root passes this, or a fake. */
@@ -55,11 +64,74 @@ export const WORKER_REQUEST_TIMEOUT_MS = 60_000;
  */
 export const SESSION_STATEMENTS: readonly string[] = ["set deadlock_priority low"];
 
-/** tedious's options for the worker's connections: the URL's, with the worker's request timeout. */
+/**
+ * tedious's options for the worker's connections: the URL's, with the worker's request timeout, and
+ * none of tedious's own retries of a temporary login error (three, 500 ms apart, on a timer of its
+ * own): the pool retries them on its clock instead, for `TEMPORARY_WINDOW_MS`.
+ */
 export function workerConfig(url: string): ConnectionConfiguration {
   const config = connectionConfig(parseMssqlUrl(url));
-  return { ...config, options: { ...config.options, requestTimeout: WORKER_REQUEST_TIMEOUT_MS } };
+  return {
+    ...config,
+    options: {
+      ...config.options,
+      requestTimeout: WORKER_REQUEST_TIMEOUT_MS,
+      maxRetriesOnTransientErrors: 0,
+    },
+  };
 }
+
+/**
+ * How long the pool keeps opening a connection that fails with a temporary error: two minutes,
+ * counted from the first try, which covers an Azure SQL reconfiguration and a serverless database
+ * resuming (up to a minute). Past it the error surfaces as `MssqlUnavailableError`.
+ */
+export const TEMPORARY_WINDOW_MS = 120_000;
+
+/**
+ * The waits between those tries, on core's backoff curve: from 6.25 seconds, doubling, at most 30,
+ * a fifth of each taken off at random, so the first is never under the five seconds Microsoft asks
+ * for before a first retry ("Troubleshoot transient connection errors"), and the many workers of a
+ * database that went away at once do not come back in step.
+ */
+export const RECONNECT_CURVE: BackoffCurve = {
+  baseMs: 6_250,
+  factor: 2,
+  maxMs: 30_000,
+  jitter: 0.2,
+};
+
+/** 40501 (the service is busy) asks for a retry after 10 seconds: no wait after it is shorter. */
+export const BUSY_RETRY_MS = 10_000;
+
+/**
+ * A temporary error that outlasted `TEMPORARY_WINDOW_MS`, or the stop that ended the wait for it,
+ * in FacetDB's words. It carries no driver code and no server number, so nothing reads it as a
+ * refused login (`ELOGIN`) or as a temporary error to wait out again: the call fails, and the
+ * worker's fleet stops the source and tries it again later, as it does any failure that is not a
+ * refusal. `serverError` keeps the number for a caller that reasons on it.
+ */
+export class MssqlUnavailableError extends Error {
+  readonly serverError: number;
+
+  constructor(message: string, serverError: number, options: { readonly cause: unknown }) {
+    super(message, options);
+    this.name = "MssqlUnavailableError";
+    this.serverError = serverError;
+  }
+}
+
+/** A temporary error still met once `TEMPORARY_WINDOW_MS` of retries are over, in words. */
+export function outlasted(number: number, database: string, cause: unknown): MssqlUnavailableError {
+  return new MssqlUnavailableError(
+    `${unavailableWords(number, database)}${number === 4060 ? ";" : ": temporary, but"} still so after ${TEMPORARY_WINDOW_MS / 60_000} minutes of retries`,
+    number,
+    { cause },
+  );
+}
+
+/** One connection opened and ready for statements, or the driver's error. */
+export type OpenSession = () => Promise<MssqlSession>;
 
 type Waiter = {
   readonly resolve: (session: MssqlSession) => void;
@@ -67,35 +139,125 @@ type Waiter = {
 };
 
 /**
- * The pool: a statement takes a free connection, opens one while fewer than `maxConnections` are
- * open, or waits for the first to come back. A connection a socket error ended is let go and not
- * handed out again. A connection string that cannot be read throws here, before anything connects.
+ * The pool over tedious, for the worker login's connection string. A connection string that cannot
+ * be read throws here, before anything connects.
  */
 export function connectMssqlPool(url: string, options: MssqlPoolOptions): MssqlClient {
+  const config = workerConfig(url);
+  return createMssqlPool(() => openSession(config), { ...options, database: databaseOf(url) });
+}
+
+/** The database a connection string names, as the words name it: no user, no password. */
+export function databaseOf(url: string): string {
+  const parsed = parseMssqlUrl(url);
+  return parsed.database ?? `at ${parsed.host}:${parsed.port}`;
+}
+
+/**
+ * The pool: a statement takes a free connection, opens one while fewer than `maxConnections` are
+ * open, or waits for the first to come back. A connection a socket error ended is let go and not
+ * handed out again, whether it comes back from a statement or sits idle when the server ends it.
+ * Opening a connection is the one thing retried: a temporary error (`temporaryError`) is tried
+ * again on the clock, with backoff, for `TEMPORARY_WINDOW_MS`; any other error, a wrong password
+ * among them, is the caller's at once. No statement is ever sent twice: a statement runs once on a
+ * connection that opened, and its failure is the caller's, as before.
+ */
+export function createMssqlPool(
+  open: OpenSession,
+  options: MssqlPoolOptions & { readonly database: string },
+): MssqlClient {
   if (!Number.isInteger(options.maxConnections) || options.maxConnections < 1) {
     throw new Error(`a pool holds at least one connection, not ${options.maxConnections}`);
   }
-  const config = workerConfig(url);
+  const { clock, database } = options;
+  const random = options.random ?? Math.random;
   const idle: MssqlSession[] = [];
   const waiting: Waiter[] = [];
   let size = 0;
   let closed = false;
+  const isClosed = () => closed;
+  /** Aborted by `close`: a backoff's wait ends at once. */
+  const closing = new AbortController();
 
   const closedError = () => new Error("the connector was closed: no statement runs any more");
 
-  async function opened(): Promise<MssqlSession> {
-    size += 1;
+  /** One try: the connection and its session statements; one whose setup failed is closed. */
+  async function openOnce(): Promise<MssqlSession> {
     let session: MssqlSession | undefined;
     try {
-      session = await openSession(config);
+      session = await open();
       for (const text of SESSION_STATEMENTS) {
         await session.query(text);
       }
       return session;
     } catch (error) {
-      size -= 1;
       // A connection whose setup failed is never handed out: no statement runs unprepared.
       await session?.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Tries until a connection opens, a temporary error waited out on the clock for two minutes. */
+  async function openWithRetries(): Promise<MssqlSession> {
+    const deadline = clock.now() + TEMPORARY_WINDOW_MS;
+    for (let attempt = 0; ; attempt += 1) {
+      let failure: unknown;
+      try {
+        const session = await openOnce();
+        if (!closed) {
+          return session;
+        }
+        // Closed while it opened: let it go rather than leak it.
+        await session.close().catch(() => undefined);
+        throw closedError();
+      } catch (error) {
+        failure = error;
+      }
+      // A try that failed after `close()` is the pool's closed error, whatever the driver said: a
+      // temporary login error rethrown as it came would read as a refused login (`ELOGIN`).
+      if (isClosed()) {
+        throw closedError();
+      }
+      const number = temporaryError(failure);
+      if (number === undefined) {
+        throw failure;
+      }
+      const left = deadline - clock.now();
+      if (left <= 0) {
+        throw outlasted(number, database, failure);
+      }
+      const curve = backoffDelayMs(RECONNECT_CURVE, attempt, random);
+      const wait = Math.min(left, number === 40501 ? Math.max(BUSY_RETRY_MS, curve) : curve);
+      const stop = options.stopSignal?.();
+      const signal = stop === undefined ? closing.signal : AbortSignal.any([closing.signal, stop]);
+      await clock.sleep(wait, signal);
+      // `close()` sets the flag while the wait runs: read through a call, so it is not narrowed.
+      if (isClosed()) {
+        throw closedError();
+      }
+      if (signal.aborted) {
+        throw new MssqlUnavailableError(
+          `${unavailableWords(number, database)}; the worker stopped while it retried`,
+          number,
+          { cause: failure },
+        );
+      }
+    }
+  }
+
+  async function opened(): Promise<MssqlSession> {
+    size += 1;
+    try {
+      return await openWithRetries();
+    } catch (error) {
+      size -= 1;
+      // With no connection open or opening, no release will ever serve a waiter: each gets the
+      // error this open met, rather than waiting for ever.
+      if (size === 0) {
+        for (const waiter of waiting.splice(0)) {
+          waiter.reject(error);
+        }
+      }
       throw error;
     }
   }
@@ -104,9 +266,14 @@ export function connectMssqlPool(url: string, options: MssqlPoolOptions): MssqlC
     if (closed) {
       return Promise.reject(closedError());
     }
-    const ready = idle.pop();
-    if (ready !== undefined) {
-      return Promise.resolve(ready);
+    // An idle connection the server ended while it waited (a reconfiguration, a failover) is let
+    // go, never handed out: the next one is taken, or a new one opened in its place.
+    for (let ready = idle.pop(); ready !== undefined; ready = idle.pop()) {
+      if (!ready.broken) {
+        return Promise.resolve(ready);
+      }
+      size -= 1;
+      void ready.close().catch(() => undefined);
     }
     if (size < options.maxConnections) {
       return opened();
@@ -152,6 +319,7 @@ export function connectMssqlPool(url: string, options: MssqlPoolOptions): MssqlC
         return;
       }
       closed = true;
+      closing.abort();
       for (const waiter of waiting.splice(0)) {
         waiter.reject(closedError());
       }

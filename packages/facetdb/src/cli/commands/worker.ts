@@ -2006,7 +2006,15 @@ export async function runWorkerProcess(
           engine,
           engineTarget(from, { source: opened, ...splitTable(table) }, project),
           url,
-          { clock: deps.clock, allowInsecure, storeShared, workerId, maxConnections },
+          // The stop ends a connector's own waits (a reconnect's backoff) at once.
+          {
+            clock: deps.clock,
+            allowInsecure,
+            storeShared,
+            workerId,
+            maxConnections,
+            stopSignal: deps.stopSignal,
+          },
         ),
     };
     tables.set(source.name, made);
