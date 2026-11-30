@@ -2,6 +2,7 @@ import {
   type Capabilities,
   type DatabaseEngine,
   type DoctorCheck,
+  type DoctorDeps,
   type EngineDeps,
   type EngineObject,
   type EnginePlan,
@@ -53,8 +54,11 @@ export type FakeEngineOptions = {
   readonly lastOfRun?: (target: EngineTarget) => boolean;
   /** What `doctor --dry-run` lists; none when absent. */
   readonly checks?: DatabaseEngine["checks"];
-  /** What `doctor` reports for a target; no check at all when absent. */
-  readonly doctor?: (target: EngineTarget) => readonly DoctorCheck[];
+  /**
+   * What `doctor` reports for a target, given what doctor gave the engine (its `hide`); no check at
+   * all when absent.
+   */
+  readonly doctor?: (target: EngineTarget, deps: DoctorDeps) => readonly DoctorCheck[];
   /** The database `open` hands connectors over; `open` rejects without one. */
   readonly database?: FakeDatabase;
   /** How its keys are written on the terminal (a tagged-key engine's); absent, keys are text. */
@@ -190,7 +194,7 @@ export class FakeEngine implements DatabaseEngine {
   readonly #plans: FakePlans;
   readonly #runNotes: ((target: EngineTarget, plan: EnginePlan) => readonly string[]) | undefined;
   readonly #lastOfRun: (target: EngineTarget) => boolean;
-  readonly #doctor: (target: EngineTarget) => readonly DoctorCheck[];
+  readonly #doctor: (target: EngineTarget, deps: DoctorDeps) => readonly DoctorCheck[];
   readonly #database: FakeDatabase | undefined;
   #stop: (FakeStop & { readonly at: number }) | undefined;
 
@@ -381,13 +385,13 @@ export class FakeEngine implements DatabaseEngine {
   async doctor(
     target: EngineTarget,
     url: string,
-    deps: EngineDeps,
+    deps: DoctorDeps,
   ): Promise<readonly DoctorCheck[]> {
     const insecure = plaintextRefusal(url, deps);
     if (insecure !== undefined) {
       return [{ name: "connection", status: "fail", detail: insecure.message, fix: insecure.fix }];
     }
-    return this.#doctor(target);
+    return this.#doctor(target, deps);
   }
 
   /** A plan from its fixture, after the refusal a real engine gives before it connects. */

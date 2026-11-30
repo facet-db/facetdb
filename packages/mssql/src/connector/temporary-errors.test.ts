@@ -653,7 +653,7 @@ describe("doctor meets a temporary error", () => {
   it("keeps today's words for a wrong password", async () => {
     const [database] = await doctorOn(wrongPassword());
     expect(database?.detail).toBe(
-      "\"listings\": 127.0.0.1:1433/listings could not be reached as the worker login: Login failed for user 'facetdb_worker'.",
+      '"listings": 127.0.0.1:1433/listings could not be reached as the worker login: Login failed for user […].',
     );
     expect(database?.fix).toBe(
       "check the host, port, database and worker password in LISTINGS_URL, and that the server lets this machine connect",

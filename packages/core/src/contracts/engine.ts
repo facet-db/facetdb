@@ -370,7 +370,10 @@ export type DoctorCheck = {
    * printed on its own line and not counted as a check.
    */
   readonly status: "ok" | "fail" | "skip" | "warn";
-  /** What was found, in plain words, with no secret in them. */
+  /**
+   * What was found, in plain words, with no secret and no record content in them: a driver's words
+   * only as `driverWords` leaves them.
+   */
   readonly detail: string;
   /** What to do, for a failure. */
   readonly fix?: string;
@@ -403,6 +406,14 @@ export type DoctorDeps = EngineDeps & {
   readonly onCheck?: (check: DoctorCheck) => void;
   /** How long each connection may take to open, in seconds; the engine's own default when absent. */
   readonly connectTimeoutSeconds?: number;
+  /**
+   * The caller's hide of every secret it knows: `facetdb doctor`'s over the store's string, every
+   * source's, `FACETDB_SECRET`, the model and API keys and each plugin's secrets, which no engine
+   * is given. An engine runs a driver's words through it, and only those, with `driverWords`, which
+   * also cuts what the driver quoted; its own sentence is never hidden. Absent, the engine's own
+   * URL is still hidden.
+   */
+  readonly hide?: (text: string) => string;
 };
 
 /** What every call that reaches a database is given, besides the target and the URL. */

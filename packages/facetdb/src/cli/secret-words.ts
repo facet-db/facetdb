@@ -1,5 +1,6 @@
+import { PRESET_KEYS } from "@facetdb/model";
 import { hideSecrets, type SecretPart, secretParts, secretValueParts } from "@facetdb/server";
-import type { ProjectConfig } from "../config/index.ts";
+import { type ProjectConfig, pluginVariables } from "../config/index.ts";
 import { type PluginHost, type PluginWordsHide, wordedByAdapter } from "../plugin/index.ts";
 import { presetKeyOf } from "./commands/model-provider.ts";
 import { CliError } from "./program.ts";
@@ -17,6 +18,13 @@ import { STORE_SECRET_VARIABLE, STORE_VARIABLE } from "./store-door.ts";
 
 /** Words with every secret in force hidden. */
 export type Hide = (text: string) => string;
+
+/**
+ * A part to hide, as `secretsOf` gives it: `netted: false` on a value only perhaps secret (a plugin
+ * setting with no host to say which, a credential-named variable with no config), which outside
+ * words hide and `hideAnywhere` leaves in FacetDB's own sentences.
+ */
+export type HiddenPart = SecretPart & { readonly netted?: false };
 
 /**
  * An error's words for a reader. A `CliError` is FacetDB's own sentence and fix, which never quote
@@ -37,34 +45,71 @@ export function outsideWords(error: unknown, hide: Hide): string {
 /** The model's key when the config names no preset: the built-in TypeSafe provider's. */
 const MODEL_KEY_VARIABLE = "TYPESAFE_API_KEY";
 
+/** A project's API key (`facetdb keys add`), which the SDK reads (sdk/client.ts). */
+const API_KEY_VARIABLE = "FACETDB_API_KEY";
+
+/** A variable's name that reads as a credential's, by the words a connection string's are judged by. */
+const CREDENTIAL_NAME = /pass|secret|token|key|auth|credential|_url$/i;
+
 /**
  * What must never be shown back, for one config: the parts of the store's connection string and of
- * every source's, and the value of every variable the config makes a secret (each hosted plugin's
- * secret settings, the built-in webhook's signing secret among them; the model provider's key; the
- * store's own `FACETDB_SECRET`).
+ * every source's (written in the file, or in the variable its `env("…")` names), and the value of
+ * every variable FacetDB or the config makes a secret: the store's own `FACETDB_SECRET`, the model
+ * keys (TypeSafe's and every built-in preset's, whichever the config names), a project's
+ * `FACETDB_API_KEY`, and each hosted plugin's secret settings (the built-in webhook's signing
+ * secret among them). With no config (one that did not load) the environment's alone, each variable
+ * whose name reads as a credential's among them; with no plugin host (one that failed to load its
+ * plugins) every variable the config's plugin settings name, since which of them a plugin keeps
+ * secret is unknown; those guesses hide only as words of their own. A SQLite source's plain file
+ * path is no secret (`secretParts`, `plainPath`).
  */
 export function secretsOf(from: {
-  readonly config: ProjectConfig;
+  readonly config: ProjectConfig | undefined;
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly plugins: Pick<PluginHost, "all">;
-}): readonly SecretPart[] {
+  readonly plugins: Pick<PluginHost, "all"> | undefined;
+}): readonly HiddenPart[] {
   const { config, env, plugins } = from;
-  const strings = [env[STORE_VARIABLE], ...config.sources.map((source) => source.database)];
+  const sources = config?.sources ?? [];
+  const strings = [
+    env[STORE_VARIABLE],
+    ...sources.map((source) => source.database),
+    ...sources.map((source) =>
+      source.databaseEnv === undefined ? undefined : env[source.databaseEnv],
+    ),
+  ];
+  const pluginSecrets =
+    plugins === undefined
+      ? []
+      : plugins
+          .all()
+          .flatMap((hosted) => hosted.variables.filter((named) => named.secret))
+          .map((named) => named.variable);
   const variables = [
     STORE_SECRET_VARIABLE,
     MODEL_KEY_VARIABLE,
-    presetKeyOf(config)?.variable,
-    ...plugins
-      .all()
-      .flatMap((hosted) => hosted.variables.filter((named) => named.secret))
-      .map((named) => named.variable),
+    API_KEY_VARIABLE,
+    ...Object.values(PRESET_KEYS).map((preset) => preset.variable),
+    config === undefined ? undefined : presetKeyOf(config)?.variable,
+    ...pluginSecrets,
   ];
+  // Variables that may hold a secret, unknown which: with no plugin host, every one the plugin
+  // settings name (a repository or a channel among them); with no config, each whose name reads as
+  // a credential's. Hidden in outside words as any secret is (one of 8 characters or more inside a
+  // word too), but never by `hideAnywhere`'s net over FacetDB's own sentences.
+  const unsure = [
+    ...(plugins === undefined && config !== undefined
+      ? pluginVariables(config).map((named) => named.variable)
+      : []),
+    ...(config === undefined ? Object.keys(env).filter((name) => CREDENTIAL_NAME.test(name)) : []),
+  ];
+  const valueParts = (variable: string | undefined) => {
+    const value = variable === undefined ? undefined : env[variable];
+    return value === undefined || value === "" ? [] : secretValueParts(value);
+  };
   return [
     ...strings.flatMap((url) => (url === undefined || url === "" ? [] : secretParts(url))),
-    ...variables.flatMap((variable) => {
-      const value = variable === undefined ? undefined : env[variable];
-      return value === undefined || value === "" ? [] : secretValueParts(value);
-    }),
+    ...variables.flatMap(valueParts),
+    ...unsure.flatMap(valueParts).map((part): HiddenPart => ({ ...part, netted: false })),
   ];
 }
 
@@ -131,14 +176,32 @@ const FORM_GROWTH = 16;
  * a word, when any one says so); the longest goes first, so a part inside another goes with it.
  */
 export function createHide(parts: () => readonly SecretPart[]): Hide {
-  return (text) => {
-    const anywhere = new Map<string, boolean>();
-    for (const part of parts()) {
-      anywhere.set(part.text, anywhere.get(part.text) === true || !part.bounded);
-    }
-    const ordered = [...anywhere]
-      .map(([partText, wide]) => ({ text: partText, bounded: !wide }))
-      .sort((a, b) => b.text.length - a.text.length);
-    return hideSecrets(text, ordered);
-  };
+  return (text) => hideParts(text, parts());
+}
+
+/**
+ * The hide of the parts that can never be an ordinary word, over a whole surface, FacetDB's own
+ * sentences included (`facetdb doctor`'s report): each part hidden wherever it stands (a whole
+ * connection string, a password or a key of 8 characters or more), never a user, a host or a short
+ * secret, which hide only in outside words (`outsideWords`), so `facetdb doctor`,
+ * `facetdb.config.ts` and `logged in as facetdb_worker` stay whole. A net under the outside words'
+ * hide: a secret an engine's or a check's own sentence came to hold is still hidden.
+ */
+export function hideAnywhere(parts: () => readonly HiddenPart[]): Hide {
+  return (text) =>
+    hideParts(
+      text,
+      parts().filter((part) => !part.bounded && part.netted !== false),
+    );
+}
+
+function hideParts(text: string, parts: readonly SecretPart[]): string {
+  const anywhere = new Map<string, boolean>();
+  for (const part of parts) {
+    anywhere.set(part.text, anywhere.get(part.text) === true || !part.bounded);
+  }
+  const ordered = [...anywhere]
+    .map(([partText, wide]) => ({ text: partText, bounded: !wide }))
+    .sort((a, b) => b.text.length - a.text.length);
+  return hideSecrets(text, ordered);
 }

@@ -359,4 +359,21 @@ describe("doctor", () => {
         '"tickets": the queue check on 127.0.0.1:27017/app failed as the worker login: interrupted',
     });
   });
+
+  it("cuts a driver's words that quote a document's value, and hides what doctor's hide names", async () => {
+    const said = installed();
+    said.replies.set(
+      "count facetdb_jobs",
+      new Error(
+        'sk-planted-api-key E11000 duplicate key error collection: app.tickets index: _id_ dup key: { _id: "row-key-PLANTED" }',
+      ),
+    );
+    const checks = await createMongoEngine({ worker: said.connect }).doctor(target, URL, {
+      ...deps,
+      hide: (text) => text.replaceAll("sk-planted-api-key", "[hidden]"),
+    });
+    expect(checks.at(-1)?.detail).toBe(
+      '"tickets": the queue check on 127.0.0.1:27017/app failed as the worker login: [hidden] E11000 duplicate key error collection: app.tickets index: _id_ dup key: […]',
+    );
+  });
 });

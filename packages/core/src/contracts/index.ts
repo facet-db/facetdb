@@ -28,6 +28,7 @@ export type {
   VersionHold,
   VersionModels,
 } from "./decision-log.ts";
+export { CUT_WORDS, driverWords } from "./driver-words.ts";
 export type {
   DatabaseEngine,
   DoctorCheck,

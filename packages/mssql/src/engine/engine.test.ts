@@ -381,7 +381,7 @@ describe("doctor", () => {
       name: "database",
       status: "fail",
       detail:
-        "\"listings\": 127.0.0.1:1433/listings could not be reached as the worker login: The SELECT permission was denied on the object 'select user_name()'.",
+        '"listings": 127.0.0.1:1433/listings could not be reached as the worker login: The SELECT permission was denied on the object […].',
       fix: "check the host, port, database and worker password in LISTINGS_URL, and that the server lets this machine connect",
       unreachable: true,
     });
@@ -401,7 +401,23 @@ describe("doctor", () => {
       ["queue", "skip"],
     ]);
     expect(checks.find((check) => check.name === "grants")?.detail).toBe(
-      "reading dbo.listings as the worker login failed: The SELECT permission was denied on the object 'select s.name as schema_name'.",
+      "reading dbo.listings as the worker login failed: The SELECT permission was denied on the object […].",
+    );
+  });
+
+  it("cuts a driver's words that quote a row's value, and hides what doctor's hide names", async () => {
+    const clock = new FakeClock(START);
+    const client = doctorClient(installed(), { failing: "select user_name()" }, clock);
+    const checks = await createMssqlEngine({ connect: client.connect }).doctor(
+      LISTINGS,
+      WORKER_URL,
+      {
+        ...deps(clock),
+        hide: (text) => text.replaceAll("SELECT permission", "[hidden]"),
+      },
+    );
+    expect(checks[0]?.detail).toBe(
+      '"listings": 127.0.0.1:1433/listings could not be reached as the worker login: The [hidden] was denied on the object […].',
     );
   });
 

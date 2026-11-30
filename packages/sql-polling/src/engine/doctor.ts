@@ -1,9 +1,23 @@
-import type { Clock, DoctorCheck, EngineDeps, EngineTarget } from "@facetdb/core";
+import {
+  type Clock,
+  type DoctorCheck,
+  type DoctorDeps,
+  driverWords,
+  type EngineTarget,
+} from "@facetdb/core";
 import type { PollingConnect, PollingQuery, PoolerRule, SqlDialect } from "../dialect/index.ts";
 import { labelOf, ownedColumnNames, readTable } from "../install/index.ts";
 import { hourlyScan, keyProblem, pollingWords, unreadColumn } from "./plans.ts";
 import { probePooler } from "./pooler.ts";
 import { databaseLabel, plainMessage, subjectOf, urlProblem } from "./urls.ts";
+
+/** doctor's hide of every secret it knows (`DoctorDeps.hide`). */
+type Hide = DoctorDeps["hide"];
+
+/** A driver's error as a check says it: the URL and every secret hidden, cut to its fixed words. */
+function said(error: unknown, url: string, hide: Hide): string {
+  return driverWords(plainMessage(error, [url]), hide);
+}
 
 /**
  * `facetdb doctor`'s checks of a polling source, under the names and in the words of the Postgres
@@ -96,7 +110,7 @@ async function databaseCheck(
   connect: PollingConnect,
   target: EngineTarget,
   url: string,
-  deps: EngineDeps,
+  deps: DoctorDeps,
 ): Promise<{ readonly check: DoctorCheck; readonly warning?: string }> {
   const subject = subjectOf(target);
   const refused = urlProblem(dialect, url, subject, deps.allowInsecure);
@@ -134,7 +148,7 @@ async function databaseCheck(
       check: {
         ...fail(
           "database",
-          `"${target.source}" cannot connect to ${databaseLabel(url)}: ${plainMessage(error, [url])}`,
+          `"${target.source}" cannot connect to ${databaseLabel(url)}: ${said(error, url, deps.hide)}`,
           `check the host, port, user and password in ${subject}, and that the database accepts connections from this machine (a firewall or an allow-list)`,
         ),
         unreachable: true,
@@ -148,6 +162,7 @@ async function poolerCheck(
   connect: PollingConnect,
   target: EngineTarget,
   url: string,
+  hide: Hide,
 ): Promise<DoctorCheck> {
   const where = `"${target.source}" on ${databaseLabel(url)}`;
   const fix = `use the session pooler (port 5432) or a direct connection in ${subjectOf(target)}; the worker prepares each statement once per connection`;
@@ -168,7 +183,7 @@ async function poolerCheck(
   } catch (error) {
     return fail(
       "pooler",
-      `${where}: a prepared statement could not be run: ${plainMessage(error, [url])}`,
+      `${where}: a prepared statement could not be run: ${said(error, url, hide)}`,
       fix,
     );
   }
@@ -186,6 +201,7 @@ async function installCheck(
   connect: PollingConnect,
   target: EngineTarget,
   url: string,
+  hide: Hide,
 ): Promise<{ readonly check: DoctorCheck; readonly warning?: DoctorCheck }> {
   let problems: string[];
   let polls = "";
@@ -239,7 +255,7 @@ async function installCheck(
   } catch (error) {
     const login = dialect.login?.name;
     problems = [
-      `the catalog could not be read${login === undefined ? "" : ` as ${login}`}: ${plainMessage(error, [url])}`,
+      `the catalog could not be read${login === undefined ? "" : ` as ${login}`}: ${said(error, url, hide)}`,
     ];
   }
   return {
@@ -264,7 +280,7 @@ export async function doctorChecks(
   connect: PollingConnect,
   target: EngineTarget,
   url: string,
-  deps: EngineDeps,
+  deps: DoctorDeps,
 ): Promise<readonly DoctorCheck[]> {
   const database = await databaseCheck(dialect, connect, target, url, deps);
   const reached = database.check.status === "ok";
@@ -273,7 +289,9 @@ export async function doctorChecks(
     status: "skip",
     detail: "not checked: the database check did not pass",
   });
-  const install = reached ? await installCheck(dialect, connect, target, url) : undefined;
+  const install = reached
+    ? await installCheck(dialect, connect, target, url, deps.hide)
+    : undefined;
   return [
     database.check,
     ...(database.warning === undefined
@@ -281,7 +299,11 @@ export async function doctorChecks(
       : [{ name: "distance", status: "warn", detail: database.warning } satisfies DoctorCheck]),
     ...(dialect.pooler === undefined
       ? []
-      : [reached ? await poolerCheck(dialect.pooler, connect, target, url) : skipped("pooler")]),
+      : [
+          reached
+            ? await poolerCheck(dialect.pooler, connect, target, url, deps.hide)
+            : skipped("pooler"),
+        ]),
     install === undefined ? skipped("install") : install.check,
     ...(install?.warning === undefined ? [] : [install.warning]),
     {

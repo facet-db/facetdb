@@ -1,4 +1,10 @@
-import type { Clock, DoctorCheck, EngineDeps, EngineTarget } from "@facetdb/core";
+import {
+  type Clock,
+  type DoctorCheck,
+  type DoctorDeps,
+  driverWords,
+  type EngineTarget,
+} from "@facetdb/core";
 import {
   engineRefusal,
   JOBS_TABLE,
@@ -405,7 +411,7 @@ export async function doctorChecks(
   connect: MysqlConnect,
   target: EngineTarget,
   url: string,
-  deps: EngineDeps,
+  deps: DoctorDeps,
 ): Promise<readonly DoctorCheck[]> {
   const subject = target.urlVariable ?? "the source's connection string";
   const skipped = (from: number): DoctorCheck[] =>
@@ -481,7 +487,7 @@ export async function doctorChecks(
       {
         ...fail(
           "database",
-          `"${target.source}": ${databaseLabel(url)} could not be reached as the worker login: ${plainMessage(error, [url])}`,
+          `"${target.source}": ${databaseLabel(url)} could not be reached as the worker login: ${driverWords(plainMessage(error, [url]), deps.hide)}`,
           `check the host, port, database and worker password in ${subject}, and that the server lets this machine connect`,
         ),
         unreachable: true,

@@ -258,7 +258,7 @@ describe("the store's pooler check: the engine's one probe, in the store's words
 
   it("fails an idle transaction pool, naming the store, the session shared and the fix, with no secret", async () => {
     const pooler = fakePooler({ kind: "transaction", sessions: 4, order: "newest" });
-    const check = await storePoolerCheck(through(pooler), STORE);
+    const check = await storePoolerCheck(through(pooler), STORE, (text) => text);
     expect(check).toEqual({
       name: "pooler",
       status: "fail",
@@ -277,7 +277,7 @@ describe("the store's pooler check: the engine's one probe, in the store's words
   it("passes a direct connection and a session pooler in the words it had", async () => {
     for (const model of [{ kind: "direct" }, { kind: "session", sessions: 3 }] as const) {
       const pooler = fakePooler(model);
-      expect(await storePoolerCheck(through(pooler), STORE)).toEqual({
+      expect(await storePoolerCheck(through(pooler), STORE, (text) => text)).toEqual({
         name: "pooler",
         status: "ok",
         detail:

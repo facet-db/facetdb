@@ -1,4 +1,4 @@
-import type { DoctorCheck, EngineDeps, EngineTarget } from "@facetdb/core";
+import { type DoctorCheck, type DoctorDeps, driverWords, type EngineTarget } from "@facetdb/core";
 import type { SqliteClient } from "../connector/index.ts";
 import {
   CAPTURE_LOOKS_AT,
@@ -92,7 +92,7 @@ export function refusedCredentials(error: unknown): boolean {
 export async function libsqlDoctor(
   target: EngineTarget,
   url: string,
-  deps: EngineDeps,
+  deps: DoctorDeps,
   env: Environment,
   open: OpenLibsql,
 ): Promise<readonly DoctorCheck[]> {
@@ -122,7 +122,7 @@ export async function libsqlDoctor(
     {
       ...fail(
         "server",
-        `the libSQL server at ${server.host} did not answer: ${error instanceof Error ? error.message : String(error)}`,
+        `the libSQL server at ${server.host} did not answer: ${driverWords(error instanceof Error ? error.message : String(error), deps.hide)}`,
         `check that the server is running and that ${subject} names it`,
       ),
       unreachable: true,

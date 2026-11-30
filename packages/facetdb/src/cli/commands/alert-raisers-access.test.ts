@@ -314,14 +314,14 @@ describe("the running worker's reading of each table source (alert-raisers)", ()
     });
     const what = raised.lines[0]?.what ?? "";
     expect(what).toMatch(
-      /^The worker cannot use the database of listings: its database check fails: "listings" cannot connect to \[hidden\]\/app: password authentication failed for user "\[hidden\]"/,
+      /^The worker cannot use the database of listings: its database check fails: "listings" cannot connect to \[hidden\]\/app: password authentication failed for user \[…\]/,
     );
     // Home names the same failed check, in the doctor's same words.
     const shown = await home();
     expect(shown.health.words).toBe("Connector lost access");
     const sources = shown.health.checks.find((check) => check.name === "sources");
     expect(sources?.words).toMatch(
-      /^Connector lost access\. listings: "listings" cannot connect to localhost:5432\/app: password authentication failed for user "facetdb_worker"/,
+      /^Connector lost access\. listings: "listings" cannot connect to localhost:5432\/app: password authentication failed for user \[…\]/,
     );
 
     // Read again 5 minutes on, and said once in 30.

@@ -519,12 +519,18 @@ describe("doctor's word on a lost stream's pass", () => {
     return read;
   }
 
-  async function oplogLines(read?: ReadStoreCursor): Promise<readonly DoctorCheck[]> {
+  async function oplogLines(
+    read?: ReadStoreCursor,
+    hide?: (text: string) => string,
+  ): Promise<readonly DoctorCheck[]> {
     const engine = createMongoEngine({
       worker: doctorWorld().connect,
       ...(read === undefined ? {} : { storeCursor: read }),
     });
-    const checks = await engine.doctor(target(), URL, deps);
+    const checks = await engine.doctor(target(), URL, {
+      ...deps,
+      ...(hide === undefined ? {} : { hide }),
+    });
     return checks.filter((check) => check.name === "oplog");
   }
 
@@ -598,7 +604,18 @@ describe("doctor's word on a lost stream's pass", () => {
     expect(odd[1]).toEqual({
       name: "oplog",
       status: "warn",
-      detail: `doctor could not read the store's cursors, so it cannot say whether a lost change stream of app.tickets left documents for facetdb backfill: the store's cursor ${LOST} holds "nonsense", not a lost feed's pass ({"at":"<time>","queued":<count>,"left":<count>})`,
+      detail: `doctor could not read the store's cursors, so it cannot say whether a lost change stream of app.tickets left documents for facetdb backfill: the store's cursor ${LOST} holds […]`,
     });
+  });
+
+  it("words the store's error through doctor's hide and the cut", async () => {
+    const down: ReadStoreCursor = () =>
+      Promise.reject(new Error(`store-key-PLANTED-1 refused "row-PLANTED-2"`));
+    const [, warning] = await oplogLines(down, (text) =>
+      text.replaceAll("store-key-PLANTED-1", "[hidden]"),
+    );
+    expect(warning?.detail).toBe(
+      "doctor could not read the store's cursors, so it cannot say whether a lost change stream of app.tickets left documents for facetdb backfill: [hidden] refused […]",
+    );
   });
 });

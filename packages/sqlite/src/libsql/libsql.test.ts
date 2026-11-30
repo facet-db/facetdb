@@ -590,6 +590,21 @@ describe("doctor", () => {
       // No answer at all: a reading of the install behind it tells nothing and may be asked again.
       unreachable: true,
     });
+
+    // The client's words pass through doctor's hide, then are cut where they quote.
+    const quoting = createLibsqlEngine({
+      env: ENV,
+      open: () => {
+        throw new Error("sk-planted-api-key SQLITE_CONSTRAINT: 'row-key-PLANTED'");
+      },
+    });
+    const cut = await quoting.doctor(target(), TURSO, {
+      ...deps,
+      hide: (text) => text.replaceAll("sk-planted-api-key", "[hidden]"),
+    });
+    expect(cut[0]?.detail).toBe(
+      "the libSQL server at listings-acme.turso.io did not answer: [hidden] SQLITE_CONSTRAINT: […]",
+    );
   });
 
   it("refuses http to another machine as a failed server check", async () => {

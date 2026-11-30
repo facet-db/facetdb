@@ -2,7 +2,7 @@ import {
   type Clock,
   type DoctorCheck,
   type DoctorDeps,
-  type EngineDeps,
+  driverWords,
   type EngineTarget,
   HEARTBEAT_LOSS_MS,
 } from "@facetdb/core";
@@ -121,9 +121,26 @@ export function serverDidNotAnswer(url: string, seconds = DOCTOR_CONNECT_TIMEOUT
   return `${host === "" ? "the database server" : `the server at ${host}`} did not answer within ${secondsWords(seconds)}`;
 }
 
-/** A driver error as a check says it: a connection that timed out in plain words, else its message. */
-function errorWords(error: unknown, url: string, seconds: number): string {
-  return connectTimedOut(error) ? serverDidNotAnswer(url, seconds) : plainMessage(error, [url]);
+/** What a driver's error is worded with: the URL it may quote, the connect bound, doctor's hide. */
+type Wording = {
+  readonly url: string;
+  readonly seconds: number;
+  readonly hide: ((text: string) => string) | undefined;
+};
+
+/**
+ * A driver error as a check says it: a connection that timed out in plain words, else its message
+ * with the URL and every secret doctor knows hidden, cut to the driver's fixed words.
+ */
+function errorWords(error: unknown, { url, seconds, hide }: Wording): string {
+  return connectTimedOut(error)
+    ? serverDidNotAnswer(url, seconds)
+    : driverWords(plainMessage(error, [url]), hide);
+}
+
+/** The driver's own words, before the cut, for telling one failure from another (never printed). */
+function rawWords(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** Opens a connection, runs `work` and closes it, whatever happens. */
@@ -200,7 +217,7 @@ async function databaseCheck(
   connect: SqlConnect,
   target: EngineTarget,
   url: string,
-  deps: EngineDeps,
+  deps: DoctorDeps,
   pgHost: string | undefined,
   seconds: number,
 ): Promise<{ readonly check: DoctorCheck; readonly warning?: string }> {
@@ -255,7 +272,7 @@ async function databaseCheck(
       check: {
         ...fail(
           "database",
-          `"${target.source}" cannot connect to ${databaseLabel(url)}: ${plainMessage(error, [url])}`,
+          `"${target.source}" cannot connect to ${databaseLabel(url)}: ${errorWords(error, { url, seconds, hide: deps.hide })}`,
           fix,
         ),
         unreachable: true,
@@ -297,9 +314,9 @@ const poolerFix = (subject: string) =>
 async function poolerCheck(
   connect: SqlConnect,
   target: EngineTarget,
-  url: string,
-  seconds: number,
+  wording: Wording,
 ): Promise<DoctorCheck> {
+  const { url, seconds } = wording;
   const where = `"${target.source}" on ${databaseLabel(url)}`;
   const fix = poolerFix(subjectOf(target));
   try {
@@ -317,7 +334,7 @@ async function poolerCheck(
   } catch (error) {
     return fail(
       "pooler",
-      `${where}: a prepared statement could not be run: ${errorWords(error, url, seconds)}`,
+      `${where}: a prepared statement could not be run: ${errorWords(error, wording)}`,
       fix,
     );
   }
@@ -409,16 +426,15 @@ async function catalogFacts(query: SqlQuery, target: EngineTarget): Promise<Cata
 async function installChecks(
   connect: SqlConnect,
   target: EngineTarget,
-  url: string,
-  seconds: number,
+  wording: Wording,
 ): Promise<readonly [capture: DoctorCheck, install: DoctorCheck]> {
   const said = (problems: readonly string[]) =>
     problems.map((problem) => `${target.source}: ${problem}`).join("; ");
   let facts: CatalogFacts;
   try {
-    facts = await withConnection(connect, url, (query) => catalogFacts(query, target));
+    facts = await withConnection(connect, wording.url, (query) => catalogFacts(query, target));
   } catch (error) {
-    const unread = `the catalog could not be read as ${WORKER_ROLE}: ${errorWords(error, url, seconds)}`;
+    const unread = `the catalog could not be read as ${WORKER_ROLE}: ${errorWords(error, wording)}`;
     return [
       fail("capture", said([unread]), REINSTALL),
       skip("install", `not checked: the catalog could not be read as ${WORKER_ROLE}`),
@@ -464,7 +480,7 @@ async function heartbeatCheck(
   connect: SqlConnect,
   target: EngineTarget,
   url: string,
-  deps: EngineDeps,
+  deps: DoctorDeps,
   pgHost: string | undefined,
   seconds: number,
 ): Promise<DoctorCheck> {
@@ -490,15 +506,17 @@ async function heartbeatCheck(
     const at = rows[0]?.["at"];
     last = at === undefined ? undefined : Number(at);
   } catch (error) {
-    const message = errorWords(error, url, seconds);
-    if (/permission denied/i.test(message)) {
+    const message = errorWords(error, { url, seconds, hide: deps.hide });
+    // Told apart by the driver's own words, which are never printed whole.
+    const said = rawWords(error);
+    if (/permission denied/i.test(said)) {
       return fail(
         "worker",
         `the login in DATABASE_URL may not read the store's heartbeats: ${message}`,
         "grant select on facetdb.heartbeats to the login in DATABASE_URL, or point DATABASE_URL at a login that can read it",
       );
     }
-    if (/does not exist/i.test(message)) {
+    if (/does not exist/i.test(said)) {
       return fail(
         "worker",
         `the store has no heartbeats table yet: ${message}`,
@@ -553,9 +571,10 @@ export async function doctorChecks(
   const reached = database.check.status === "ok";
   const skipped = (name: string): DoctorCheck =>
     skip(name, "not checked: the database check did not pass");
-  report(reached ? await poolerCheck(timed, target, url, seconds) : skipped("pooler"));
+  const wording: Wording = { url, seconds, hide: deps.hide };
+  report(reached ? await poolerCheck(timed, target, wording) : skipped("pooler"));
   const [capture, install] = reached
-    ? await installChecks(timed, target, url, seconds)
+    ? await installChecks(timed, target, wording)
     : [skipped("capture"), skipped("install")];
   report(capture);
   report(install);

@@ -141,7 +141,9 @@ const PASSED_ON: Readonly<Record<string, readonly [sites: number, why: string]>>
   "packages/facetdb/src/cli/commands/worker.ts error.code": [1, PASSED_ON_PLUGIN],
   "packages/facetdb/src/cli/commands/doctor.ts entry.id": [2, PASSED_ON_CHECK],
   "packages/facetdb/src/cli/commands/doctor.ts check.name": [1, PASSED_ON_CHECK],
-  "packages/facetdb/src/cli/commands/doctor.ts name": [2, PASSED_ON_CHECK],
+  "packages/facetdb/src/cli/commands/doctor.ts name": [3, PASSED_ON_CHECK],
+  "packages/facetdb/src/cli/commands/doctor.ts failed": [1, PASSED_ON_CHECK],
+  "packages/facetdb/src/cli/commands/doctor.ts error.code": [1, PASSED_ON_CLI_ERROR],
   "packages/facetdb/src/cli/commands/doctor.ts id": [3, PASSED_ON_CHECK],
   "packages/facetdb/src/cli/commands/doctor.ts engine.name": [
     1,

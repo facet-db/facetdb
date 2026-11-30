@@ -207,7 +207,7 @@ describe("facetdb doctor on the model's name", () => {
     const result = await doctor(configNaming(HELD), answeringAs(OTHER), refusing);
     expect(notes(result.stdout)).toEqual([
       ownName,
-      "warn  model name: the store could not be read, so no source's model was compared with the one its version is held to: permission denied for table question_sets_in_force (***)",
+      "warn  model name: the store could not be read, so no source's model was compared with the one its version is held to: permission denied for table question_sets_in_force […]",
     ]);
     expect(result.stdout + result.stderr).not.toContain(STORE_PASSWORD);
   });

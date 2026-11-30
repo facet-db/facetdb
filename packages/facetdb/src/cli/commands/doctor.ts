@@ -2,6 +2,7 @@ import {
   type Clock,
   type DatabaseEngine,
   type DoctorCheck,
+  driverWords,
   modelNameWords,
   type Question,
 } from "@facetdb/core";
@@ -24,14 +25,15 @@ import {
   PluginProviderError,
 } from "../../plugin/index.ts";
 import { DATABASES_PAGE, databaseOf, engineFor } from "../engines.ts";
+import { type CliDeps, CliError, defineCommand, docsLink, type EngineEntry } from "../program.ts";
 import {
-  type CliDeps,
-  CliError,
-  defineCommand,
-  docsLink,
-  type EngineEntry,
-  plainMessage,
-} from "../program.ts";
+  createHide,
+  type HiddenPart,
+  type Hide,
+  hideAnywhere,
+  outsideWords,
+  secretsOf,
+} from "../secret-words.ts";
 import {
   enginePlansStore,
   heartbeatCheck,
@@ -70,6 +72,12 @@ import { presetKeyOf } from "./model-provider.ts";
  * read one; each check prints under its engine's own name, and each fix ends with the page about
  * that check. A check that cannot run because an earlier one failed is skipped, not reported as a
  * second failure. Nothing here changes a database or the store.
+ *
+ * No line carries a record's content or a secret. Every outside word (a driver's, the model's, a
+ * plugin's, the system's) goes through the hide over every secret the run knows (`Run.hide`), a
+ * driver's also cut to its fixed words where it quotes anything (`driverWords`, applied where an
+ * engine or the store door words the error); FacetDB's own sentences stay whole, and the net
+ * (`hideAnywhere`) passes over every line for the secrets that can never be an ordinary word.
  */
 
 type DoctorOptions = {
@@ -184,6 +192,12 @@ type Run = DoctorEnvironment & {
    * serving other databases or logins is still asked for those.
    */
   readonly silent: Set<string>;
+  /**
+   * The hide over every secret the run knows (`secretsOf`): the environment's from the start, the
+   * config's and its plugins' once it loaded. Every outside word goes through it: a driver's
+   * (`DoctorDeps.hide`, the store door), the model's, a plugin's, the system's.
+   */
+  readonly hide: Hide;
 };
 
 /** `within 10 seconds`, from the run's own bound. */
@@ -373,14 +387,18 @@ function line(
   };
 }
 
-/** A check's result from the engine or the store door, as a line; `scrub` blanks the CLI's secrets. */
-function fromCheck(check: DoctorCheck, scrub: (text: string) => string, group?: string): CheckLine {
+/**
+ * A check's result from the engine or the store door, as a line. Its driver's words were hidden and
+ * cut where they entered it (`DoctorDeps.hide`, the store door's `hide`); the report's net
+ * (`hideAnywhere`) passes over every line at the end.
+ */
+function fromCheck(check: DoctorCheck, group?: string): CheckLine {
   return line(
     { id: check.name, label: labelOf(check.name) },
     {
       status: check.status,
-      detail: scrub(check.detail),
-      ...(check.fix === undefined ? {} : { fix: scrub(check.fix) }),
+      detail: check.detail,
+      ...(check.fix === undefined ? {} : { fix: check.fix }),
     },
     group,
   );
@@ -407,7 +425,7 @@ function pluginsHold(host: PluginHost): CheckResult | undefined {
 }
 
 /** 1. The config file loads and passes the schema; the first check, run on its own before the others. */
-async function configLoads(environment: DoctorEnvironment): Promise<{
+async function configLoads(environment: Run): Promise<{
   readonly result: CheckResult;
   readonly config?: ProjectConfig;
   /** The plugin host, when the plugins the config names loaded: a plugin's provider needs it. */
@@ -431,8 +449,14 @@ async function configLoads(environment: DoctorEnvironment): Promise<{
       checkSources(config, plugins, environment.deps.env);
     } catch (error) {
       if (error instanceof PluginHostError) {
+        // A plugin that failed while it loaded ends the host's sentence with its own words: hidden
+        // with the config's secrets and every variable its plugin settings name, since the host
+        // that would say which of them are secret did not load.
+        const hide = createHide(() =>
+          secretsOf({ config, env: environment.deps.env, plugins: undefined }),
+        );
         // A check is one line: the schema's listed reasons follow the heading, joined.
-        const [heading, ...reasons] = error.message.split(/\n\s*- /);
+        const [heading, ...reasons] = error.hiddenMessage(hide).split(/\n\s*- /);
         const words = reasons.length === 0 ? `${heading}` : `${heading} ${reasons.join("; ")}`;
         return {
           result: fail(`${path} loads, but ${words}`, error.fix),
@@ -472,7 +496,7 @@ async function configLoads(environment: DoctorEnvironment): Promise<{
     }
     return {
       result: fail(
-        `${path} could not be read: ${plainMessage(error, [])}`,
+        `${path} could not be read: ${outsideWords(error, environment.hide)}`,
         `check that ${path} exists and is valid TypeScript, or create it with facetdb init`,
       ),
     };
@@ -572,15 +596,6 @@ async function ping(
   return response.model;
 }
 
-/** The keys a model error may quote, blanked from what doctor prints. */
-function modelKeys({ deps }: DoctorEnvironment, config: ProjectConfig): (string | undefined)[] {
-  const chosen = presetKeyOf(config);
-  return [
-    deps.env["TYPESAFE_API_KEY"],
-    ...(chosen === undefined ? [] : [deps.env[chosen.variable]]),
-  ];
-}
-
 /** The provider answers one tiny question; `--offline` skips the network. */
 async function modelReachable(
   environment: Run,
@@ -634,8 +649,9 @@ async function modelReachable(
     if (error instanceof RetryableError) {
       return fail(`${rateLimited(error, environment)}${unrun}`, RATE_LIMITED_FIX);
     }
-    const keys = modelKeys(environment, config);
-    return fail(`the model did not answer: ${plainMessage(error, keys)}${unrun}`, fix);
+    // The provider's words, hidden of every secret the run knows; the question it was asked holds
+    // no record, so nothing is cut.
+    return fail(`the model did not answer: ${outsideWords(error, environment.hide)}${unrun}`, fix);
   }
 }
 
@@ -709,6 +725,7 @@ async function modelNameNotes(
         projectRef(deps.projectDir).id,
         config.sources.map((source) => source.name),
         options.allowInsecure,
+        environment.hide,
       ),
     store,
   );
@@ -757,7 +774,7 @@ async function modelNameNotes(
         if (error instanceof DoctorClockError) {
           throw error;
         }
-        answer = { failed: plainMessage(error, modelKeys(environment, config)) };
+        answer = { failed: outsideWords(error, environment.hide) };
       }
       answers.set(model, answer);
     }
@@ -863,7 +880,6 @@ async function sourceLines(
   environment: Run,
   config: ProjectConfig,
   table: TableSource,
-  scrub: (text: string) => string,
   group?: string,
 ): Promise<{ readonly lines: readonly CheckLine[]; readonly worker?: CheckLine }> {
   const { deps, options } = environment;
@@ -917,7 +933,7 @@ async function sourceLines(
     // The engine's module did not load (its driver missing or broken): this source's failure.
     return failed(
       fail(
-        `"${source.name}": the engine for its database could not be loaded: ${scrub(plainMessage(error, [url]))}`,
+        `"${source.name}": the engine for its database could not be loaded: ${outsideWords(error, environment.hide)}`,
         "reinstall facetdb with its dependencies (npm install facetdb), then run facetdb doctor again",
       ),
     );
@@ -929,20 +945,34 @@ async function sourceLines(
     projectRef(deps.projectDir),
   );
   const reported: DoctorCheck[] = [];
-  const answered = await bounded(
-    environment,
-    () =>
-      engine.doctor(target, url, {
-        clock: deps.clock,
-        allowInsecure: options.allowInsecure === true,
-        storeShared: table.sharesStore,
-        connectTimeoutSeconds: environment.connectTimeoutSeconds,
-        onCheck: (check) => {
-          reported.push(check);
-        },
-      }),
-    url,
-  );
+  let answered: { readonly value: readonly DoctorCheck[] } | "late";
+  try {
+    answered = await bounded(
+      environment,
+      () =>
+        engine.doctor(target, url, {
+          clock: deps.clock,
+          allowInsecure: options.allowInsecure === true,
+          storeShared: table.sharesStore,
+          connectTimeoutSeconds: environment.connectTimeoutSeconds,
+          hide: environment.hide,
+          onCheck: (check) => {
+            reported.push(check);
+          },
+        }),
+      url,
+    );
+  } catch (error) {
+    if (error instanceof DoctorClockError) {
+      throw error;
+    }
+    // An engine whose checks threw instead of failing one: the checks it reported keep their lines,
+    // and the first one left fails in the words of a driver's error, hidden and cut.
+    const said = error instanceof Error ? error.message : String(error);
+    answered = {
+      value: stoppedChecks(engine, table, [...reported], driverWords(said, environment.hide)),
+    };
+  }
   const checks =
     answered === "late"
       ? lateChecks(environment, engine, table, url, [...reported])
@@ -953,20 +983,52 @@ async function sourceLines(
   const worker = checks.find((check) => check.name === "worker" && check.status !== "skip");
   return {
     lines: [
-      // The version it repeats is a check's detail, scrubbed as every engine word is.
-      engineLine(
-        engine,
-        source,
-        url,
-        checks.map((check) => ({ ...check, detail: scrub(check.detail) })),
-        group,
-      ),
-      ...checks
-        .filter((check) => check.name !== "worker")
-        .map((check) => fromCheck(check, scrub, group)),
+      engineLine(engine, source, url, checks, group),
+      ...checks.filter((check) => check.name !== "worker").map((check) => fromCheck(check, group)),
     ],
-    ...(worker === undefined ? {} : { worker: fromCheck(worker, scrub, group) }),
+    ...(worker === undefined ? {} : { worker: fromCheck(worker, group) }),
   };
+}
+
+/**
+ * A source's checks when its engine threw instead of reporting a failure: those it reported keep
+ * their lines, the first one left fails with `said`, and the rest are not checked.
+ */
+function stoppedChecks(
+  engine: DatabaseEngine,
+  table: TableSource,
+  reported: readonly DoctorCheck[],
+  said: string,
+): readonly DoctorCheck[] {
+  const [first, ...rest] = engine.checks
+    .map((check) => check.name)
+    .filter(
+      (name) =>
+        (name !== "worker" || table.sharesStore) && !reported.some((done) => done.name === name),
+    );
+  // A check is named only when the engine reported the ones before it (`onCheck`): an engine that
+  // returns its checks at the end may have passed several before it threw, so none is named.
+  const failed = first ?? "database";
+  const what =
+    reported.length === 0
+      ? `the engine's checks stopped before it reported any`
+      : `the ${labelOf(failed)} check stopped`;
+  return [
+    ...reported,
+    {
+      name: failed,
+      status: "fail",
+      detail: `"${table.source.name}": ${what}: ${said}`,
+      fix: "run facetdb doctor again; if it stops the same way, open an issue with this report",
+    },
+    ...rest.map(
+      (name): DoctorCheck => ({
+        name,
+        status: "skip",
+        detail: `not checked: ${what}`,
+      }),
+    ),
+  ];
 }
 
 /** The lines when no source reads a table: nothing to reach or install, the store's pooler alone. */
@@ -978,7 +1040,9 @@ async function noTableLines(environment: Run): Promise<readonly CheckLine[]> {
     store === undefined ||
     storeUrlProblem(store, options.allowInsecure, deps.env["PGHOST"]) !== undefined
       ? undefined
-      : await storeStep(environment, "pooler", (connect) => storePoolerCheck(connect, store));
+      : await storeStep(environment, "pooler", (connect) =>
+          storePoolerCheck(connect, store, environment.hide),
+        );
   return [
     line(
       { id: "database", label: "database" },
@@ -986,7 +1050,7 @@ async function noTableLines(environment: Run): Promise<readonly CheckLine[]> {
     ),
     probed === undefined
       ? line({ id: "pooler", label: "pooler" }, ok("no connection to check"))
-      : fromCheck(probed, (text) => text),
+      : fromCheck(probed),
     line(
       { id: "install", label: "install" },
       ok("facetdb schema, jobs table, trigger and answer columns are in place"),
@@ -995,10 +1059,7 @@ async function noTableLines(environment: Run): Promise<readonly CheckLine[]> {
 }
 
 /** The store group's lines: reachable and current, its pooler, the worker's heartbeat, the secret. */
-async function storeLines(
-  environment: Run,
-  scrub: (text: string) => string,
-): Promise<readonly CheckLine[]> {
+async function storeLines(environment: Run): Promise<readonly CheckLine[]> {
   const { deps, options } = environment;
   const group = "store";
   const store = storeUrlOf(deps.env);
@@ -1009,13 +1070,18 @@ async function storeLines(
   const answered = await bounded(
     environment,
     async () => {
-      const reached = await storeCheck(driver.connect, deps.env, options.allowInsecure);
+      const reached = await storeCheck(
+        driver.connect,
+        deps.env,
+        options.allowInsecure,
+        environment.hide,
+      );
       ended.reached = reached;
       return {
         reached,
         pooler:
           reached.status === "ok" && store !== undefined
-            ? await storePoolerCheck(driver.connect, store)
+            ? await storePoolerCheck(driver.connect, store, environment.hide)
             : undefined,
       };
     },
@@ -1039,15 +1105,15 @@ async function storeLines(
     pooler = storeNotFinished(environment, "pooler");
   }
   return [
-    fromCheck(reached, scrub, group),
+    fromCheck(reached, group),
     pooler === undefined
       ? line(
           { id: "pooler", label: "pooler" },
           skip(`not checked: the ${STORE_LABEL} check did not pass`),
           group,
         )
-      : fromCheck(pooler, scrub, group),
-    fromCheck(await heartbeat(environment), scrub, group),
+      : fromCheck(pooler, group),
+    fromCheck(await heartbeat(environment), group),
     line(SECRET, secretCheck(deps.env), group),
   ];
 }
@@ -1106,6 +1172,7 @@ function heartbeat(run: Run): Promise<DoctorCheck> {
       deps.clock,
       projectRef(deps.projectDir).id,
       options.allowInsecure,
+      run.hide,
     ),
   );
 }
@@ -1117,12 +1184,49 @@ function heartbeat(run: Run): Promise<DoctorCheck> {
  */
 export async function runChecks(command: DoctorEnvironment): Promise<readonly CheckLine[]> {
   const stepMs = command.stepMs ?? DOCTOR_STEP_MS;
+  const { env } = command.deps;
+  // The environment's secrets from the start; the config's and its plugins' once it loads.
+  const known: { parts: readonly HiddenPart[] } = {
+    parts: secretsOf({ config: undefined, env, plugins: undefined }),
+  };
   const environment: Run = {
     ...command,
     stepMs,
     connectTimeoutSeconds: command.connectTimeoutSeconds ?? stepMs / 1000,
     silent: new Set(),
+    hide: createHide(() => known.parts),
   };
+  // The report's net: every secret that is never an ordinary word, hidden from every line,
+  // FacetDB's own sentences included, after each outside word was hidden where it entered.
+  const net = hideAnywhere(() => known.parts);
+  const netted = (entry: CheckLine): CheckLine => ({
+    ...entry,
+    detail: net(entry.detail),
+    ...(entry.fix === undefined ? {} : { fix: net(entry.fix) }),
+    ...(entry.engine?.version === undefined
+      ? {}
+      : { engine: { ...entry.engine, version: net(entry.engine.version) } }),
+  });
+  try {
+    return (await checkAll(environment, known)).map(netted);
+  } catch (error) {
+    // The clock's is a wiring error in its own words.
+    if (error instanceof DoctorClockError) {
+      throw error;
+    }
+    // FacetDB's own refusal keeps its code and exit, its words under the report's net.
+    if (error instanceof CliError) {
+      throw new CliError(error.code, net(error.message), net(error.fix), error.exit, error.details);
+    }
+    // Anything else a check let escape is reported as unexpected, in outside words like any other.
+    throw new Error(net(outsideWords(error, environment.hide)));
+  }
+}
+
+async function checkAll(
+  environment: Run,
+  known: { parts: readonly HiddenPart[] },
+): Promise<readonly CheckLine[]> {
   const { deps } = environment;
   const configured = await bounded(environment, () => configLoads(environment));
   const path = environment.options.config;
@@ -1137,6 +1241,10 @@ export async function runChecks(command: DoctorEnvironment): Promise<readonly Ch
       : configured.value;
   const lines: CheckLine[] = [line(CONFIG_CHECK, loaded.result)];
   const { config, plugins } = loaded;
+  if (config !== undefined) {
+    // With no host (its plugins did not load), every variable the plugin settings name.
+    known.parts = secretsOf({ config, env: deps.env, plugins });
+  }
   if (config === undefined) {
     const notChecked = skip("not checked: the config did not load");
     for (const id of ["database", "pooler", "capture", "install", "worker"]) {
@@ -1151,13 +1259,6 @@ export async function runChecks(command: DoctorEnvironment): Promise<readonly Ch
   if (loaded.pluginsCheck !== undefined) {
     lines.push(line(PLUGINS_CHECK, loaded.pluginsCheck));
   }
-  // What an engine says is scrubbed of the CLI's own secrets, which no engine is given.
-  const scrub = (text: string) =>
-    plainMessage(text, [
-      deps.env[STORE_SECRET_VARIABLE],
-      deps.env["TYPESAFE_API_KEY"],
-      deps.env[presetKeyOf(config)?.variable ?? "TYPESAFE_API_KEY"],
-    ]);
   const tables = tableSourcesOf(config, deps.env);
   const [only] = tables;
   const oneList =
@@ -1168,12 +1269,12 @@ export async function runChecks(command: DoctorEnvironment): Promise<readonly Ch
   if (oneList) {
     if (only === undefined) {
       lines.push(...(await noTableLines(environment)));
-      lines.push(fromCheck(await heartbeat(environment), scrub));
+      lines.push(fromCheck(await heartbeat(environment)));
     } else {
-      const checked = await sourceLines(environment, config, only, scrub);
+      const checked = await sourceLines(environment, config, only);
       lines.push(...checked.lines);
       // The engine reads the heartbeat when the store is its database; the store door otherwise.
-      lines.push(checked.worker ?? fromCheck(await heartbeat(environment), scrub));
+      lines.push(checked.worker ?? fromCheck(await heartbeat(environment)));
     }
     lines.push(...(await modelLines(environment, config, plugins)));
     lines.push(line(SECRET, secretCheck(deps.env)));
@@ -1182,9 +1283,9 @@ export async function runChecks(command: DoctorEnvironment): Promise<readonly Ch
   lines.push(...(await modelLines(environment, config, plugins)));
   for (const table of tables) {
     const group = `source ${table.source.name}`;
-    lines.push(...(await sourceLines(environment, config, table, scrub, group)).lines);
+    lines.push(...(await sourceLines(environment, config, table, group)).lines);
   }
-  lines.push(...(await storeLines(environment, scrub)));
+  lines.push(...(await storeLines(environment)));
   return lines;
 }
 

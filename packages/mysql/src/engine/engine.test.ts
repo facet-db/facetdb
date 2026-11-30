@@ -617,7 +617,7 @@ describe("doctor", () => {
       name: "database",
       status: "fail",
       detail:
-        '"listings": 127.0.0.1:3306/app could not be reached as the worker login: connect ECONNREFUSED 127.0.0.1:3306 (***)',
+        '"listings": 127.0.0.1:3306/app could not be reached as the worker login: connect ECONNREFUSED 127.0.0.1:3306 […]',
       fix: "check the host, port, database and worker password in LISTINGS_URL, and that the server lets this machine connect",
       unreachable: true,
     });
@@ -626,5 +626,21 @@ describe("doctor", () => {
         .slice(1)
         .every(([, status]) => status === "skip"),
     ).toBe(true);
+  });
+
+  it("cuts a driver's words that quote a row's value, and hides what doctor's hide names", async () => {
+    const driver = recordingDriver(() => {
+      throw new Error(
+        "sk-planted-api-key Duplicate entry 'row-key-PLANTED' for key 'listings.PRIMARY'",
+      );
+    });
+    const checks = await createMysqlEngine({ connect: driver.connect }).doctor(
+      target(),
+      WORKER_URL,
+      { ...deps(), hide: (text) => text.replaceAll("sk-planted-api-key", "[hidden]") },
+    );
+    expect(checks[0]?.detail).toBe(
+      '"listings": 127.0.0.1:3306/app could not be reached as the worker login: [hidden] Duplicate entry […]',
+    );
   });
 });

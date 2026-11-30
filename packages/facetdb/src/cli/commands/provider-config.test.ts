@@ -428,7 +428,7 @@ describe("doctor names the provider and the variable it checks", () => {
     );
     const line = lineFor(result.stdout, "model reachable");
     expect(line).toMatch(/^FAIL/);
-    expect(line).toContain("refused for ***");
+    expect(line).toContain("refused for [hidden]");
     expect(line).toContain(
       "check AI_GATEWAY_API_KEY and that https://ai-gateway.vercel.sh is running",
     );

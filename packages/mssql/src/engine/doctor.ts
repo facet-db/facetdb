@@ -1,4 +1,10 @@
-import type { Clock, DoctorCheck, EngineDeps, EngineTarget } from "@facetdb/core";
+import {
+  type Clock,
+  type DoctorCheck,
+  type DoctorDeps,
+  driverWords,
+  type EngineTarget,
+} from "@facetdb/core";
 import {
   AZURE_SQL_DATABASE,
   AZURE_SQL_MANAGED_INSTANCE,
@@ -351,7 +357,7 @@ export async function doctorChecks(
   connect: MssqlConnect,
   target: EngineTarget,
   url: string,
-  deps: EngineDeps,
+  deps: DoctorDeps,
   cursors?: OpenCursors,
 ): Promise<readonly DoctorCheck[]> {
   const subject = target.urlVariable ?? "the source's connection string";
@@ -599,7 +605,11 @@ export async function doctorChecks(
     );
     return checks;
   } catch (error) {
-    const message = withoutSecrets(error instanceof Error ? error.message : String(error), [url]);
+    // The driver's words, every secret doctor knows hidden and cut to its fixed words.
+    const message = driverWords(
+      withoutSecrets(error instanceof Error ? error.message : String(error), [url]),
+      deps.hide,
+    );
     const done = checks.filter((check) => order.some(({ name }) => name === check.name));
     // Azure SQL's temporary errors, in the connector's words, with no wait here: doctor answers
     // within its step, and says to try again; 4060's other two causes, a wrong name and a login

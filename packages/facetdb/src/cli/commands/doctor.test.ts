@@ -685,7 +685,7 @@ describe("facetdb doctor names the first failing check and says how to fix it", 
         },
       });
       expect(result.code).toBe(1);
-      expect(lineFor(result.stdout, "model reachable")).toContain("401 for key ***");
+      expect(lineFor(result.stdout, "model reachable")).toContain("401 for key [hidden]");
     });
 
     it("--offline leaves the network check out and passes", async () => {

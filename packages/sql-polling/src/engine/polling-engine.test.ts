@@ -523,6 +523,20 @@ describe("the polling engine's open, checkUrl and doctor", () => {
     ]);
   });
 
+  it("cuts a driver's words that quote a row's value, and hides what doctor's hide names", async () => {
+    const said = new Error(
+      'sk-planted-api-key could not parse "row-value-PLANTED" as type int\nDETAIL: row-key-PLANTED',
+    );
+    const { engine } = engineOn(world(installed(), { at: 0, error: said }));
+    const checks = await engine.doctor(target(), WORKER_URL, {
+      ...deps,
+      hide: (text) => text.replaceAll("sk-planted-api-key", "[hidden]"),
+    });
+    expect(checks[0]?.detail).toBe(
+      '"tickets" cannot connect to localhost/app: [hidden] could not parse […] as type int […]',
+    );
+  });
+
   describe("with a pooler rule: the one probe of every pooler check", () => {
     const pooled: SqlDialect = {
       ...plainDialect,

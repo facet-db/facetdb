@@ -2,6 +2,7 @@ import {
   type BackfillProgress,
   type Clock,
   type DoctorCheck,
+  driverWords,
   HEARTBEAT_LOSS_MS,
   type PlanLocks,
   type QuestionSet,
@@ -820,14 +821,23 @@ const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
 const DATABASE_URL_FIX =
   "set DATABASE_URL to the connection string of the database FacetDB keeps its store in";
 
+/** doctor's hide of every secret it knows: `createHide` over `secretsOf`. */
+export type DoctorHide = (text: string) => string;
+
 /**
  * A driver error as a doctor check says it: a connection that timed out in plain words naming the
- * host, any other with the store's URL and secret blanked.
+ * host, any other with the store's URL and secret blanked, then through doctor's hide and cut to
+ * the driver's fixed words (`driverWords`: no record content, no secret).
  */
-function doctorWords(error: unknown, url: string, env: Env): string {
+function doctorWords(error: unknown, url: string, env: Env, hide: DoctorHide): string {
   return connectTimedOut(error)
     ? serverDidNotAnswer(url)
-    : plainMessage(error, [url, env[SECRET_VARIABLE]]);
+    : driverWords(plainMessage(error, [url, env[SECRET_VARIABLE]]), hide);
+}
+
+/** The driver's own words, before the cut, for telling one failure from another (never printed). */
+function rawWords(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -878,7 +888,12 @@ export async function readStoreCursor(
       return { cursor, done };
     });
   } catch (error) {
-    throw new Error(doctorWords(error, url, env), { cause: error });
+    // Read under the MongoDB engine's doctor, which hides these words with doctor's hide as it
+    // words its own failure; the store's URL and secret are hidden here.
+    throw new Error(
+      doctorWords(error, url, env, (text) => text),
+      { cause: error },
+    );
   }
 }
 
@@ -891,6 +906,7 @@ export async function storeCheck(
   connect: SqlConnect,
   env: Env,
   allowInsecure: boolean | undefined,
+  hide: DoctorHide,
 ): Promise<DoctorCheck> {
   const url = storeUrlOf(env);
   if (url === undefined) {
@@ -934,7 +950,7 @@ export async function storeCheck(
   } catch (error) {
     const unread = fail(
       "store",
-      `the FacetDB store on ${label} could not be read: ${doctorWords(error, url, env)}`,
+      `the FacetDB store on ${label} could not be read: ${doctorWords(error, url, env, hide)}`,
       "check the host, port, user and password in DATABASE_URL, and that the database accepts connections from this machine (a firewall or an allow-list)",
     );
     // A server that let the connection time out is asked nothing more in the run.
@@ -950,7 +966,11 @@ const STORE_POOLER_FIX =
  * probe (`transactionPooler`), as its pooler check proves a source's: the store's pool is the
  * worker's busiest.
  */
-export async function storePoolerCheck(connect: SqlConnect, url: string): Promise<DoctorCheck> {
+export async function storePoolerCheck(
+  connect: SqlConnect,
+  url: string,
+  hide: DoctorHide,
+): Promise<DoctorCheck> {
   const where = `the store on ${databaseLabel(url)}`;
   try {
     const why = await transactionPooler(connect, url);
@@ -967,7 +987,7 @@ export async function storePoolerCheck(connect: SqlConnect, url: string): Promis
   } catch (error) {
     return fail(
       "pooler",
-      `${where}: a prepared statement could not be run: ${doctorWords(error, url, {})}`,
+      `${where}: a prepared statement could not be run: ${doctorWords(error, url, {}, hide)}`,
       STORE_POOLER_FIX,
     );
   }
@@ -993,6 +1013,7 @@ export async function heartbeatCheck(
   clock: Clock,
   projectId: string,
   allowInsecure: boolean | undefined,
+  hide: DoctorHide,
 ): Promise<DoctorCheck> {
   const url = storeUrlOf(env);
   if (url === undefined) {
@@ -1014,15 +1035,17 @@ export async function heartbeatCheck(
     const at = rows[0]?.["at"];
     last = at === undefined ? undefined : Number(at);
   } catch (error) {
-    const message = doctorWords(error, url, env);
-    if (/permission denied/i.test(message)) {
+    const message = doctorWords(error, url, env, hide);
+    // Told apart by the driver's own words, which are never printed whole.
+    const said = rawWords(error);
+    if (/permission denied/i.test(said)) {
       return fail(
         "worker",
         `the login in DATABASE_URL may not read the store's heartbeats: ${message}`,
         "grant select on facetdb.heartbeats to the login in DATABASE_URL, or point DATABASE_URL at a login that can read it",
       );
     }
-    if (/does not exist/i.test(message)) {
+    if (/does not exist/i.test(said)) {
       return fail(
         "worker",
         `the store has no heartbeats table yet: ${message}`,
@@ -1072,6 +1095,7 @@ export async function heldVersions(
   projectId: string,
   sources: readonly string[],
   allowInsecure: boolean | undefined,
+  hide: DoctorHide,
 ): Promise<
   | { readonly kind: "read"; readonly versions: readonly HeldVersion[] }
   | { readonly kind: "unreadable"; readonly why: string }
@@ -1105,7 +1129,7 @@ export async function heldVersions(
     }));
     return { kind: "read", versions };
   } catch (error) {
-    return { kind: "unreadable", why: doctorWords(error, url, env) };
+    return { kind: "unreadable", why: doctorWords(error, url, env, hide) };
   }
 }
 

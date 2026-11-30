@@ -121,12 +121,26 @@ export type PluginRefusal =
 export class PluginHostError extends Error {
   readonly code: PluginRefusal;
   readonly fix: string;
+  /**
+   * The words of the plugin's own code that end the message, as it threw them (a plugin that failed
+   * while it loaded), absent when every word is the host's: a reader's surface hides them as
+   * outside words, the host's sentence before them whole.
+   */
+  readonly said: string | undefined;
 
-  constructor(code: PluginRefusal, message: string, fix: string) {
-    super(message);
+  constructor(code: PluginRefusal, message: string, fix: string, said?: string) {
+    super(said === undefined ? message : `${message}: ${said}`);
     this.name = "PluginHostError";
     this.code = code;
     this.fix = fix;
+    this.said = said;
+  }
+
+  /** The message with the plugin's own words passed through `hide`, the host's sentence whole. */
+  hiddenMessage(hide: (text: string) => string): string {
+    return this.said === undefined
+      ? this.message
+      : `${this.message.slice(0, this.message.length - this.said.length)}${hide(this.said)}`;
   }
 }
 
@@ -306,8 +320,9 @@ async function find(
     const why = error instanceof Error ? error.message : String(error);
     throw new PluginHostError(
       "plugin-invalid",
-      `${use.where} names the plugin "${use.name}", which failed while it loaded: ${why}`,
+      `${use.where} names the plugin "${use.name}", which failed while it loaded`,
       "reinstall the plugin, or install a version of it that loads",
+      why,
     );
   }
 }

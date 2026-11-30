@@ -34,12 +34,40 @@ function decoded(text: string): string {
   }
 }
 
+/** A file path with no scheme names a SQLite database by its extension (the CLI's `schemeOf`). */
+const SQLITE_FILE = /\.(db|sqlite|sqlite3)$/i;
+
+/**
+ * Whether a connection string is a plain file path, as the SQLite engine takes one for its file: a
+ * `file:` or `sqlite:` URL with no query (`file:./notes.db`), or a bare path ending in `.db`,
+ * `.sqlite` or `.sqlite3` (`./notes.db`, `app.db`, `/srv/data/notes.db`, `C:\data\notes.db`, a
+ * one-letter scheme being a Windows drive). And nothing in it that could carry a credential: no `@`
+ * (a user and password), no `?` (a query, where a libSQL `authToken` goes), no `#`, no whitespace,
+ * no `=` or `;` (a key=value string, `Server=db;Uid=sa;Pwd=…;`). It holds no secret, so it has no
+ * part to hide, and FacetDB's own lines naming the file stay readable. Anything else (`notes` with
+ * no ending, a libSQL URL, a server's string) hides whole as before.
+ */
+export function plainPath(url: string): boolean {
+  const text = url.trim();
+  if (text === "" || /[@?#\s=;]/.test(text)) {
+    return false;
+  }
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text)?.[1]?.toLowerCase();
+  if (scheme === "file" || scheme === "sqlite") {
+    return true;
+  }
+  return (scheme === undefined || scheme.length === 1) && SQLITE_FILE.test(text);
+}
+
 /**
  * The parts of a connection string that must never be shown back: the whole string; its password
  * and every credential in its query string, as written and decoded; its user and its host. A string
  * the URL parser cannot read hides as a whole, and each of its words that holds an `@` or a `:` too.
  */
 export function secretParts(url: string): readonly SecretPart[] {
+  if (plainPath(url)) {
+    return [];
+  }
   const parts = new Map<string, boolean>();
   const secret = (text: string) => {
     if (text !== "") {

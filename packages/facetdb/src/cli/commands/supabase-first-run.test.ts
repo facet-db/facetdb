@@ -336,7 +336,7 @@ describe("doctor's fix for a refused worker password (supabase-first-run)", () =
     const result = await doctor(url, "facetdb_worker.abcdefgh");
     expect(result.code).toBe(1);
     expect(databaseLine(result.stdout)).toBe(
-      `FAIL  database: "listings" cannot connect to ${host}/postgres: password authentication failed for user "facetdb_worker.abcdefgh" Fix: facetdb migrate keeps the password of a worker login it finds; if DATABASE_URL has another one, run this as the admin: alter role facetdb_worker password '<the password in DATABASE_URL>' (Supabase's pooler may refuse the new password for a few minutes after that). See ${docsLink("doctor-database")}`,
+      `FAIL  database: "listings" cannot connect to ${host}/postgres: password authentication failed for user […] Fix: facetdb migrate keeps the password of a worker login it finds; if DATABASE_URL has another one, run this as the admin: alter role facetdb_worker password '<the password in DATABASE_URL>' (Supabase's pooler may refuse the new password for a few minutes after that). See ${docsLink("doctor-database")}`,
     );
     expectNoSecret(result.stdout + result.stderr);
   });
@@ -346,7 +346,7 @@ describe("doctor's fix for a refused worker password (supabase-first-run)", () =
     const url = `postgres://facetdb_worker:${WORKER_PASSWORD}@${host}/postgres?sslmode=require`;
     const result = await doctor(url, "facetdb_worker");
     expect(databaseLine(result.stdout)).toBe(
-      `FAIL  database: "listings" cannot connect to ${host}/postgres: password authentication failed for user "facetdb_worker" Fix: facetdb migrate keeps the password of a worker login it finds; if DATABASE_URL has another one, run this as the admin: alter role facetdb_worker password '<the password in DATABASE_URL>'. See ${docsLink("doctor-database")}`,
+      `FAIL  database: "listings" cannot connect to ${host}/postgres: password authentication failed for user […] Fix: facetdb migrate keeps the password of a worker login it finds; if DATABASE_URL has another one, run this as the admin: alter role facetdb_worker password '<the password in DATABASE_URL>'. See ${docsLink("doctor-database")}`,
     );
     expectNoSecret(result.stdout + result.stderr);
   });
@@ -356,7 +356,7 @@ describe("doctor's fix for a refused worker password (supabase-first-run)", () =
     const url = `postgres://postgres:${STORE_PASSWORD}@${host}/postgres?sslmode=require`;
     const result = await doctor(url, "postgres");
     expect(databaseLine(result.stdout)).toBe(
-      `FAIL  database: "listings" cannot connect to ${host}/postgres: password authentication failed for user "postgres" Fix: check the host, port, user and password in DATABASE_URL, and that the database accepts connections from this machine (a firewall or an allow-list). See ${docsLink("doctor-database")}`,
+      `FAIL  database: "listings" cannot connect to ${host}/postgres: password authentication failed for user […] Fix: check the host, port, user and password in DATABASE_URL, and that the database accepts connections from this machine (a firewall or an allow-list). See ${docsLink("doctor-database")}`,
     );
   });
 });

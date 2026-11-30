@@ -1,5 +1,7 @@
 import {
   type DoctorCheck,
+  type DoctorDeps,
+  driverWords,
   type EngineDeps,
   type EngineTarget,
   type LostPass,
@@ -429,6 +431,7 @@ async function lostPassWarnings(
   target: EngineTarget,
   label: string,
   allowInsecure: boolean,
+  said: (error: unknown) => string,
 ): Promise<readonly DoctorCheck[]> {
   if (read === undefined) {
     return [];
@@ -441,7 +444,7 @@ async function lostPassWarnings(
     return [
       warn(
         "oplog",
-        `doctor could not read the store's cursors, so it cannot say whether a lost change stream of ${label} left documents for facetdb backfill: ${error instanceof Error ? error.message : String(error)}`,
+        `doctor could not read the store's cursors, so it cannot say whether a lost change stream of ${label} left documents for facetdb backfill: ${said(error)}`,
       ),
     ];
   }
@@ -484,10 +487,12 @@ export async function doctorChecks(
   connect: WorkerConnect,
   target: EngineTarget,
   url: string,
-  deps: EngineDeps,
+  deps: DoctorDeps,
   storeCursor?: ReadStoreCursor,
 ): Promise<readonly DoctorCheck[]> {
   const subject = subjectOf(target);
+  // The driver's words, every secret doctor knows hidden and cut to its fixed words.
+  const said = (error: unknown) => driverWords(plainMessage(error, [url]), deps.hide);
   const skipped = (from: number, why = "not checked: the database check did not pass") =>
     DOCTOR_CHECKS.slice(from).map(({ name }) => skip(name, why));
   const refused = workerUrlRefusal(url, deps.allowInsecure, subject);
@@ -526,7 +531,7 @@ export async function doctorChecks(
           ? {
               ...fail(
                 "database",
-                `"${target.source}": ${where}/${database} could not be reached as the worker login: ${plainMessage(error, [url])}`,
+                `"${target.source}": ${where}/${database} could not be reached as the worker login: ${said(error)}`,
                 `check the host, the database and the worker password in ${subject}, and that the server lets this machine connect`,
               ),
               unreachable: true as const,
@@ -575,6 +580,8 @@ export async function doctorChecks(
         target,
         `${database}.${target.table}`,
         deps.allowInsecure,
+        // The store's words, through doctor's hide and the cut, as every driver's.
+        said,
       )),
     );
     checks.push(
@@ -591,7 +598,7 @@ export async function doctorChecks(
       ...checks,
       fail(
         name,
-        `"${target.source}": the ${name} check on ${where}/${database} failed as the worker login: ${plainMessage(error, [url])}`,
+        `"${target.source}": the ${name} check on ${where}/${database} failed as the worker login: ${said(error)}`,
         `check that ${subject} is the worker login facetdb migrate created, then run facetdb migrate again`,
       ),
       ...(at === -1 ? [] : skipped(at + 1, "not checked: an earlier check failed")),
