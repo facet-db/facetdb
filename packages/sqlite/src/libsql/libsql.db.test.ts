@@ -14,10 +14,16 @@ import {
   type StoredProbabilities,
 } from "@facetdb/core/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createSqliteConnector, type SqliteClient, sharedClients } from "../connector/index.ts";
+import {
+  createSqliteConnector,
+  LIBSQL_POLL_MS,
+  LOCK_HEARTBEAT_MS,
+  type SqliteClient,
+  sharedClients,
+} from "../connector/index.ts";
 import { createSqliteEngine } from "../engine/index.ts";
 import { JOURNAL_MODE } from "../install/index.ts";
-import { FakeRepeat, serverUrl, temporaryDatabase } from "../testing/index.ts";
+import { FakeRepeat, FakeTime, serverUrl, temporaryDatabase } from "../testing/index.ts";
 import { createLibsqlEngine, openLibsql, SERVER_JOURNAL } from "./index.ts";
 
 /**
@@ -64,6 +70,7 @@ const LEFT_BEHIND = [
   "new_listings",
   "offers",
   "tickets",
+  "owner_writes",
   "facetdb_jobs",
   "facetdb_table_owners",
   "facetdb_guard",
@@ -234,12 +241,20 @@ describe("the libSQL engine on sqld", () => {
       ]);
 
       // The recovery as printed, run through a client, then migrate: the columns come back marked.
+      // It queues nothing: `facetdb backfill --from-log` writes the answered records back after
+      // migrate, with no action, where the worker's write-back of a queued one would run its
+      // actions again.
       const script = refused.refusal.fix
         .split("\n")
         .filter((line) => line.startsWith("  "))
         .join("\n");
       await app.exec(script);
-      expect(await rows("select record_key from facetdb_jobs")).toEqual([{ record_key: "1" }]);
+      expect(await rows("select record_key from facetdb_jobs")).toEqual([]);
+      expect(
+        (await rows("select name from pragma_table_info('listings') order by cid")).map(
+          (row) => row["name"],
+        ),
+      ).toEqual(["id", "title", "description", "price"]);
       await install(listings);
       const after = await engine.doctor(listings, url, deps);
       expect(after.find((check) => check.name === "marks")?.status).toBe("ok");
@@ -416,6 +431,109 @@ describe("the libSQL engine on sqld", () => {
         await second.close();
         await first.close();
       }
+    });
+  });
+
+  describe("an idle worker on the server", () => {
+    const tickets: EngineTarget = {
+      ...listingsTarget(),
+      source: "tickets",
+      table: "tickets",
+      onChange: "keep",
+      urlVariable: VARIABLE,
+      questionSet: { ...listingsTarget().questionSet, read: ["subject"] },
+    };
+    const iso = (ms: number) => new Date(ms).toISOString();
+
+    it("@timing polls every 5 seconds with reads outside any transaction, writes the owners row only when it takes the lock and on its beat, reads on while the application holds the write lock, and announces a key queued meanwhile", async () => {
+      await wipe();
+      await app.exec("create table tickets (id text primary key, subject text)");
+      await install(tickets);
+      // Every write of the owners row, counted by the server itself.
+      await app.exec("create table owner_writes (worker_id text, heartbeat_at text)");
+      await app.exec(
+        `create trigger owner_writes_log after update on facetdb_table_owners
+           begin insert into owner_writes values (new.worker_id, new.heartbeat_at); end`,
+      );
+      const writes = () => rows("select worker_id, heartbeat_at from owner_writes order by rowid");
+
+      // The engine as `facetdb worker` opens it, on a clock that moves when the test says, each
+      // transaction the connector opens written down.
+      const time = new FakeTime(START, "park");
+      const transactions: number[] = [];
+      const idleEngine = createLibsqlEngine({
+        env,
+        open: (config) => {
+          const client = openLibsql(config);
+          return {
+            ...client,
+            transaction: (work) => {
+              transactions.push(time.now());
+              return client.transaction(work);
+            },
+          };
+        },
+        repeat: time.repeat,
+      });
+      const connector = await idleEngine.open(tickets, url, {
+        ...deps,
+        clock: time,
+        workerId: "w1",
+      });
+      try {
+        const announced: { readonly at: number; readonly keys: readonly string[] }[] = [];
+        let failed: unknown;
+        const firstPass = time.parked();
+        void (async () => {
+          try {
+            for await (const keys of connector.watch()) {
+              announced.push({ at: time.now(), keys });
+            }
+          } catch (error) {
+            failed = error;
+          }
+        })();
+        await firstPass;
+
+        // Six polls and one beat: the lock taken at the start, renewed at 30 seconds, and nothing
+        // else written.
+        await time.advance(LOCK_HEARTBEAT_MS);
+        expect(time.sleeps).toEqual(Array.from({ length: 7 }, () => LIBSQL_POLL_MS));
+        expect(transactions).toEqual([START]);
+        expect(await writes()).toEqual([
+          { worker_id: "w1", heartbeat_at: iso(START) },
+          { worker_id: "w1", heartbeat_at: iso(START + LOCK_HEARTBEAT_MS) },
+        ]);
+
+        // The application holds the server's write lock: a poll reads on, without waiting on it,
+        // and sees nothing uncommitted. A poll in `begin immediate`, as in an earlier version,
+        // waits here until sqld times the application's transaction out (TRANSACTION_TIMEOUT, 5 s).
+        await app.transaction(async (tx) => {
+          await tx.run("insert into tickets (id, subject) values (?, ?)", ["t1", "Refund"]);
+          await time.advance(LIBSQL_POLL_MS);
+        });
+        expect(announced).toEqual([]);
+        // Committed, the key is announced on the next poll, 5 seconds on.
+        await time.advance(LIBSQL_POLL_MS);
+        expect(announced).toEqual([
+          { at: START + LOCK_HEARTBEAT_MS + 2 * LIBSQL_POLL_MS, keys: ["t1"] },
+        ]);
+        expect(failed).toBeUndefined();
+        expect(transactions).toEqual([START]);
+        expect(await writes()).toHaveLength(2);
+        expect(await rows("select record_key, claimed_by from facetdb_jobs")).toEqual([
+          { record_key: "t1", claimed_by: null },
+        ]);
+      } finally {
+        await connector.close();
+      }
+      expect(time.pending).toBe(0);
+      expect(time.running).toBe(0);
+      expect(
+        await rows(
+          "select worker_id, heartbeat_at from facetdb_table_owners where table_name = 'tickets'",
+        ),
+      ).toEqual([{ worker_id: null, heartbeat_at: null }]);
     });
   });
 

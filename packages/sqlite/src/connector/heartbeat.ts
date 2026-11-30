@@ -1,7 +1,8 @@
 /**
- * The one-worker lock's own heartbeat. A worker renews its lock on every poll and every claim, and
- * between them on this beat, so a pass that waits on the model (its backoff runs for minutes when
- * the model is down) keeps the lock: no second worker takes it while the first still holds claims.
+ * The one-worker lock's own heartbeat. A worker takes its lock on its first poll and renews it on
+ * every claim that takes a job, and otherwise on this beat alone (an idle worker's polls only
+ * read), so a pass that waits on the model (its backoff runs for minutes when the model is down)
+ * keeps the lock: no second worker takes it while the first still holds claims.
  */
 
 /**
@@ -13,7 +14,7 @@ export const LOCK_HEARTBEAT_MS = 30_000;
 
 /**
  * Runs `beat` every `ms` until the returned function stops it. A beat never rejects: it says
- * nothing and leaves the next beat, poll or claim to renew.
+ * nothing and leaves the next beat, or a claim that takes a job, to renew.
  */
 export type Repeat = (ms: number, beat: () => Promise<void>) => () => void;
 

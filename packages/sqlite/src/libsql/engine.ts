@@ -4,7 +4,13 @@ import {
   type EngineTarget,
   type PlanResult,
 } from "@facetdb/core";
-import { createSqliteConnector, SQLITE_CAPABILITIES, sharedClients } from "../connector/index.ts";
+import {
+  createSqliteConnector,
+  LIBSQL_POLL_MS,
+  type Repeat,
+  SQLITE_CAPABILITIES,
+  sharedClients,
+} from "../connector/index.ts";
 import { logOnlyPurge } from "../engine/index.ts";
 import {
   planInstall,
@@ -33,12 +39,20 @@ import {
  *
  * - Every call reads the URL and the auth token first (`connectionOf`, libsql/server.ts) and refuses
  *   before it connects; the token comes from the environment it is made with, never the config.
- * - The plans are SQLite's, read through the client, with the journal mode left out (the server owns
+ * - The plans are SQLite's, read through the client, with the journal mode left out (the server
+ * owns
  *   it, libsql/plan.ts); `run` is the same order through the client, inside `begin immediate`.
  * - One worker, as on SQLite: the lock is the SQLite connector's, a row of
- *   `facetdb_table_owners` taken and renewed in the claim's transaction, which on a server holds for
- *   workers on other machines too while their clocks agree (the lock and the lease compare each
- *   worker's own time); `multipleWorkers` is false, so `facetdb worker` runs one.
+ *   `facetdb_table_owners` taken in a transaction by the first poll and by every claim that takes a
+ *   job, which on a server holds for workers on other machines too while their clocks agree (the
+ *   lock and the lease compare each worker's own time); `multipleWorkers` is false, so
+ *   `facetdb worker` runs one.
+ * - An idle worker polls every 5 seconds (`LIBSQL_POLL_MS`), every connection this engine
+ *   opens being a server: each poll after the first, and each claim that finds nothing waiting, is
+ *   one read outside any transaction, so it never holds the server's write lock against the
+ *   application, and the only row it writes is its lock's, once every 30 seconds by the heartbeat.
+ *   On Turso that is about 86,400 billed row writes a month per idle worker, where a write
+ *   transaction every second was about 2.6 million.
  * - One client per URL for the connectors of one process (`sharedClients`), so their statements
  *   take turns in the process, not on the server's write lock.
  * - `--purge`: the store is Postgres, never this database, as on a SQLite file.
@@ -52,6 +66,8 @@ export type LibsqlEngineOptions = {
   readonly env: Environment;
   /** Opens a server's client; @libsql/client over HTTP by default, a test passes its own. */
   readonly open?: OpenLibsql;
+  /** Beats each connector's lock heartbeat; real timers by default, a test's fake clock otherwise. */
+  readonly repeat?: Repeat;
 };
 
 function configOf(connection: LibsqlConnection): LibsqlConfig {
@@ -160,6 +176,8 @@ export function createLibsqlEngine(options: LibsqlEngineOptions): DatabaseEngine
         clock: openOptions.clock,
         open: share,
         label: labelOf(connection.server),
+        pollMs: LIBSQL_POLL_MS,
+        ...(options.repeat === undefined ? {} : { repeat: options.repeat }),
         ...(openOptions.workerId === undefined ? {} : { workerId: openOptions.workerId }),
       });
     },

@@ -2,6 +2,7 @@ import type { UrlVariable } from "../index.ts";
 
 export { FakeRepeat } from "./heartbeat.ts";
 export { type TemporaryDatabase, temporaryDatabase } from "./temporary.ts";
+export { drain, FakeTime } from "./time.ts";
 
 /** What each variable points at, and how to start one. */
 const SERVERS: Readonly<Record<UrlVariable, string>> = {

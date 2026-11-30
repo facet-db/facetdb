@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "license": "Apache-2.0",
-  "description": "FacetDB on SQLite files through Node's built-in node:sqlite and on libSQL servers (Turso, sqld) through @libsql/client: a trigger and the facetdb_jobs table, polled every second, with answers in inline columns.",
+  "description": "FacetDB on SQLite files through Node's built-in node:sqlite and on libSQL servers (Turso, sqld) through @libsql/client: a trigger and the facetdb_jobs table, polled every second on a file and every 5 seconds on a server, with answers in inline columns.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/facet-db/facetdb.git",

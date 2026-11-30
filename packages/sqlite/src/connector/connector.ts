@@ -45,23 +45,44 @@ import { probabilitiesText } from "./probabilities.ts";
 /**
  * The SQLite runtime connector. The triggers the install makes queue a changed record's key in the
  * file's one `facetdb_jobs`, shared by every installed table and keyed by `(table_name,
- * record_key)`; this connector polls it every second through the clock, claims with one `update …
- * returning` under a 15-minute lease, reads the state fields and hashes them with core's
- * `stateHash`, and writes a decision inside `begin immediate` only while the state still hashes to
- * what was sent. Every queue statement names the table as the file spells it (`table_name` compares
+ * record_key)`; this connector polls it through the clock (every second on a file, every 5 seconds
+ * on a libSQL server: the engine that opens it says which), claims with one `update … returning`
+ * under a 15-minute lease, reads the state fields and hashes them with core's `stateHash`, and
+ * writes a decision inside `begin immediate` only while the state still hashes to what was sent.
+ * Every queue statement names the table as the file spells it (`table_name` compares
  * case-sensitively). Times are the clock's, as ISO text, the form the queue's own defaults write.
  *
  * One worker: `watch` and `claim`, the queue worker's calls, take the lock row of the table in
- * `facetdb_table_owners` (`worker_id`, `heartbeat_at`) and renew it every poll and every claim, and
- * refuse while another worker's lock on the file is fresh, saying who holds it, when it last
- * renewed it and when it frees; a lock not renewed for 2 minutes is taken over, and `close` lets go
- * of it. While it holds the lock, a heartbeat of its own renews it every 30 seconds, so a pass
- * waiting on the model keeps it. A backfill's `enqueue` and `claimKey`, and `read`, `write`, `scan`
- * and `current`, take no lock, so a backfill, `explain` or the review screen run beside the worker.
+ * `facetdb_table_owners` (`worker_id`, `heartbeat_at`) inside `begin immediate`, and refuse while
+ * another worker's lock on the file is fresh, saying who holds it, when it last renewed it and when
+ * it frees; a lock not renewed for 2 minutes is taken over, and `close` lets go of it. While it
+ * holds the lock, a heartbeat of its own renews it every 30 seconds, so a pass waiting on the model
+ * keeps it. A backfill's `enqueue` and `claimKey`, and `read`, `write`, `scan` and `current`, take
+ * no lock, so a backfill, `explain` or the review screen run beside the worker.
+ *
+ * An idle worker writes nothing but that heartbeat: on a libSQL server every write transaction
+ * holds the server's one write lock against the application and every row written is billed. So
+ * `watch` takes the lock in a transaction on its first pass only, and every later pass reads the
+ * queue with one statement outside any transaction, writing nothing; it goes through the
+ * transaction again only once the lock is known lost. `claim` reads first, outside any transaction,
+ * whether this table's lock row still names this worker, whether another worker's lock on the file
+ * is fresh and whether a job waits; only when the lock is this worker's, no other is fresh and
+ * nothing waits does it answer no keys without a transaction. Anything else, a read that fails
+ * included, goes through `begin immediate` as before, which claims, takes over a stale lock or
+ * refuses: a key is only ever claimed inside the transaction that holds the lock, so the read can
+ * skip a claim of nothing and never make one.
  */
 
-/** The jobs table is polled every second. */
+/** The jobs table of a SQLite file is polled every second. */
 export const POLL_MS = 1_000;
+
+/**
+ * The poll of a libSQL server's jobs table: each poll is a request to the server, billed on Turso
+ * by the rows it reads, so a server is polled every 5 seconds. The libSQL engine passes it for
+ * every connection it opens, all of them servers: it speaks HTTP only (`libsql:`, `https:`,
+ * `http:`), never to a local file, which is the SQLite engine's at `POLL_MS`.
+ */
+export const LIBSQL_POLL_MS = 5_000;
 
 /**
  * How long a claim holds a job when its worker never acks or releases it (the process died in
@@ -101,7 +122,7 @@ export type SqliteConnectorDeps = {
    * database by its host, never its URL, which the words never echo.
    */
   readonly label?: string;
-  /** The poll of `watch`; 1 second by default. */
+  /** The poll of `watch`; 1 second by default (`POLL_MS`), 5 on a libSQL server (`LIBSQL_POLL_MS`). */
   readonly pollMs?: number;
   /** Rows per `scan` page; 500 by default, a test pages smaller to cross page boundaries. */
   readonly scanPageSize?: number;
@@ -356,9 +377,18 @@ export async function createSqliteConnector(
   // `close()` sets the flag while `watch` awaits; read through a call so TypeScript does not narrow it.
   let closed = false;
   const isClosed = () => closed;
+  /** Aborted by `close`: ends the poll's wait at once, its timer cleared. */
+  const stopping = new AbortController();
+  /**
+   * Whether this worker took the lock and has not since learned it lost it (a refusal, or a beat
+   * that found the row another worker's). While it holds, `watch` reads without a transaction and
+   * `claim` may skip one; the transaction stays the judge of every claim.
+   */
+  let holding = false;
+  const isHolding = () => holding;
   /** Stops the lock's heartbeat; set while this worker holds the lock. */
   let stopBeating: (() => void) | undefined;
-  /** When this worker last renewed its lock, by a poll, a claim or a beat. */
+  /** When this worker last renewed its lock, by the first poll, a claim or a beat. */
   let lastRenewed = 0;
   /** Whether the last beat failed, so a run of failures is said once. */
   let beatFailing = false;
@@ -377,6 +407,7 @@ export async function createSqliteConnector(
         ? []
         : await tx.all(`select project_id from ${owners} where table_name = ?`, [name]);
     if (owner === undefined) {
+      holding = false;
       throw new EngineRefusal({
         code: "not-installed",
         message: `FacetDB is not installed on ${name} in ${where} (${OWNERS_TABLE} has no row for it)`,
@@ -385,6 +416,7 @@ export async function createSqliteConnector(
     }
     const projectId = textOf(owner, "project_id");
     if (projectId !== target.project.id) {
+      holding = false;
       throw new EngineRefusal({
         code: "another-project",
         message: `${name} in ${where} belongs to another project (${projectId}); one table belongs to one project`,
@@ -405,6 +437,8 @@ export async function createSqliteConnector(
       }
       // Fresh while renewed within LOCK_FRESH_MS: stale, and taken over, from exactly then.
       const frees = iso(renewed + LOCK_FRESH_MS);
+      // Refused, this worker holds nothing: its next poll goes through the transaction again.
+      holding = false;
       throw new EngineRefusal({
         code: "one-worker",
         message: `SQLite allows one worker, and worker ${textOf(holder, "worker_id")} holds the lock on ${textOf(holder, "table_name")} in ${where}: it last renewed it at ${at}, and the lock frees at ${frees} unless it is renewed before then (a running worker renews it every 30 seconds)`,
@@ -417,15 +451,18 @@ export async function createSqliteConnector(
       name,
     ]);
     lastRenewed = now;
+    holding = true;
     stopBeating ??= repeat(LOCK_HEARTBEAT_MS, beat);
   }
 
   /**
    * The lock's own heartbeat: renews this worker's lock, and only while it is still this worker's;
-   * never takes one. A lock another worker took over, after this one went 2 minutes without a
-   * renewal, stops the beat, and this worker's next poll or claim is refused. A beat that fails (a
-   * busy file, a server away) changes nothing: the next beat, poll or claim renews, and the first
-   * failure of a run is said through `warn` with the time the lock frees without a renewal.
+   * never takes one. While the worker is idle it is the only thing that writes: one update of the
+   * owners row every 30 seconds. A lock another worker took over, after this one went 2 minutes
+   * without a renewal, stops the beat, and this worker's next poll or claim goes through the
+   * transaction and is refused. A beat that fails (a busy file, a server away) changes nothing: the
+   * next beat or a claim with work renews, and the first failure of a run is said through `warn`
+   * with the time the lock frees without a renewal.
    */
   async function beat(): Promise<void> {
     if (isClosed()) {
@@ -438,6 +475,7 @@ export async function createSqliteConnector(
         [iso(now), name, workerId],
       );
       if (renewed.changes === 0) {
+        holding = false;
         stopBeating?.();
         stopBeating = undefined;
         return;
@@ -455,21 +493,27 @@ export async function createSqliteConnector(
     }
   }
 
-  let wake: (() => void) | undefined;
+  /** The keys `watch` announces: waiting and unclaimed, oldest first. */
+  const waitingSql = `select record_key from ${jobs} where table_name = ? and claimed_at is null
+            order by enqueued_at, record_key limit ?`;
 
+  /**
+   * The first pass takes the lock in `begin immediate`, refusing while another worker's is fresh,
+   * as every pass did in an earlier version; every later pass is one read outside any transaction,
+   * which writes nothing and takes no write lock (the beat keeps the lock). A pass after the lock
+   * is known lost goes through the transaction again, and is refused or takes a stale lock back.
+   */
   async function* watch(): AsyncGenerator<readonly RecordKey[], void, undefined> {
     // Keys already announced and still waiting are not announced again; a key claimed and queued
     // again is.
     let announced = new Set<RecordKey>();
     while (!isClosed()) {
-      const rows = await client.transaction(async (tx) => {
-        await holdLock(tx, clock.now());
-        return tx.all(
-          `select record_key from ${jobs} where table_name = ? and claimed_at is null
-            order by enqueued_at, record_key limit ?`,
-          [name, WATCH_BATCH],
-        );
-      });
+      const rows = isHolding()
+        ? await client.all(waitingSql, [name, WATCH_BATCH])
+        : await client.transaction(async (tx) => {
+            await holdLock(tx, clock.now());
+            return tx.all(waitingSql, [name, WATCH_BATCH]);
+          });
       const waiting = rows.map((row) => textOf(row, "record_key"));
       const fresh = waiting.filter((one) => !announced.has(one));
       announced = new Set(waiting);
@@ -479,14 +523,31 @@ export async function createSqliteConnector(
       if (isClosed()) {
         return;
       }
-      await Promise.race([
-        clock.sleep(pollMs),
-        new Promise<void>((resolve) => {
-          wake = resolve;
-        }),
-      ]);
-      wake = undefined;
+      await clock.sleep(pollMs, stopping.signal);
     }
+  }
+
+  /**
+   * Whether `claim` may answer no keys without a transaction: one read, outside any, says this
+   * table's lock row names this worker, no other worker's lock on the file is fresh, and no job of
+   * the table waits (unclaimed, or its lease run out). Anything else, and a read that fails (a
+   * table gone, a server away), is for the transaction to settle.
+   */
+  async function idleWithLock(now: number): Promise<boolean> {
+    let row: SqliteRow | undefined;
+    try {
+      [row] = await client.all(
+        `select (select worker_id from ${owners} where table_name = ?) as holder,
+                exists (select 1 from ${owners}
+                         where worker_id is not null and worker_id <> ? and heartbeat_at > ?) as rival,
+                exists (select 1 from ${jobs}
+                         where table_name = ? and (claimed_at is null or claimed_at < ?)) as waiting`,
+        [name, workerId, iso(now - LOCK_FRESH_MS), name, iso(now - CLAIM_LEASE_MS)],
+      );
+    } catch {
+      return false;
+    }
+    return row?.["holder"] === workerId && row["rival"] === 0 && row["waiting"] === 0;
   }
 
   async function read(keys: readonly RecordKey[]): Promise<ReadResult> {
@@ -734,6 +795,11 @@ export async function createSqliteConnector(
         return [];
       }
       const now = clock.now();
+      // The worker claims on its own poll too (core's, every 2 seconds), idle or not: with the lock
+      // its own and nothing waiting, nothing is claimed, so no transaction is opened.
+      if (isHolding() && (await idleWithLock(now))) {
+        return [];
+      }
       // The keys are read inside the transaction: a row that is not text rolls the claim back
       // rather than leaving the batch held for a lease.
       return client.transaction(async (tx) => {
@@ -789,9 +855,10 @@ export async function createSqliteConnector(
         return;
       }
       closed = true;
+      holding = false;
       stopBeating?.();
       stopBeating = undefined;
-      wake?.();
+      stopping.abort();
       try {
         // Lets go of the lock, so the next worker need not wait 2 minutes for it to go stale.
         const marker = await client.all(

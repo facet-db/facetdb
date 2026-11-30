@@ -13,6 +13,7 @@ export {
 export {
   CLAIM_LEASE_MS,
   createSqliteConnector,
+  LIBSQL_POLL_MS,
   LOCK_FRESH_MS,
   POLL_MS,
   SQLITE_CAPABILITIES,

@@ -386,7 +386,7 @@ describe("the sqlite connector", () => {
       expect((await refusalOf(first.claim(10))).message).toContain("worker w2 holds the lock");
     });
 
-    it("renews its lock on every poll of watch, and lets go of it on close", async () => {
+    it("takes its lock on the first poll of watch, only reads on the polls after it, and lets go of it on close", async () => {
       const made = world();
       await made.install();
       const first = await made.connector("w1");
@@ -395,10 +395,9 @@ describe("the sqlite connector", () => {
       await iterator.next();
       made.edit("t2", { subject: "Bug", body: "Crash on save" });
       await iterator.next();
-      expect(made.lock()).toEqual({
-        worker_id: "w1",
-        heartbeat_at: new Date(START + POLL_MS).toISOString(),
-      });
+      // The second poll, a second later, renewed nothing: the heartbeat keeps the lock.
+      expect(made.clock.now()).toBe(START + POLL_MS);
+      expect(made.lock()).toEqual({ worker_id: "w1", heartbeat_at: new Date(START).toISOString() });
       await iterator.return?.();
 
       await first.close();

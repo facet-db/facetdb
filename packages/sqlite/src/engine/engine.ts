@@ -12,6 +12,7 @@ import {
   createSqliteConnector,
   type OpenSqlite,
   openNodeSqlite,
+  type Repeat,
   SQLITE_CAPABILITIES,
   sharedClients,
 } from "../connector/index.ts";
@@ -31,10 +32,10 @@ import { pathRefusal, sqlitePath } from "./path.ts";
 
 /**
  * The SQLite engine: `facetdb worker` opens the file itself through node:sqlite, in WAL mode, one
- * worker, polling every second, answers inline. Its plans are the install's, read through a
- * read-only handle (a writable one would create a missing file while planning), and its run is the
- * install's, on the file. The CLI picks it for `sqlite:` and `file:` connection strings and bare
- * paths ending in `.db`, `.sqlite` or `.sqlite3` (cli/engines.ts).
+ * worker, polling every second (a libSQL server: 5 seconds), answers inline. Its plans are the
+ * install's, read through a read-only handle (a writable one would create a missing file while
+ * planning), and its run is the install's, on the file. The CLI picks it for `sqlite:` and `file:`
+ * connection strings and bare paths ending in `.db`, `.sqlite` or `.sqlite3` (cli/engines.ts).
  *
  * SQLite has no users: the file's path and its permissions are the credential, nothing travels over
  * a network, and `checkUrl` refuses only a string that names no file.
@@ -56,6 +57,8 @@ export const ENGINE_NAME = "sqlite";
 export type SqliteEngineOptions = {
   /** Opens a file for the runtime connector; node:sqlite by default, a test passes its own. */
   readonly open?: OpenSqlite;
+  /** Beats each connector's lock heartbeat; real timers by default, a test's fake clock otherwise. */
+  readonly repeat?: Repeat;
 };
 
 /** The refusal of a file that is not there: FacetDB never creates one (`run` says the same). */
@@ -164,9 +167,12 @@ export function createSqliteEngine(options: SqliteEngineOptions = {}): DatabaseE
       if (path === undefined) {
         throw new EngineRefusal(pathRefusal(target));
       }
+      // A file polls every second (`POLL_MS`, the connector's own default): a read of a local file
+      // is neither a request nor billed, where a libSQL server's poll is both.
       return createSqliteConnector(target, path, {
         clock: openOptions.clock,
         open: share,
+        ...(options.repeat === undefined ? {} : { repeat: options.repeat }),
         ...(openOptions.workerId === undefined ? {} : { workerId: openOptions.workerId }),
       });
     },
