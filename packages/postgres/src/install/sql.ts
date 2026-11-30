@@ -244,11 +244,22 @@ const ENQUEUE_FUNCTIONS: Readonly<Record<OnChange, string>> = {
   keep: "enqueue_keep",
 };
 
-const SQL_TYPES: Readonly<Record<AnswerColumnKind, string>> = {
-  boolean: "boolean",
-  text: "text",
-  real: "real",
-  json: "jsonb",
+/**
+ * An owned column's type twice: as the install writes it, and as `information_schema.columns`'s
+ * `data_type` prints it, which is what `migrate` compares (both spelled here, never one derived
+ * from the other: `timestamptz` prints as `timestamp with time zone`).
+ */
+type OwnedType = { readonly definition: string; readonly dataType: string };
+
+/**
+ * Each answer kind's column. A number (core's `real` kind) is the 8-byte `double precision`, so a
+ * written 0.02 reads back 0.02 to every reader.
+ */
+const SQL_TYPES: Readonly<Record<AnswerColumnKind, OwnedType>> = {
+  boolean: { definition: "boolean", dataType: "boolean" },
+  text: { definition: "text", dataType: "text" },
+  real: { definition: "double precision", dataType: "double precision" },
+  json: { definition: "jsonb", dataType: "jsonb" },
 };
 
 /**
@@ -256,11 +267,24 @@ const SQL_TYPES: Readonly<Record<AnswerColumnKind, string>> = {
  * pending default so that the generated `facetdb types` declaration (non-null) and the table agree,
  * and a row inserted by the app without the trigger (a bulk load) still reads as pending.
  */
-const STATUS_COLUMNS: readonly (readonly [string, string])[] = [
-  [STATUS_COLUMN, "text not null default 'pending'"],
-  [UPDATED_AT_COLUMN, "timestamptz"],
-  [REVIEWED_COLUMN, "boolean not null default false"],
+const STATUS_COLUMNS: readonly (readonly [string, OwnedType])[] = [
+  [STATUS_COLUMN, { definition: "text not null default 'pending'", dataType: "text" }],
+  [UPDATED_AT_COLUMN, { definition: "timestamptz", dataType: "timestamp with time zone" }],
+  [REVIEWED_COLUMN, { definition: "boolean not null default false", dataType: "boolean" }],
 ];
+
+/** The owned columns with both spellings of their types, in install order. */
+function ownedColumnTypes(questionSet: QuestionSet): readonly (readonly [string, OwnedType])[] {
+  return [
+    ...questionSet.questions.flatMap((question) =>
+      answerColumns(question).map(({ name, kind }): readonly [string, OwnedType] => [
+        name,
+        SQL_TYPES[kind],
+      ]),
+    ),
+    ...STATUS_COLUMNS,
+  ];
+}
 
 /** Every column FacetDB owns on the table under this question set, answers first. */
 export function installOwnedColumns(questionSet: QuestionSet): readonly string[] {
@@ -270,30 +294,17 @@ export function installOwnedColumns(questionSet: QuestionSet): readonly string[]
 /**
  * The type each owned column must have, as `information_schema.columns.data_type` prints it, so
  * `migrate` can refuse a marked column whose question changed type instead of adopting it with
- * the old type (the worker's writes would fail later).
+ * the old type (the worker's writes would fail later), and never refuses a column the install made.
  */
 export function installOwnedColumnTypes(questionSet: QuestionSet): ReadonlyMap<string, string> {
-  return new Map(
-    ownedColumnDefinitions(questionSet).map(([name, definition]) => {
-      const base = definition.split(" ")[0] ?? definition;
-      return [name, base === "timestamptz" ? "timestamp with time zone" : base];
-    }),
-  );
+  return new Map(ownedColumnTypes(questionSet).map(([name, type]) => [name, type.dataType]));
 }
 
 /** The owned columns with their SQL definitions, in install order (prune rebuilds the side view from them). */
 export function ownedColumnDefinitions(
   questionSet: QuestionSet,
 ): readonly (readonly [string, string])[] {
-  return [
-    ...questionSet.questions.flatMap((question) =>
-      answerColumns(question).map(({ name, kind }): readonly [string, string] => [
-        name,
-        SQL_TYPES[kind],
-      ]),
-    ),
-    ...STATUS_COLUMNS,
-  ];
+  return ownedColumnTypes(questionSet).map(([name, type]) => [name, type.definition]);
 }
 
 /** The trigger's name on a table: FacetDB's prefix and the table's name. */

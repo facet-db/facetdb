@@ -95,7 +95,7 @@ export const POSTGRES_TYPES: EngineTypes = {
   drizzle: "pg-core",
   prisma: "postgresql",
   boolean: { stored: "boolean", read: "boolean" },
-  real: "real",
+  real: "double precision",
   json: { stored: "jsonb", read: "object" },
   answersIn: "columns",
   reviewed: { nullable: false, defaultFalse: true },

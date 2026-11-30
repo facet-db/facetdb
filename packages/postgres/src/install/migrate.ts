@@ -1,4 +1,5 @@
 import {
+  answerColumns,
   OWNED_MARK,
   PROJECT_MARK_PREFIX,
   type QuestionSet,
@@ -341,6 +342,46 @@ async function inspect(
 /** Thrown inside the install transaction to roll it back with a refusal's words. */
 class Refused extends Error {}
 
+/** Making an install afresh with its answers kept, the end of `typeDrift`'s words. */
+const REINSTALL =
+  "run facetdb uninstall without --purge, which keeps the decision log; then facetdb migrate; then facetdb backfill --from-log, which writes the logged decisions back.";
+
+/**
+ * Why migrate refuses FacetDB's own columns that hold another type than the install makes: never
+ * altered in place (`alter column type` rewrites the customer's table under its strongest lock).
+ * When only an answer's numbers differ, no question changed: they are an install made before 0.1.0
+ * (`real`), and only a fresh install gives them the type FacetDB writes; uninstall without
+ * `--purge` keeps the decision log, from which `backfill --from-log` writes every logged decision
+ * back, a person's included (double-columns.db.test.ts proves the three). When only a question's
+ * other columns differ, the question changed type, and pruning it is the way. A column of FacetDB's
+ * own (`facetdb_status`, …) belongs to no question: someone changed its type, and it is changed
+ * back, or the install made afresh as above. The polling engine words these alike (`typeDrift` in
+ * @facetdb/sql-polling).
+ */
+function typeDrift(
+  table: string,
+  questionSet: QuestionSet,
+  drifted: readonly { readonly name: string; readonly type: string; readonly wanted: string }[],
+): string {
+  const columns = questionSet.questions.flatMap((question) => answerColumns(question));
+  const numbers = new Set(columns.flatMap(({ name, kind }) => (kind === "real" ? [name] : [])));
+  const answers = new Set(columns.map(({ name }) => name));
+  if (drifted.every(({ name }) => numbers.has(name))) {
+    const found = drifted.map(({ name, type }) => `${name} is ${type}`).join(", ");
+    return `${table}: ${found}; FacetDB now installs an answer's numbers as ${drifted[0]?.wanted} and never changes a column's type in place. These columns come from an install made before FacetDB 0.1.0: ${REINSTALL}`;
+  }
+  if (drifted.every(({ name }) => answers.has(name) && !numbers.has(name))) {
+    const found = drifted
+      .map(({ name, type, wanted }) => `${name} is ${type} and the question now needs ${wanted}`)
+      .join("; ");
+    return `${table}: ${found}; a question's type cannot change in place. Remove the question (migrate --prune drops its columns), then add it back.`;
+  }
+  const found = drifted
+    .map(({ name, type, wanted }) => `${name} is ${type} and FacetDB needs ${wanted}`)
+    .join("; ");
+  return `${table}: ${found}; FacetDB never changes a column's type in place. Change it back, or ${REINSTALL}`;
+}
+
 function refusal(plan: MigratePlan, inspection: Inspection): string | null {
   const { source, project } = plan;
   const table = `${source.schema ?? "public"}.${source.table}`;
@@ -386,11 +427,12 @@ function refusal(plan: MigratePlan, inspection: Inspection): string | null {
   }
   const expected = installOwnedColumnTypes(plan.questionSet);
   const stored = source.storage === "side-table" ? inspection.sideTypes : inspection.markedTypes;
-  const drifted = [...stored]
-    .filter(([name, type]) => expected.has(name) && expected.get(name) !== type)
-    .map(([name, type]) => `${name} is ${type} and the question now needs ${expected.get(name)}`);
+  const drifted = [...stored].flatMap(([name, type]) => {
+    const wanted = expected.get(name);
+    return wanted === undefined || wanted === type ? [] : [{ name, type, wanted }];
+  });
   if (drifted.length > 0) {
-    return `${table}: ${drifted.join("; ")}; a question's type cannot change in place. Remove the question (migrate --prune drops its columns), then add it back.`;
+    return typeDrift(table, plan.questionSet, drifted);
   }
   for (const [name, facts] of [
     [workerName, inspection.worker],

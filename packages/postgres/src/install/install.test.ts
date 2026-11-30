@@ -238,18 +238,18 @@ describe("installSql", () => {
     expect(rendered).toContain("'proj_listings'");
   });
 
-  it("adds the columns of every question type with their types", () => {
+  it("adds the columns of every question type, an answer's numbers as double precision", () => {
     const texts = installSql({ table: "listings", key: "id" }, everyType, project)
       .map((s) => s.text)
       .join("\n");
     expect(texts).toContain('"is_scam" boolean');
-    expect(texts).toContain('"is_scam_probability" real');
+    expect(texts).toContain('"is_scam_probability" double precision');
     expect(texts).toContain('"category" text');
-    expect(texts).toContain('"category_confidence" real');
+    expect(texts).toContain('"category_confidence" double precision');
     expect(texts).toContain('"category_probabilities" jsonb');
     expect(texts).toContain('"quality" text');
-    expect(texts).toContain('"quality_confidence" real');
-    expect(texts).toContain('"quality_expected" real');
+    expect(texts).toContain('"quality_confidence" double precision');
+    expect(texts).toContain('"quality_expected" double precision');
     expect(texts).not.toContain('"quality_probabilities"');
   });
 

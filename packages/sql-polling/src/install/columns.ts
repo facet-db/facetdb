@@ -8,7 +8,7 @@ import {
   STATUS_COLUMN,
   UPDATED_AT_COLUMN,
 } from "@facetdb/core";
-import type { SqlDialect } from "../dialect/index.ts";
+import type { ColumnFacts, ColumnKind, SqlDialect } from "../dialect/index.ts";
 
 /**
  * What a polling install adds to the source's table: the answer and status columns plus core's
@@ -51,22 +51,70 @@ export function ownedColumnNames(questionSet: QuestionSet): readonly string[] {
   ];
 }
 
+/** The owned columns with their kinds, in install order. */
+export function ownedKinds(questionSet: QuestionSet): readonly (readonly [string, ColumnKind])[] {
+  return [
+    ...questionSet.questions.flatMap((question) =>
+      answerColumns(question).map(({ name, kind }): readonly [string, ColumnKind] => [name, kind]),
+    ),
+    [STATUS_COLUMN, "text"],
+    [UPDATED_AT_COLUMN, "timestamp"],
+    [REVIEWED_COLUMN, "boolean"],
+    [STATE_HASH_COLUMN, "hash"],
+  ];
+}
+
 /** The owned columns with their definitions in the dialect's types, in install order. */
 export function ownedColumns(
   dialect: SqlDialect,
   questionSet: QuestionSet,
 ): readonly (readonly [name: string, definition: string])[] {
   const { types } = dialect;
-  return [
-    ...questionSet.questions.flatMap((question) =>
-      answerColumns(question).map(({ name, kind }): readonly [string, string] => [
-        name,
-        types[kind],
-      ]),
-    ),
-    [STATUS_COLUMN, types.text],
-    [UPDATED_AT_COLUMN, types.timestamp],
-    [REVIEWED_COLUMN, `${types.boolean} default ${dialect.falseValue}`],
-    [STATE_HASH_COLUMN, types.hash],
-  ];
+  return ownedKinds(questionSet).map(([name, kind]) => [
+    name,
+    name === REVIEWED_COLUMN ? `${types.boolean} default ${dialect.falseValue}` : types[kind],
+  ]);
+}
+
+/** A column of FacetDB's on the table that holds another type than the install makes. */
+export type DriftedColumn = {
+  readonly name: string;
+  /** Its type as the catalog reads it. */
+  readonly type: string;
+  /** The type the install makes, as the catalog reads it (`SqlDialect.catalogTypes`). */
+  readonly wanted: string;
+  /**
+   * Whose column it is: a question's number (probability, confidence, expected), a question's
+   * other column (its value, its probabilities), or FacetDB's own, which belongs to no question
+   * (status, decided time, reviewed, state hash).
+   */
+  readonly part: "number" | "answer" | "own";
+};
+
+/**
+ * FacetDB's columns of this question set, present on the table, whose type is not the one the
+ * install makes; none where the dialect does not say how its catalog spells its types.
+ */
+export function driftedColumns(
+  dialect: SqlDialect,
+  questionSet: QuestionSet,
+  columns: readonly ColumnFacts[],
+): readonly DriftedColumn[] {
+  const { catalogTypes } = dialect;
+  if (catalogTypes === undefined) {
+    return [];
+  }
+  const answers = new Set(
+    questionSet.questions.flatMap((question) => answerColumns(question).map(({ name }) => name)),
+  );
+  const typeOf = new Map(columns.map((column) => [column.name, column.type]));
+  return ownedKinds(questionSet).flatMap(([name, kind]): DriftedColumn[] => {
+    const type = typeOf.get(name);
+    const wanted = catalogTypes[kind];
+    if (type === undefined || type === wanted) {
+      return [];
+    }
+    const part = !answers.has(name) ? "own" : kind === "real" ? "number" : "answer";
+    return [{ name, type, wanted, part }];
+  });
 }

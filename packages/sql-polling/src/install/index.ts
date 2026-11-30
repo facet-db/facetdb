@@ -1,8 +1,11 @@
 export {
+  type DriftedColumn,
+  driftedColumns,
   isOwnedMark,
   markedProject,
   ownedColumnNames,
   ownedColumns,
+  ownedKinds,
   projectMark,
 } from "./columns.ts";
 export {

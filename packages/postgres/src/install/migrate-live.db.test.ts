@@ -239,7 +239,7 @@ describe("installing one added question beside a working connector", () => {
       ),
     ).toEqual([
       { column_name: "is_vehicle", data_type: "boolean" },
-      { column_name: "is_vehicle_probability", data_type: "real" },
+      { column_name: "is_vehicle_probability", data_type: "double precision" },
     ]);
     const role = scratch.workerRole;
     for (const column of ["is_vehicle", "is_vehicle_probability"]) {

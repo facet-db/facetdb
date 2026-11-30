@@ -10,6 +10,7 @@ import type {
 import { POLL_INTERVAL_MS } from "../connector/index.ts";
 import type { LoginRule, SqlDialect } from "../dialect/index.ts";
 import {
+  type DriftedColumn,
   droppedColumns,
   grantStatements,
   installStatements,
@@ -47,6 +48,35 @@ export function refusedPlan(code: string, message: string): PlanResult {
 /** The table another project marked, in the trigger install's words. */
 export function anotherProject(table: string, owner: string): string {
   return `${table} already carries FacetDB columns from another project (${owner}); one table belongs to one project. Uninstall there first, or point this project at another table.`;
+}
+
+/** Making an install afresh with its answers kept, the end of `typeDrift`'s words. */
+const REINSTALL =
+  "run facetdb uninstall without --purge, which keeps the decision log; then facetdb migrate; then facetdb backfill --from-log, which writes the logged decisions back.";
+
+/**
+ * FacetDB's columns that hold another type than the install makes, in the trigger install's words:
+ * never altered in place (that rewrites the table). When only an answer's numbers differ, no
+ * question changed: they are a Postgres install made before 0.1.0 (`real`), which only a fresh
+ * install brings to the type FacetDB writes, its decisions written back from the log the uninstall
+ * keeps. When only a question's other columns differ, the question changed type. A column of
+ * FacetDB's own belongs to no question: it is changed back, or the install made afresh.
+ */
+export function typeDrift(table: string, drifted: readonly DriftedColumn[]): string {
+  if (drifted.every(({ part }) => part === "number")) {
+    const found = drifted.map(({ name, type }) => `${name} is ${type}`).join(", ");
+    return `${table}: ${found}; FacetDB now installs an answer's numbers as ${drifted[0]?.wanted} and never changes a column's type in place. These columns come from an install made before FacetDB 0.1.0: ${REINSTALL}`;
+  }
+  if (drifted.every(({ part }) => part === "answer")) {
+    const found = drifted
+      .map(({ name, type, wanted }) => `${name} is ${type} and the question now needs ${wanted}`)
+      .join("; ");
+    return `${table}: ${found}; a question's type cannot change in place. Remove the question (migrate --prune drops its columns), then add it back.`;
+  }
+  const found = drifted
+    .map(({ name, type, wanted }) => `${name} is ${type} and FacetDB needs ${wanted}`)
+    .join("; ");
+  return `${table}: ${found}; FacetDB never changes a column's type in place. Change it back, or ${REINSTALL}`;
 }
 
 /** A table FacetDB's trigger watches: a trigger install, which polling neither makes nor removes. */

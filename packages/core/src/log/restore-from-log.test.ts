@@ -301,7 +301,7 @@ describe("restoreFromLog", () => {
     expect(world.connector.writes).toBe(writes);
   });
 
-  it("reads a single-precision column's number as the logged one, so a Postgres real column is current", async () => {
+  it("reads a single-precision column's number as the logged one, so a SQL Server real column is current", async () => {
     rebuiltRow("r1", "bike");
     await seed(answer("r1", "bike", noul(0.123456789)));
     /** A `real` column: the number comes back rounded to single precision. */

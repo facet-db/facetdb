@@ -13,8 +13,8 @@ import type { PollingRow, SqlDialect } from "../dialect/index.ts";
  * and the review screens), in the dialect's SQL: each question's answer columns (`answerColumns`),
  * `facetdb_status`, `facetdb_updated_at` and `facetdb_reviewed`, under the aliases core's
  * `parseCurrent` reads. Every answer is selected as the database's own text, so every driver hands
- * back the same strings, and a `real` reads as the shortest text that round-trips where the
- * database writes it so (Postgres: `0.93`, never float4's 0.9300000071525574). Where the dialect
+ * back the same strings, and a number reads as the shortest text that round-trips where the
+ * database writes it so (Postgres's double precision: `0.93`). Where the dialect
  * keeps booleans as numbers (`SqlDialect.booleans`, Oracle's `number(1)`), a noul's answer and the
  * reviewed flag are selected as they are and read back through the dialect into what
  * `parseCurrent` reads: the text `true` or `false`, and a boolean.

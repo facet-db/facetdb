@@ -282,6 +282,13 @@ export type SqlDialect = {
 
   /** The type of each kind of column FacetDB adds. */
   readonly types: Readonly<Record<ColumnKind, string>>;
+  /**
+   * Each kind's type as `table` reads it back (`ColumnFacts.type`: Postgres's `format_type` prints
+   * `timestamptz` as `timestamp with time zone`). Where given, install refuses a column of
+   * FacetDB's that holds another type, since nothing changes a column's type in place (a Postgres
+   * install from before 0.1.0 holds its numbers as `real`). Absent: types are not read.
+   */
+  readonly catalogTypes?: Readonly<Record<ColumnKind, string>>;
   /** The literal false, for `facetdb_reviewed`'s default. */
   readonly falseValue: string;
   /**

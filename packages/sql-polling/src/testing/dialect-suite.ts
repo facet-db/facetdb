@@ -14,9 +14,15 @@ import {
 import { FakeClock } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createPollingConnector } from "../connector/index.ts";
-import type { ColumnFacts, PollingRow, SqlDialect, TableFacts } from "../dialect/index.ts";
+import type {
+  ColumnFacts,
+  ColumnKind,
+  PollingRow,
+  SqlDialect,
+  TableFacts,
+} from "../dialect/index.ts";
 import { pollingEngine } from "../engine/index.ts";
-import { ownedColumnNames, projectMark, tableOf } from "../install/index.ts";
+import { ownedColumnNames, ownedKinds, projectMark, tableOf } from "../install/index.ts";
 import { type RecordedStatement, recordingClient, recordingConnect } from "./recording-client.ts";
 
 /**
@@ -140,15 +146,25 @@ function installed(questionSet: QuestionSet, hashMark: string): Scene {
 
 const FRESH: Scene = { columns: APP_COLUMNS, marks: new Map(), loginExists: false };
 
+/** The kind of every column of FacetDB's the suite's scenes hold, by name. */
+const OWNED_KINDS: ReadonlyMap<string, ColumnKind> = new Map(
+  [LISTINGS, LISTINGS_LATER, LISTINGS_CATEGORY].flatMap(ownedKinds),
+);
+
 /**
  * `columns` with their types as the dialect writes them (`types.text`, `types.timestamp`), so a
- * dialect that reads only the types it knows as text (Oracle) reads the suite's.
+ * dialect that reads only the types it knows as text (Oracle) reads the suite's; a column of
+ * FacetDB's has the type its catalog reads back where the dialect says it, as the install made it.
  */
 function inDialect(dialect: SqlDialect, columns: readonly ColumnFacts[]): readonly ColumnFacts[] {
-  return columns.map((column) => ({
-    ...column,
-    type: column.time ? dialect.types.timestamp : dialect.types.text,
-  }));
+  return columns.map((column) => {
+    const kind = OWNED_KINDS.get(column.name);
+    const owned = kind === undefined ? undefined : dialect.catalogTypes?.[kind];
+    return {
+      ...column,
+      type: owned ?? (column.time ? dialect.types.timestamp : dialect.types.text),
+    };
+  });
 }
 
 /**

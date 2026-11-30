@@ -437,7 +437,7 @@ const PRISMA_TYPES: Readonly<
 > = {
   postgresql: {
     boolean: ["Boolean"],
-    real: ["Float", "@db.Real"],
+    real: ["Float", "@db.DoublePrecision"],
     text: ["String"],
     status: ["String"],
     json: ["Json"],
@@ -590,7 +590,7 @@ function pgColumn(column: OrmColumn, quoted: string): DrizzleColumn {
     case "boolean":
       return { builder: "boolean", expression: `boolean(${quoted})` };
     case "real":
-      return { builder: "real", expression: `real(${quoted})` };
+      return { builder: "doublePrecision", expression: `doublePrecision(${quoted})` };
     case "text":
     case "status":
       return { builder: "text", expression: `text(${quoted})` };

@@ -16,7 +16,7 @@ import { quoteIdent } from "./identifier.ts";
  * `facetdb_updated_at` and `facetdb_reviewed`, under the aliases core's `parseCurrent` reads (the
  * one reading every engine with answers in the record's columns shares, the polling connector's
  * included). Every value is selected as text, so every driver hands back the same strings, and a
- * `real` reads as the shortest text that round-trips (`0.93`, never float4's 0.9300000071525574).
+ * number (`double precision`) reads as the shortest text that round-trips (`0.93`).
  */
 
 /** The alias letter of each column `current` reads; a choice's probability list is not read. */

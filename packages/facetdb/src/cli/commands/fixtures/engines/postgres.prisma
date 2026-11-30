@@ -3,13 +3,13 @@
 
 model SupportMessages {
   urgency String? @map("urgency")
-  urgencyConfidence Float? @map("urgency_confidence") @db.Real
-  urgencyExpected Float? @map("urgency_expected") @db.Real
+  urgencyConfidence Float? @map("urgency_confidence") @db.DoublePrecision
+  urgencyExpected Float? @map("urgency_expected") @db.DoublePrecision
   team String? @map("team")
-  teamConfidence Float? @map("team_confidence") @db.Real
+  teamConfidence Float? @map("team_confidence") @db.DoublePrecision
   teamProbabilities Json? @map("team_probabilities")
   wantsRefund Boolean? @map("wants_refund")
-  wantsRefundProbability Float? @map("wants_refund_probability") @db.Real
+  wantsRefundProbability Float? @map("wants_refund_probability") @db.DoublePrecision
   facetdbStatus String? @map("facetdb_status")
   facetdbUpdatedAt DateTime? @map("facetdb_updated_at") @db.Timestamptz(6)
   facetdbReviewed Boolean @default(false) @map("facetdb_reviewed")

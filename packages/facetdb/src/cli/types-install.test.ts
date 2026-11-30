@@ -99,6 +99,7 @@ describe("facetdb types follows each install's columns", () => {
   it("the polling install, on every polled dialect: the status nullable, reviewed nullable with false", () => {
     const polledPostgres: EngineTypes = { ...POSTGRES_TYPES, ...POLLED_COLUMNS };
     expectOwnColumns(polledPostgres, pollingInstall(postgresDialect, "postgres"));
+    expectStoredTypes(polledPostgres, pollingInstall(postgresDialect, "postgres"));
     for (const [engine, dialect] of [
       ["cockroachdb", cockroachDialect],
       ["oracle", oracleDialect],

@@ -9,7 +9,13 @@ import {
 } from "@facetdb/core";
 import { createPollingConnector, POLLING_CAPABILITIES } from "../connector/index.ts";
 import type { PollingConnect, PollingQuery, SqlDialect } from "../dialect/index.ts";
-import { labelOf, type PollingTable, readTable, tableOf } from "../install/index.ts";
+import {
+  driftedColumns,
+  labelOf,
+  type PollingTable,
+  readTable,
+  tableOf,
+} from "../install/index.ts";
 import { doctorChecks, doctorChecksOf } from "./doctor.ts";
 import {
   anotherProject,
@@ -21,6 +27,7 @@ import {
   prunePlan,
   refusedPlan,
   triggerInstall,
+  typeDrift,
   uninstallPlan,
   unreadColumn,
 } from "./plans.ts";
@@ -141,6 +148,12 @@ export function pollingEngine(
         const taken = claimed(found, target, "migrate-refused");
         if (taken !== undefined) {
           return taken;
+        }
+        // `add column if not exists` keeps a column of FacetDB's whatever its type: one of another
+        // type is refused, never adopted beside the new ones.
+        const drifted = driftedColumns(dialect, target.questionSet, found.facts.columns);
+        if (drifted.length > 0) {
+          return refusedPlan("migrate-refused", typeDrift(label, drifted));
         }
         // The column the config names is checked before anything is planned: a poll by a column
         // that is not there would fail at the worker's first read, and one by a column that is not

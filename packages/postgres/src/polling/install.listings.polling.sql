@@ -1,6 +1,6 @@
 alter table "public"."listings"
   add column if not exists "is_scam" boolean,
-  add column if not exists "is_scam_probability" real,
+  add column if not exists "is_scam_probability" double precision,
   add column if not exists "facetdb_status" text,
   add column if not exists "facetdb_updated_at" timestamptz,
   add column if not exists "facetdb_reviewed" boolean default false,

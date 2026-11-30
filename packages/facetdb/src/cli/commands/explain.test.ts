@@ -78,7 +78,8 @@ beforeEach(async () => {
   await world.client.query(
     `create table public.listings (
        id text primary key, title text not null,
-       is_scam boolean, is_scam_probability real, category text, category_confidence real,
+       is_scam boolean, is_scam_probability double precision, category text,
+       category_confidence double precision,
        facetdb_status text not null default 'pending', facetdb_updated_at timestamptz,
        facetdb_reviewed boolean not null default false)`,
   );
@@ -301,7 +302,8 @@ describe("facetdb explain", () => {
     await world.client.query(
       `create table facetdb.listings_answers (
          id text primary key references public.listings (id),
-         is_scam boolean, is_scam_probability real, category text, category_confidence real,
+         is_scam boolean, is_scam_probability double precision, category text,
+         category_confidence double precision,
          facetdb_status text not null default 'pending', facetdb_updated_at timestamptz,
          facetdb_reviewed boolean not null default false)`,
     );

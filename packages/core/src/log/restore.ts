@@ -212,8 +212,8 @@ function holds(
 }
 
 /**
- * Two model numbers equal as a column keeps them: a `real` column on Postgres or SQL Server is
- * single precision, so 0.123456789 reads back as 0.12345679. Without this a second run would write
+ * Two model numbers equal as a column keeps them: a single-precision column (SQL Server's `real`,
+ * MySQL's `float`) reads 0.123456789 back as 0.12345679. Without this a second run would write
  * every record again.
  */
 function near(a: number, b: number): boolean {

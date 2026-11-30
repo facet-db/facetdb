@@ -248,9 +248,17 @@ export function createPostgresDialect(options: PostgresDialectOptions): SqlDiale
     types: {
       boolean: "boolean",
       text: "text",
-      real: "real",
+      real: "double precision",
       json: "jsonb",
       timestamp: "timestamptz",
+      hash: "text",
+    },
+    catalogTypes: {
+      boolean: "boolean",
+      text: "text",
+      real: "double precision",
+      json: "jsonb",
+      timestamp: "timestamp with time zone",
       hash: "text",
     },
     falseValue: "false",
