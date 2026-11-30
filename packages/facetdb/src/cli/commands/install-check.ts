@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import type { DoctorCheck } from "@facetdb/core";
+import type { Clock, DoctorCheck } from "@facetdb/core";
+import type { TableFacts } from "@facetdb/server";
 import { type ProjectConfig, type SourceConfig, toProjectJson } from "../../config/index.ts";
 import { CliError } from "../program.ts";
 import type { InstallCheck } from "./config-reload.ts";
+import { DOCTOR_STEP_MS, withinStep } from "./doctor.ts";
 
 /**
  * Which of an engine's doctor checks stand for "the columns are there and the worker login may
@@ -124,6 +126,35 @@ export function readInstall(
     throw refusal;
   }
   return installVerdict(database, checks, took());
+}
+
+/**
+ * The worker's `installed`, each reading under doctor's step bound on the worker's clock: the
+ * engine's doctor for the source and set gets 10 seconds, as each step of `facetdb doctor` does.
+ * Past them the reading could not be made, thrown as a plain error as `readInstall` throws an
+ * unread one, so the reload says so, offers Check again, and goes on: never `missing`, and the
+ * finished install run (`took`) is kept for the next reading. The doctor given up on runs on
+ * unheard until its engine's own connect and statement bounds end it; what it ends with, an answer
+ * or a failure, is dropped.
+ */
+export function installReading(deps: {
+  readonly clock: Pick<Clock, "sleep" | "now">;
+  readonly facts: (
+    source: SourceConfig,
+    config: ProjectConfig,
+  ) => Promise<Pick<TableFacts, "database" | "doctor">>;
+  readonly runs: Pick<InstallRuns, "took">;
+}): (source: SourceConfig, config: ProjectConfig) => Promise<InstallCheck> {
+  return async (source, config) => {
+    const table = await deps.facts(source, config);
+    const answered = await withinStep(deps.clock, DOCTOR_STEP_MS, () => table.doctor());
+    if (answered === "late") {
+      throw new Error(
+        `the ${table.database} database did not answer within ${DOCTOR_STEP_MS / 1000} seconds`,
+      );
+    }
+    return readInstall(table.database, answered.value, () => deps.runs.took(source, config));
+  };
 }
 
 /**

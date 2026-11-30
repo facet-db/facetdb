@@ -150,7 +150,7 @@ import {
   splitTable,
 } from "./database.ts";
 import { createHooksDoor, hooklessNotes } from "./hooks-door.ts";
-import { installRuns, readInstall } from "./install-check.ts";
+import { installReading, installRuns } from "./install-check.ts";
 import { createMigrateDoor, UNAVAILABLE_MIGRATE_DOOR } from "./migrate-door.ts";
 import { presetKeyOf } from "./model-provider.ts";
 import { createPluginsDoor, registryAddress } from "./plugins-door.ts";
@@ -861,16 +861,11 @@ export async function runWorkers(
     // connection string, never the page's word; read by `installVerdict`. An install this worker
     // just ran to its end for this very source stands in for the rights check an engine's doctor
     // lacks (PostgreSQL's); the columns are still the doctor's to find. For a source the start did
-    // not have, the facts are made here first.
-    installed: async (source, from) => {
-      const table = await parts.tableFacts(source, from);
-      // In `readInstall`'s order: a database that did not answer is a read that failed, one that
-      // refused the string is the CLI's own refusal, and only a reading that looked at the install
-      // takes the finished install run.
-      return readInstall(table.database, await table.doctor(), () =>
-        studioInstalls.took(source, from),
-      );
-    },
+    // not have, the facts are made here first. In `readInstall`'s order, within doctor's 10 seconds
+    // on the clock: a database that did not answer in time is a read that failed, one that refused
+    // the string is the CLI's own refusal, and only a reading that looked at the install takes the
+    // finished install run.
+    installed: installReading({ clock, facts: parts.tableFacts, runs: studioInstalls }),
     removed: (source) => parts.forgetTable?.(source),
     // Why a plugin source cannot run in this worker (its plugin not loaded at the start, a variable
     // unset, settings refused), or undefined when it can; `pending()` says it.

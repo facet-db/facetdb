@@ -1,4 +1,5 @@
 import {
+  type Clock,
   type DatabaseEngine,
   type DoctorCheck,
   modelNameWords,
@@ -232,33 +233,43 @@ const NOT_FINISHED_FIX =
   "the database answered but this check was slow: run facetdb doctor again, and if it repeats, look at the server's load";
 
 /**
- * Runs one step against the run's bound on its clock: what it ended with, or `late` when the
- * clock got there first. The timer is cleared on every exit; a step given up on runs on unheard,
- * and what it ends with is dropped. Given the connection string it reaches, a server that never
- * answered an earlier step is not asked again (`late` at once). A clock whose wait ends at once
- * (a fake that moves time on `sleep`, or one that never moves) would make every step late: that is
- * a wiring error, and it throws instead of reporting answering servers as silent.
+ * Runs one step against the run's bound on its clock (`withinStep`). Given the connection string
+ * it reaches, a server that never answered an earlier step is not asked again (`late` at once).
  */
-async function bounded<T>(
+function bounded<T>(
   run: Run,
   work: () => Promise<T>,
   url?: string,
 ): Promise<{ readonly value: T } | "late"> {
   const key = serverKeyOf(url);
   if (key !== undefined && run.silent.has(key)) {
-    return "late";
+    return Promise.resolve("late");
   }
-  const { clock } = run.deps;
+  return withinStep(run.deps.clock, run.stepMs, work);
+}
+
+/**
+ * Runs `work` against a bound of `stepMs` on `clock`: what it ended with, or `late` when the clock
+ * got there first. The timer is cleared on every exit; work given up on runs on unheard, and what
+ * it ends with, a value or a failure, is dropped. A clock whose wait ends at once (a fake that
+ * moves time on `sleep`, or one that never moves) would make all work late: that is a wiring error,
+ * and it throws instead of reporting answering servers as silent.
+ */
+export async function withinStep<T>(
+  clock: Pick<Clock, "sleep" | "now">,
+  stepMs: number,
+  work: () => Promise<T>,
+): Promise<{ readonly value: T } | "late"> {
   const timer = new AbortController();
   const started = clock.now();
   try {
-    const deadline = clock.sleep(run.stepMs, timer.signal).then(() => "late" as const);
-    if (clock.now() - started >= run.stepMs) {
-      throw new DoctorClockError(run);
+    const deadline = clock.sleep(stepMs, timer.signal).then(() => "late" as const);
+    if (clock.now() - started >= stepMs) {
+      throw new DoctorClockError(stepMs);
     }
     const ended = await Promise.race([work().then((value) => ({ value })), deadline]);
-    if (ended === "late" && clock.now() - started < run.stepMs / 2) {
-      throw new DoctorClockError(run);
+    if (ended === "late" && clock.now() - started < stepMs / 2) {
+      throw new DoctorClockError(stepMs);
     }
     return ended;
   } finally {
@@ -268,9 +279,9 @@ async function bounded<T>(
 
 /** A clock whose waits end at once, refused by `bounded`: a wiring error, never a check's failure. */
 class DoctorClockError extends Error {
-  constructor(run: Run) {
+  constructor(stepMs: number) {
     super(
-      `doctor's clock ended a ${secondsWords(run.stepMs / 1000)} wait without that time passing on it, so every step would read as unanswered: give doctor a clock whose sleeps wait (the process clock, or SteppedClock in a test)`,
+      `doctor's clock ended a ${secondsWords(stepMs / 1000)} wait without that time passing on it, so every step would read as unanswered: give doctor a clock whose sleeps wait (the process clock, or SteppedClock in a test)`,
     );
     this.name = "DoctorClockError";
   }
