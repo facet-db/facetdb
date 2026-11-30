@@ -140,7 +140,9 @@ export function pollingEngines(
 ): readonly EngineEntry[] {
   return [
     ...postgresEngines(connect),
-    lazyEngine("polling", () => Promise.resolve(pollingEngine(postgresDialect, connect, { warn }))),
+    lazyEngine("polling", () =>
+      Promise.resolve(pollingEngine(postgresDialect, connect, { warn, cursors: undefined })),
+    ),
   ];
 }
 

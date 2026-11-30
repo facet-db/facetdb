@@ -1,5 +1,7 @@
 import {
+  type CursorStore,
   type DatabaseEngine,
+  driverWords,
   type EnginePlan,
   EngineRefusal,
   type EngineTarget,
@@ -7,7 +9,7 @@ import {
   type PlanResult,
   type Refusal,
 } from "@facetdb/core";
-import { createPollingConnector, POLLING_CAPABILITIES } from "../connector/index.ts";
+import { createPollingConnector, POLLING_CAPABILITIES, queuedMarkRun } from "../connector/index.ts";
 import type { PollingConnect, PollingQuery, SqlDialect } from "../dialect/index.ts";
 import {
   driftedColumns,
@@ -32,7 +34,7 @@ import {
   unreadColumn,
 } from "./plans.ts";
 import { runPlan } from "./run.ts";
-import { adminUrlRefusal, subjectOf, workerUrlRefusal } from "./urls.ts";
+import { adminUrlRefusal, plainMessage, subjectOf, workerUrlRefusal } from "./urls.ts";
 
 /**
  * The polling engine: a `DatabaseEngine` for any SQL database through its dialect, and for a
@@ -46,13 +48,112 @@ import { adminUrlRefusal, subjectOf, workerUrlRefusal } from "./urls.ts";
  * `open` and doctor read that one decision, so migrate and the worker agree.
  */
 
+/** The store's cursors for a connector, and how to let go of what was opened for them. */
+export type OpenedCursors = {
+  readonly cursors: CursorStore;
+  close(): Promise<void>;
+};
+
+/** Opens the store's cursors, under the same `--allow-insecure` the source was opened with. */
+export type OpenCursors = (options: { readonly allowInsecure: boolean }) => Promise<OpenedCursors>;
+
 export type PollingEngineOptions = {
   /**
    * Where the connector's warning goes when a table has no column to poll by; the composition root
    * passes its logger.
    */
   readonly warn: (message: string) => void;
+  /**
+   * The store's cursors, where a connector's `enqueue` leaves its source's queued mark and a
+   * running worker's `watch` reads it each poll: a required key, so every caller decides. The
+   * composition root passes them; undefined (tools and tests that follow no backfill), the
+   * connectors read and save no mark, as before. Opened only once a connector's `watch` or
+   * `enqueue` first needs them, closed with the connector; a failed open is tried again at the next
+   * need, never kept.
+   */
+  readonly cursors: OpenCursors | undefined;
 };
+
+/**
+ * A failure of the store met opening, reading or saving the queued mark, in words that name the
+ * store. It carries no `code` and no `cause`: the worker reads a loop's failure by its code as the
+ * source's own (53300 as the source's database out of connections, 42501 as a right of the worker
+ * login taken away), and these are the store's. The driver's words come cut as the engine's other
+ * outside words are (`driverWords`; the store holds no customer row, only FacetDB's own token), and
+ * the worker hides them again as it hides every outside word.
+ */
+export class StoreMarkError extends Error {
+  override readonly name = "StoreMarkError";
+}
+
+/** The driver's words of a store failure, cut to its fixed words: never its raw message. */
+function storeWords(error: unknown): string {
+  return driverWords(plainMessage(error, []));
+}
+
+/**
+ * The store's cursors opened on first use and closed with the connector that asked for them. A
+ * failed open is forgotten, so a store down for a moment fails one poll (the worker stops the
+ * source alone and tries it again), never every later one; after `close`, nothing opens. Whatever
+ * the store throws reaches the connector as a `StoreMarkError`.
+ */
+export function lazyCursors(open: OpenCursors, allowInsecure: boolean): OpenedCursors {
+  let opened: Promise<OpenedCursors> | undefined;
+  let closed = false;
+  const ready = async (): Promise<CursorStore> => {
+    if (closed) {
+      throw new StoreMarkError(
+        "the store's cursors were let go of with their connector, which is closed",
+      );
+    }
+    if (opened === undefined) {
+      const pending = open({ allowInsecure });
+      opened = pending;
+      pending.catch(() => {
+        if (opened === pending) {
+          opened = undefined;
+        }
+      });
+    }
+    try {
+      return (await opened).cursors;
+    } catch (error) {
+      throw new StoreMarkError(
+        `the store could not be opened to read or save the backfill mark: ${storeWords(error)}`,
+      );
+    }
+  };
+  return {
+    cursors: {
+      async load(run) {
+        const cursors = await ready();
+        try {
+          return await cursors.load(run);
+        } catch (error) {
+          throw new StoreMarkError(
+            `the store did not answer a read of the backfill mark: ${storeWords(error)}`,
+          );
+        }
+      },
+      async save(run, progress) {
+        const cursors = await ready();
+        try {
+          await cursors.save(run, progress);
+        } catch (error) {
+          throw new StoreMarkError(
+            `the store did not save the backfill mark: ${storeWords(error)}`,
+          );
+        }
+      },
+    },
+    async close() {
+      closed = true;
+      const store = await opened?.catch(() => undefined);
+      opened = undefined;
+      await store?.close();
+    },
+  };
+}
 
 /** A plan with nothing to do: a prune of a source not installed yet. */
 function nothing(dialect: SqlDialect): EnginePlan {
@@ -317,7 +418,14 @@ export function pollingEngine(
         if (unread !== undefined) {
           throw new EngineRefusal(unread);
         }
-        return createPollingConnector(
+        // The store's cursors for the source's queued mark, with a column to poll by only (without
+        // one every poll reads the table whole); nothing opens until the connector's `watch` or
+        // `enqueue` needs them.
+        const store =
+          options.cursors === undefined || column === undefined
+            ? undefined
+            : lazyCursors(options.cursors, openOptions.allowInsecure);
+        const connector = createPollingConnector(
           dialect,
           client,
           { ...target, key },
@@ -329,10 +437,31 @@ export function pollingEngine(
               : {}),
             // Each state field read by its type where the dialect needs it (an Oracle CLOB, whole).
             columns: found.facts.columns,
+            ...(store === undefined
+              ? {}
+              : {
+                  queuedMark: {
+                    cursors: store.cursors,
+                    run: queuedMarkRun(target.project.id, target.source),
+                  },
+                }),
             clock: openOptions.clock,
             warn: options.warn,
           },
         );
+        if (store === undefined) {
+          return connector;
+        }
+        return {
+          ...connector,
+          async close() {
+            try {
+              await connector.close();
+            } finally {
+              await store.close();
+            }
+          },
+        };
       } catch (error) {
         await client.close();
         throw error;

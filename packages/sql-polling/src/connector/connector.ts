@@ -37,6 +37,7 @@ import {
   unreadableStateRefusal,
 } from "../install/index.ts";
 import { booleanBind, booleanRead, currentColumns, currentRow } from "./current.ts";
+import { markOf, newQueuedMark, type QueuedMark } from "./queued-mark.ts";
 
 /**
  * The table a polling connector watches: the source's table and question set (core's
@@ -76,6 +77,14 @@ export type PollingConnectorOptions = {
    * the connector; elsewhere every state field is read through `keyAsText`.
    */
   readonly columns?: readonly Pick<ColumnFacts, "name" | "type">[];
+  /**
+   * The store's cursors and the source's key there (`queuedMarkRun`), where `enqueue` leaves a mark
+   * after its updates commit and `watch` reads it each poll, so a worker already running finds the
+   * records another process (a terminal's `facetdb backfill`) queued. Only with a last-changed
+   * column: without one every poll reads the table whole already, and neither reads nor saves a
+   * mark. Absent (tools and tests that follow no backfill), nothing is read or saved.
+   */
+  readonly queuedMark?: QueuedMark;
   readonly clock: Clock;
   /** Where the no-column warning goes; the composition root passes its logger. */
   readonly warn: (message: string) => void;
@@ -93,6 +102,21 @@ export const POLL_INTERVAL_MS = 10_000;
 export const FULL_SCAN_INTERVAL_MS = 3_600_000;
 
 const DEFAULT_PAGE_SIZE = 500;
+
+/**
+ * After a whole read of the table, the polls that follow read the queued mark but start no other
+ * whole read for a new one before this many times the last one's length has passed, so whole reads
+ * take at most a tenth of the watch's time on a large table (a backfill saves a mark about once a
+ * second), up to `MARK_PASS_REST_MAX_MS`. A read that takes under a second waits no longer than the
+ * poll interval does: the next poll after the mark reads the table whole.
+ */
+export const MARK_PASS_REST_FACTOR = 9;
+
+/**
+ * The longest that rest lasts, whatever the read's length: with no ceiling, a table whose whole
+ * read takes 20 minutes made a terminal backfill's records wait three hours for the next one.
+ */
+export const MARK_PASS_REST_MAX_MS = 15 * 60_000;
 
 /**
  * SQLSTATE 40001, a serialization failure: CockroachDB's "restart transaction" (every transaction
@@ -199,6 +223,11 @@ export function createPollingConnector(
   // check dead.
   let closing = false;
   const isClosing = () => closing;
+  // The queued mark, read and saved only where a poll reads part of the table (a last-changed
+  // column); and how many of this connector's `watch` loops are running, since its own `enqueue`
+  // puts each key in `waiting`, which that loop claims from: no mark is needed then.
+  const queuedMark = changedColumn === undefined ? undefined : options.queuedMark;
+  let watching = 0;
 
   // Every column is read as the database's own text, so the hash is over that text; a state field
   // by its type where the dialect reads some types otherwise (an Oracle CLOB, whole).
@@ -478,21 +507,50 @@ export function createPollingConnector(
       );
     }
     let cursor: string | null = null;
-    while (!isClosing()) {
-      let polled: { keys: RecordKey[]; cursor: string | null };
-      try {
-        polled = await detect(cursor);
-      } catch (error) {
-        if (isClosing()) {
-          return;
+    // The queued mark as read just before the last whole read of the table began (undefined before
+    // the first, or without a mark to read), and when the next whole read a new mark asks for may
+    // start, by this worker's own clock.
+    let markSeen: string | null | undefined;
+    let restUntil = 0;
+    watching += 1;
+    try {
+      while (!isClosing()) {
+        let polled: { keys: RecordKey[]; cursor: string | null };
+        try {
+          // One store read per poll, before the table's: a mark saved after an `enqueue`'s
+          // updates committed is read here only by a poll whose whole read starts after it, so
+          // the whole read sees those rows. A failed read is a failed poll, as a failed select is.
+          const mark =
+            queuedMark === undefined
+              ? undefined
+              : markOf(await queuedMark.cursors.load(queuedMark.run));
+          const whole =
+            cursor === null ||
+            (mark !== undefined && mark !== markSeen && clock.now() >= restUntil);
+          const began = clock.now();
+          polled = await detect(whole ? null : cursor);
+          if (whole) {
+            // The value read before this read began, never one read after: a mark saved while it
+            // ran differs from it, and the next poll after the rest reads the table whole again.
+            markSeen = mark;
+            restUntil =
+              clock.now() +
+              Math.min(MARK_PASS_REST_FACTOR * (clock.now() - began), MARK_PASS_REST_MAX_MS);
+          }
+        } catch (error) {
+          if (isClosing()) {
+            return;
+          }
+          throw error;
         }
-        throw error;
+        cursor = polled.cursor;
+        if (polled.keys.length > 0) {
+          yield polled.keys;
+        }
+        await clock.sleep(changedColumn === undefined ? fullScanIntervalMs : intervalMs);
       }
-      cursor = polled.cursor;
-      if (polled.keys.length > 0) {
-        yield polled.keys;
-      }
-      await clock.sleep(changedColumn === undefined ? fullScanIntervalMs : intervalMs);
+    } finally {
+      watching -= 1;
     }
   }
 
@@ -768,6 +826,9 @@ export function createPollingConnector(
       // each one goes to `waiting` after, and is asked once, for its state then.
       hold(wanted);
       let held = wanted;
+      // Whether any chunk's update committed, and the failure that ended the call.
+      let committed = false;
+      let failure: { readonly error: unknown } | undefined;
       try {
         for (const chunk of inChunks(wanted, dialect.maxInList)) {
           // The stored hash is the queue's durable half: written in capitals (core's `stateHash`
@@ -784,6 +845,7 @@ export function createPollingConnector(
               chunk,
             ),
           );
+          committed = true;
           held = held.slice(chunk.length);
           unhold(chunk);
           // Held since the call began, so none of the chunk is claimed: each one waits.
@@ -791,9 +853,28 @@ export function createPollingConnector(
             waiting.add(key);
           }
         }
+      } catch (error) {
+        failure = { error };
       } finally {
         // A failed chunk lets go of its keys and of every later chunk's: nothing stays held.
         unhold(held);
+      }
+      // Once per call, after every update that committed, a new mark tells a worker already running
+      // on the source (another process: this connector's own running watch claims from `waiting`)
+      // to read the table whole once. A call whose first update failed queued nothing and saves
+      // none; one that failed after a chunk committed saves one for that chunk, then fails as it
+      // would have. A mark that cannot be saved fails the call: the records are queued in the
+      // table, but a running worker would not know, so the backfill reports the chunk and leaves
+      // its page unsaved, and its next run queues it again and saves the mark.
+      if (committed && queuedMark !== undefined && watching === 0) {
+        try {
+          await queuedMark.cursors.save(queuedMark.run, newQueuedMark(clock.now()));
+        } catch (error) {
+          failure ??= { error };
+        }
+      }
+      if (failure !== undefined) {
+        throw failure.error;
       }
       // Every key: marked and waiting, or held by this worker, which is asking it.
       return keys;

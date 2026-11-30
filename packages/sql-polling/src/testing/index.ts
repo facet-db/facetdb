@@ -7,6 +7,8 @@ export {
   type DialectConformance,
   runDialectConformance,
 } from "./dialect-suite.ts";
+// The store's cursors in memory, for the queued mark.
+export { type MemoryCursors, memoryCursors } from "./memory-cursors.ts";
 export {
   PLAIN_COLUMNS,
   PLAIN_KEY,

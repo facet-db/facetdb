@@ -422,6 +422,13 @@ export function processDeps(
   // pool is lent to the engine's connector of a table on the store's own database (cli/pools.ts).
   const connect = sharePools(connectPostgres);
   const workspace = diskWorkspace(projectDir, env);
+  // The store's cursors for an engine's connector, opened only when the connector first needs them,
+  // through the same pools (the worker's store pool is borrowed), closed with it: MongoDB's resume
+  // token, Change Tracking's version, a polling source's queued mark.
+  const storeCursors = async ({ allowInsecure }: { readonly allowInsecure: boolean }) => {
+    const store = await deps.store({ allowInsecure });
+    return { cursors: store.cursors, close: () => store.close() };
+  };
   const deps: CliDeps = {
     io: processIo(output),
     workspace,
@@ -472,6 +479,8 @@ export function processDeps(
       // the Postgres dialect, or over the CockroachDB one when the server's version() says
       // CockroachDB (both speak the Postgres wire; doctor says which it found). The hourly-scan
       // warning of a table with no column to poll by goes to stderr, beside the worker's own lines.
+      // A connector's `enqueue` leaves the source's queued mark in the store's cursors and a
+      // running worker's poll reads it, as on CockroachDB and Oracle below.
       lazyEngine("polling", async () => {
         const { postgresWireEngine } = await import("@facetdb/sql-polling");
         return postgresWireEngine({
@@ -480,6 +489,7 @@ export function processDeps(
           warn: (message) => {
             process.stderr.write(`warning: ${message}\n`);
           },
+          cursors: storeCursors,
         });
       }),
       // A SQLite file (sqlite:, file: or a bare .db path) through Node's own node:sqlite: the
@@ -505,10 +515,7 @@ export function processDeps(
       lazyEngine("mssql", async () => {
         const { createMssqlEngine } = await import("@facetdb/mssql");
         return createMssqlEngine({
-          cursors: async ({ allowInsecure }) => {
-            const store = await deps.store({ allowInsecure });
-            return { cursors: store.cursors, close: () => store.close() };
-          },
+          cursors: storeCursors,
           warn: (message) => {
             process.stderr.write(`warning: ${message}\n`);
           },
@@ -522,10 +529,7 @@ export function processDeps(
       lazyEngine("mongodb", async () => {
         const { createMongoEngine } = await import("@facetdb/mongodb");
         return createMongoEngine({
-          cursors: async ({ allowInsecure }) => {
-            const store = await deps.store({ allowInsecure });
-            return { cursors: store.cursors, close: () => store.close() };
-          },
+          cursors: storeCursors,
           // Doctor's read of what a lost stream's pass left: one row, read only.
           storeCursor: (run, { allowInsecure }) =>
             readStoreCursor(connect, env, allowInsecure, run),
@@ -544,18 +548,21 @@ export function processDeps(
       }),
       // Oracle Database (oracle:) through oracledb in thin mode: the polling engine over the Oracle
       // dialect, a subpath of @facetdb/sql-polling so oracledb loads only for a source of this
-      // scheme. The hourly-scan warning goes to stderr, beside the worker's own lines.
+      // scheme. The hourly-scan warning goes to stderr, beside the worker's own lines; the queued
+      // mark lives in the store's cursors.
       lazyEngine("oracle", async () => {
         const { createOracleEngine } = await import("@facetdb/sql-polling/oracle");
         return createOracleEngine({
           warn: (message) => {
             process.stderr.write(`warning: ${message}\n`);
           },
+          cursors: storeCursors,
         });
       }),
       // CockroachDB (cockroachdb:) through the Postgres wire with the polling dialect of
       // @facetdb/sql-polling: postgres.js with TLS from the URL's sslmode, polling every
-      // 10 seconds by a last-changed column; its hourly-scan warning goes to stderr.
+      // 10 seconds by a last-changed column; its hourly-scan warning goes to stderr, and the queued
+      // mark lives in the store's cursors.
       lazyEngine("cockroachdb", async () => {
         const { cockroachDialect, connectCockroach, pollingEngine } = await import(
           "@facetdb/sql-polling"
@@ -564,6 +571,7 @@ export function processDeps(
           warn: (message) => {
             process.stderr.write(`warning: ${message}\n`);
           },
+          cursors: storeCursors,
         });
       }),
     ],

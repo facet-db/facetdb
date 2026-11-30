@@ -92,7 +92,10 @@ describe("the CockroachDB dialect's TLS rule", () => {
   it("is the engine's refusal before anything connects: the worker URL as database-url-tls, the admin URL as admin-url-tls", async () => {
     const client = recordingClient();
     const connect = recordingConnect(client);
-    const engine = pollingEngine(cockroachDialect, connect, { warn: () => undefined });
+    const engine = pollingEngine(cockroachDialect, connect, {
+      warn: () => undefined,
+      cursors: undefined,
+    });
     const clear = "cockroachdb://facetdb_worker:pw@db.example.com:26257/app";
     expect(engine.checkUrl(target, clear, { allowInsecure: false })).toEqual({
       code: "database-url-tls",
@@ -243,6 +246,7 @@ describe("the CockroachDB plans", () => {
   it("claims the table first, then adds each column in one group with its mark, with no lock and no header, and says the grants are the table's", async () => {
     const engine = pollingEngine(cockroachDialect, recordingConnect(recordingClient(catalog(""))), {
       warn: () => undefined,
+      cursors: undefined,
     });
     const result = await engine.planInstall(target, "cockroachdb://root@127.0.0.1:26257/app", {
       ...deps,
@@ -355,7 +359,10 @@ describe("two projects on one CockroachDB table (with no lock to hold it)", () =
         }),
       close: () => Promise.resolve(),
     };
-    const engine = pollingEngine(cockroachDialect, () => client, { warn: () => undefined });
+    const engine = pollingEngine(cockroachDialect, () => client, {
+      warn: () => undefined,
+      cursors: undefined,
+    });
     return { engine, sent };
   }
 
@@ -443,7 +450,12 @@ describe('a postgres:// source with connector: "polling"', () => {
     return {
       client,
       connect,
-      engine: postgresWireEngine({ postgres: postgresStandIn, connect, warn: () => undefined }),
+      engine: postgresWireEngine({
+        postgres: postgresStandIn,
+        connect,
+        warn: () => undefined,
+        cursors: undefined,
+      }),
     };
   }
 
@@ -538,6 +550,7 @@ describe('a postgres:// source with connector: "polling"', () => {
       postgres: postgresStandIn,
       connect,
       warn: () => undefined,
+      cursors: undefined,
     });
     const url = "postgres://root:s3cret@127.0.0.1:26257/app";
     client.failNext(new Error("password authentication failed for root:s3cret"));

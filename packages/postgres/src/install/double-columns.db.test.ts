@@ -267,7 +267,7 @@ beforeAll(async () => {
     pgHost: undefined,
     roleSuffix: scratch.roleSuffix,
   });
-  polling = pollingEngine(pollingDialect, recording, { warn: () => undefined });
+  polling = pollingEngine(pollingDialect, recording, { warn: () => undefined, cursors: undefined });
   for (const statement of [
     // The keys' types FacetDB copies into a side table, beside the plain ones.
     "create table public.inline_listings (id bigint primary key, title text)",

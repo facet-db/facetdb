@@ -17,10 +17,10 @@ import {
   runConnectorContract,
 } from "@facetdb/core/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createPollingConnector, RESTART_RETRIES } from "../connector/index.ts";
+import { createPollingConnector, queuedMarkRun, RESTART_RETRIES } from "../connector/index.ts";
 import type { PollingClient, PollingConnect, PollingQuery, SqlDialect } from "../dialect/index.ts";
 import { pollingEngine } from "../engine/index.ts";
-import { plainDialect, serverUrl, skipUnless } from "../testing/index.ts";
+import { memoryCursors, plainDialect, serverUrl, skipUnless } from "../testing/index.ts";
 import { cockroachDialect, connectCockroach, postgresWireEngine } from "./cockroach.ts";
 
 /**
@@ -166,8 +166,12 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
   let workerUrl: string;
   const warnings: string[] = [];
   const recording = recorded(connectCockroach);
+  // The store's cursors as the composition root hands them over: rows in memory, each open and
+  // close counted, since the store is always a Postgres and this suite proves the node.
+  const store = memoryCursors();
   const engine = pollingEngine(cockroachDialect, recording.connect, {
     warn: (message) => warnings.push(message),
+    cursors: store.open,
   });
   const clock = new TurningClock(START);
   const deps: EngineDeps = { clock, allowInsecure: true, storeShared: false };
@@ -715,6 +719,39 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     expect(await stored()).toMatchObject({ facetdb_status: "done" });
   });
 
+  it("yields at the running worker's next poll a record a second connector queued (a terminal's backfill, its clock an hour behind), by the queued mark in the store's cursors, opened only when needed and closed with each connector", async () => {
+    await installListings();
+    await edit("r1", "one", 1_700_000_000);
+    await edit("r2", "two", 1_700_000_100);
+    const opens = store.counts.opens;
+    const closes = store.counts.closes;
+    const running = await workerConnector();
+    expect(store.counts.opens).toBe(opens);
+    const iterator = running.watch()[Symbol.asyncIterator]();
+    expect(await yieldedWithin(iterator.next(), clock, 1)).toEqual(["r1", "r2"]);
+    await answer(running, "r1");
+    await answer(running, "r2");
+    // By the cursor, a poll reads r2 alone: nothing to yield.
+    const next = iterator.next();
+    expect(await yieldedWithin(next, clock, 2)).toBe("quiet");
+
+    const terminal = await engine.open(target, workerUrl, {
+      ...deps,
+      clock: new FakeClock(START - 3_600_000),
+    });
+    expect(await terminal.enqueue(["r1"])).toEqual(["r1"]);
+    await terminal.close();
+    expect(store.rows.get(queuedMarkRun(PROJECT.id, "listings"))).toMatchObject({ done: true });
+    expect(store.counts.opens - opens).toBe(2);
+    expect(store.counts.closes - closes).toBe(1);
+
+    expect(await yieldedWithin(next, clock, 3)).toEqual(["r1"]);
+    // Asked for its state as it is, written, and settled: the next polls find nothing.
+    await answer(running, "r1");
+    expect(await stored()).toMatchObject({ title: "one", facetdb_status: "done" });
+    expect(await yieldedWithin(iterator.next(), clock, 3)).toBe("quiet");
+  });
+
   it("passes doctor under the worker login: the login, the pooler, the install that polls every 10 seconds", async () => {
     await installListings();
     const checks = await engine.doctor(target, workerUrl, deps);
@@ -790,6 +827,7 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
       postgres: postgresStandIn,
       connect: recording.connect,
       warn: () => undefined,
+      cursors: undefined,
     });
     const url = urlOf(server, "facetdb_worker", "postgres");
     const checks = await wire.doctor(target, url, deps);

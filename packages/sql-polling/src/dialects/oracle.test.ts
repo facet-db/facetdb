@@ -115,6 +115,7 @@ describe("the TLS rule of an oracle:// connection string", () => {
     const client = recordingClient();
     const engine = pollingEngine(oracleDialect, recordingConnect(client), {
       warn: () => undefined,
+      cursors: undefined,
     });
     const url = "oracle://facetdb_worker:pw@db.example.com:1521/ORCLPDB1";
     expect(engine.checkUrl(target(), url, { allowInsecure: false })).toEqual({
@@ -264,6 +265,7 @@ describe("Oracle's own rules", () => {
       const client = recordingClient(oracleCatalog(type));
       const engine = pollingEngine(oracleDialect, recordingConnect(client), {
         warn: () => undefined,
+        cursors: undefined,
       });
       const deps = { clock: new FakeClock(), allowInsecure: false, storeShared: false };
       const planned = await engine.planInstall(
@@ -375,6 +377,7 @@ describe("Oracle's own rules", () => {
     const client = recordingClient();
     const engine = pollingEngine(oracleDialect, recordingConnect(client), {
       warn: () => undefined,
+      cursors: undefined,
     });
     const { schema: _named, ...unqualified } = target({ table: "LISTINGS" });
     await expect(
@@ -392,6 +395,7 @@ describe("Oracle's own rules", () => {
   it("names the table as the config writes it, schema and case alike", () => {
     const engine = pollingEngine(oracleDialect, recordingConnect(recordingClient()), {
       warn: () => undefined,
+      cursors: undefined,
     });
     // The service in the URL's path is no schema: the label ignores it.
     const url = "oracle://facetdb_worker:pw@127.0.0.1:1521/FREEPDB1";

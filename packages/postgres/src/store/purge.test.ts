@@ -5,6 +5,7 @@ import {
   lostRun,
   readLostPass,
 } from "@facetdb/core";
+import { newQueuedMark, queuedMarkRun } from "@facetdb/sql-polling";
 import { describe, expect, it } from "vitest";
 import { pgliteClient } from "../sql/index.ts";
 import { createCursorStore } from "./operations.ts";
@@ -189,6 +190,8 @@ describe("a source's resume rows in the store's cursors", () => {
     `mongo:${ID}`,
     // What a lost feed's pass left for a backfill.
     lostRun(PROJECT, "listings"),
+    // A polling source's queued mark.
+    queuedMarkRun(PROJECT, "listings"),
   ];
   /** Another source of the project, another project, a project whose id holds a colon, an old key. */
   const OTHERS = [
@@ -204,6 +207,10 @@ describe("a source's resume rows in the store's cursors", () => {
     lostRun(PROJECT, "orders"),
     lostRun("another-project", "listings"),
     lostRun(`${PROJECT}:listings`, "x"),
+    // Likewise for the queued mark, and the lost feed's key of the same source.
+    queuedMarkRun(PROJECT, "orders"),
+    queuedMarkRun("another-project", "listings"),
+    queuedMarkRun(`${PROJECT}:listings`, "x"),
     "all@v1",
   ];
 
@@ -271,7 +278,13 @@ describe("a source's resume rows in the store's cursors", () => {
         [run],
       );
     }
-    expect(RESUME_RUN_PREFIXES).toEqual([BACKFILL_RUN_PREFIX, "mongo:", "ct:", "lost:"]);
+    expect(RESUME_RUN_PREFIXES).toEqual([
+      BACKFILL_RUN_PREFIX,
+      "mongo:",
+      "ct:",
+      "lost:",
+      "polling-queued:",
+    ]);
     expect(await client.query(`select run from facetdb.cursors where ${NOT_A_RESUME_ROW}`)).toEqual(
       [{ run: "all@v1" }],
     );
@@ -312,6 +325,34 @@ describe("a source's resume rows in the store's cursors", () => {
       left: 0,
     });
     expect(await readResumeRows(client.query, ID)).toEqual([mine]);
+    await runAll(client, resumeRowsStatements(ID));
+    expect(await client.query("select run from facetdb.cursors")).toEqual([{ run: other }]);
+  });
+
+  it("keeps one queued mark per polling source, never an unfinished backfill, each save replacing the last, and the source's uninstall takes it", async () => {
+    const { db } = await newStore();
+    const client = pgliteClient(db);
+    const cursors = createCursorStore(client);
+    const mine = queuedMarkRun(PROJECT, "listings");
+    const other = queuedMarkRun(PROJECT, "orders");
+    expect(mine).toBe(`polling-queued:${ID}`);
+    await cursors.save(mine, newQueuedMark(Date.UTC(2026, 10, 19, 9)));
+    await cursors.save(other, newQueuedMark(Date.UTC(2026, 10, 19, 9)));
+    const first = await cursors.load(mine);
+    await cursors.save(mine, newQueuedMark(Date.UTC(2026, 10, 19, 9)));
+    const second = await cursors.load(mine);
+    // Saved at the same moment, each save is a value of its own: a poll tells them apart.
+    expect(second).toMatchObject({ done: true });
+    expect(second?.cursor).not.toBe(first?.cursor);
+    expect(
+      await client.query("select count(*)::int as n from facetdb.cursors where run = $1", [mine]),
+    ).toEqual([{ n: 1 }]);
+    // Done, and of a kind the store knows: never an unfinished backfill that keeps the tables.
+    expect(
+      await client.query(`select run from facetdb.cursors where not done or ${NOT_A_RESUME_ROW}`),
+    ).toEqual([]);
+    expect(await readResumeRows(client.query, ID)).toEqual([mine]);
+    // The statements every uninstall of the source runs, with --purge or without.
     await runAll(client, resumeRowsStatements(ID));
     expect(await client.query("select run from facetdb.cursors")).toEqual([{ run: other }]);
   });

@@ -205,6 +205,7 @@ function scripted(dialect: SqlDialect, scene: Scene | undefined): SqlDialect {
 function engineFor(dialect: SqlDialect, scene: Scene | undefined): DatabaseEngine {
   return pollingEngine(scripted(dialect, scene), recordingConnect(recordingClient()), {
     warn: () => undefined,
+    cursors: undefined,
   });
 }
 

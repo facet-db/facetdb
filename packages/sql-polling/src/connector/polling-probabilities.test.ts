@@ -271,6 +271,7 @@ describe("a polling source in side-table mode with storeProbabilities", () => {
     const client = recordingClient();
     const engine = pollingEngine(plainDialect, recordingConnect(client), {
       warn: () => undefined,
+      cursors: undefined,
     });
     const plan = await engine.planInstall(sideTable, "plain://admin@localhost/app", {
       ...deps,

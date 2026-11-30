@@ -148,7 +148,10 @@ function world(
 function engineOn(client: RecordingClient, warnings: string[] = []) {
   const connect = recordingConnect(client);
   return {
-    engine: pollingEngine(plainDialect, connect, { warn: (message) => warnings.push(message) }),
+    engine: pollingEngine(plainDialect, connect, {
+      warn: (message) => warnings.push(message),
+      cursors: undefined,
+    }),
     connect,
   };
 }
@@ -332,7 +335,10 @@ describe("the polling engine's run", () => {
       code: "55P03",
     });
     const client = world({ columns: APP }, { at: 0, error: timeout });
-    const engine = pollingEngine(locking, recordingConnect(client), { warn: () => undefined });
+    const engine = pollingEngine(locking, recordingConnect(client), {
+      warn: () => undefined,
+      cursors: undefined,
+    });
     const plan = planned(
       await engine.planInstall(target(), ADMIN, { ...deps, workerPassword: PASSWORD }),
     );
@@ -555,7 +561,7 @@ describe("the polling engine's open, checkUrl and doctor", () => {
       const catalog = recordingConnect(world(installed()));
       const connect: PollingConnect = (url, options) =>
         options?.lend === false ? pooler.connect(url, options) : catalog(url, options);
-      const engine = pollingEngine(pooled, connect, { warn: () => undefined });
+      const engine = pollingEngine(pooled, connect, { warn: () => undefined, cursors: undefined });
       return { pooler, checks: engine.doctor(target(), WORKER_URL, deps) };
     }
     const poolerOf = async (checks: Promise<readonly DoctorCheck[]>) =>

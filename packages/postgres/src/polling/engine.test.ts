@@ -9,10 +9,11 @@ import {
   type RecordDecision,
 } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
-import { pollingEngine } from "@facetdb/sql-polling";
+import { type OpenCursors, pollingEngine, queuedMarkRun } from "@facetdb/sql-polling";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createPostgresEngine } from "../engine/index.ts";
 import type { SqlConnect } from "../sql/index.ts";
+import { createStore, readResumeRows, sourceIdOf } from "../store/index.ts";
 import {
   createPgliteWorld,
   ownSession,
@@ -20,6 +21,7 @@ import {
   pollingInstallSql,
   resetPgliteWorld,
   sessionNumbers,
+  TEST_SECRET,
 } from "../testing/index.ts";
 import { postgresDialect } from "./index.ts";
 
@@ -69,7 +71,26 @@ const warnings: string[] = [];
 /** The admin's engine: PGlite's one superuser connection. */
 const admin = pollingEngine(postgresDialect, (url, options) => world.connect(url, options), {
   warn: (message) => warnings.push(message),
+  cursors: undefined,
 });
+
+/**
+ * The store's cursors on the same PGlite database, opened as the composition root opens them
+ * through its store door: the store itself, migrated as it opens, by its own login (PGlite's
+ * superuser), each open and close counted.
+ */
+const storeDoor = { opens: 0, closes: 0 };
+const storeCursors: OpenCursors = async () => {
+  const store = await createStore({ pglite: world.db, secret: TEST_SECRET, clock });
+  storeDoor.opens += 1;
+  return {
+    cursors: store.cursors,
+    close: async () => {
+      storeDoor.closes += 1;
+      await store.close();
+    },
+  };
+};
 
 /**
  * The worker login's connection: every statement runs as `role` on the same engine, each
@@ -98,6 +119,7 @@ function as(role: string): SqlConnect {
 
 const worker = pollingEngine(postgresDialect, as("facetdb_worker"), {
   warn: (message) => warnings.push(message),
+  cursors: storeCursors,
 });
 
 function target(overrides: Partial<EngineTarget> = {}): EngineTarget {
@@ -560,6 +582,59 @@ describe("the polling engine's open and doctor on Postgres, as the worker login"
     expect(await iterator.next()).toEqual({ done: true, value: undefined });
     expect(clock.sleeps.slice(sleeps)).toEqual([10_000]);
     expect(warnings).toEqual([]);
+  });
+
+  it("@timing yields at the running worker's next poll the records a second connector queued (a terminal's backfill), through the queued mark in the store's cursors", async () => {
+    await createListings();
+    await migrate();
+    for (const [key, seconds] of [
+      ["1", 1_700_000_000],
+      ["2", 1_700_000_001],
+    ] as const) {
+      await world.client.query(
+        "insert into public.listings (id, title, updated_at) values ($1, 'a bike', to_timestamp($2))",
+        [key, seconds],
+      );
+    }
+    const opens = storeDoor.opens;
+    const closes = storeDoor.closes;
+    const running = await worker.open(target(), WORKER_URL, deps);
+    // Nothing opens the store until the connector needs it.
+    expect(storeDoor.opens).toBe(opens);
+    const iterator = running.watch()[Symbol.asyncIterator]();
+    expect(await iterator.next()).toEqual({ done: false, value: ["1", "2"] });
+    expect(storeDoor.opens).toBe(opens + 1);
+    const decided: RecordDecision = {
+      decisions: { is_scam: { kind: "decided", value: false, probabilityOrConfidence: 0.9 } },
+      status: "done",
+    };
+    for (const key of await running.claim(10)) {
+      const { rows } = await running.read([key]);
+      expect(await running.write(key, decided, rows[0]?.hash ?? "")).toEqual({ written: true });
+      await running.ack([key]);
+    }
+
+    // The terminal's connector: the same table, the same store, no watch of its own.
+    const terminal = await worker.open(target(), WORKER_URL, deps);
+    expect(await terminal.enqueue(["1"])).toEqual(["1"]);
+    await terminal.close();
+    const run = queuedMarkRun("proj_listings", "listings");
+    expect(
+      await world.client.query("select done from facetdb.cursors where run = $1", [run]),
+    ).toEqual([{ done: true }]);
+    // The mark is one of the source's resume rows: its uninstall takes it, with or without --purge.
+    expect(
+      await readResumeRows(world.client.query, sourceIdOf("proj_listings", "listings")),
+    ).toEqual([run]);
+
+    // Neither record's updated_at moved; the next poll reads the mark and the table whole.
+    expect(await iterator.next()).toEqual({ done: false, value: ["1"] });
+    expect(await running.claim(10)).toEqual(["1"]);
+    await running.release(["1"]);
+    await running.close();
+    expect(await iterator.next()).toEqual({ done: true, value: undefined });
+    expect(storeDoor.opens - opens).toBe(2);
+    expect(storeDoor.closes - closes).toBe(2);
   });
 
   it("@timing opens a connector that reads the whole table hourly without a column to poll by, and warns once", async () => {

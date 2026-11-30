@@ -133,7 +133,10 @@ function engineOn(client: RecordingClient, warnings: string[] = []) {
   const clock = new FakeClock(10_000_000);
   const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
   return {
-    engine: pollingEngine(plainDialect, connect, { warn: (message) => warnings.push(message) }),
+    engine: pollingEngine(plainDialect, connect, {
+      warn: (message) => warnings.push(message),
+      cursors: undefined,
+    }),
     connect,
     clock,
     deps,

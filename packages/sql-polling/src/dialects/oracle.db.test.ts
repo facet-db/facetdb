@@ -102,6 +102,7 @@ describe.skipIf(skipUnless("ORACLE_URL"))("Oracle as a polling dialect", { timeo
     warn: (message) => {
       warnings.push(message);
     },
+    cursors: undefined,
   });
   const opened: OpenConnector[] = [];
 
