@@ -1,4 +1,5 @@
 import {
+  type BackfillProgress,
   type Clock,
   type DoctorCheck,
   HEARTBEAT_LOSS_MS,
@@ -843,6 +844,41 @@ async function withConnection<T>(
     return await work(client.query);
   } finally {
     await client.close();
+  }
+}
+
+/**
+ * One row of the store's `facetdb.cursors`, read and nothing else, for an engine's doctor (what a
+ * lost change feed's pass left for a backfill): undefined when the row is absent or the store has
+ * no cursors yet. It never opens the store's services, which would migrate a store that is behind:
+ * doctor changes nothing. A failure is an error in the words a doctor check says, the store's URL
+ * and secret blanked.
+ */
+export async function readStoreCursor(
+  connect: SqlConnect,
+  env: Env,
+  allowInsecure: boolean,
+  run: string,
+): Promise<BackfillProgress | undefined> {
+  const url = requireStoreUrl(env, allowInsecure);
+  try {
+    return await withConnection(connect, url, async (query) => {
+      const [present] = await query("select to_regclass('facetdb.cursors') is not null as present");
+      if (present?.["present"] !== true) {
+        return undefined;
+      }
+      const [row] = await query("select cursor, done from facetdb.cursors where run = $1", [run]);
+      if (row === undefined) {
+        return undefined;
+      }
+      const { cursor, done } = row;
+      if ((cursor !== null && typeof cursor !== "string") || typeof done !== "boolean") {
+        throw new Error(`the store's cursor ${run} is not a row of text and a flag`);
+      }
+      return { cursor, done };
+    });
+  } catch (error) {
+    throw new Error(doctorWords(error, url, env), { cause: error });
   }
 }
 

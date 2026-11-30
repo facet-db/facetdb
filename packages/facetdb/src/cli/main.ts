@@ -62,7 +62,12 @@ import {
 import { modelProviderOf } from "./provider-door.ts";
 import { spawnProgram } from "./run-command.ts";
 import { serveHttp } from "./serve.ts";
-import { requireStoreSecret, requireStoreUrl, storeSharedFor } from "./store-door.ts";
+import {
+  readStoreCursor,
+  requireStoreSecret,
+  requireStoreUrl,
+  storeSharedFor,
+} from "./store-door.ts";
 import { diskStudioFiles } from "./studio-files.ts";
 import { processTerminal } from "./terminal.ts";
 import { quietTypelessPackageWarning } from "./warnings.ts";
@@ -519,6 +524,9 @@ export function processDeps(
             const store = await deps.store({ allowInsecure });
             return { cursors: store.cursors, close: () => store.close() };
           },
+          // Doctor's read of what a lost stream's pass left: one row, read only.
+          storeCursor: (run, { allowInsecure }) =>
+            readStoreCursor(connect, env, allowInsecure, run),
           warn: (message) => {
             process.stderr.write(`warning: ${message}\n`);
           },

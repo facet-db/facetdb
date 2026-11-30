@@ -5,18 +5,16 @@ import {
   type EngineTarget,
   type QuestionSet,
   type RecordDecision,
-  stateHash,
 } from "@facetdb/core";
 import { CONTRACT_QUESTIONS, FakeClock } from "@facetdb/core/testing";
 import { Binary, ObjectId, Timestamp } from "mongodb";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FakeServerError, FakeWorkerMongo } from "../testing/index.ts";
+import { FakeWorkerMongo } from "../testing/index.ts";
 import {
   CLAIM_LEASE_MS,
   changePipeline,
   createMongoConnector,
   type MongoConnector,
-  stateOf,
   statePathPattern,
   storedText,
   storedValue,
@@ -26,9 +24,10 @@ import {
 
 /**
  * The MongoDB connector against a recording fake of the worker's connection: the pipeline the
- * stream opens with, where it starts, the order of queue, yield and token save, the reconcile pass
- * after a refused token, claims and settles by token, the write's transaction, the subdocument read
- * back, and what `open` refuses. What only a server proves is in connector.db.test.ts.
+ * stream opens with, where it starts, the order of queue, yield and token save, claims and settles
+ * by token, the write's transaction, the subdocument read back, and what `open` refuses. The pass
+ * after a refused token is reconcile.test.ts's. What only a server proves is in
+ * connector.db.test.ts.
  */
 
 const START = Date.parse("2026-11-04T09:00:00.000Z");
@@ -147,8 +146,6 @@ const decided: RecordDecision = {
   decisions: { not_priority: { kind: "decided", value: true, probabilityOrConfidence: 0.93 } },
   status: "done",
 };
-
-const hashOf = (document: Record<string, unknown>) => stateHash(FIELDS, stateOf(document, FIELDS));
 
 describe("watch", () => {
   it("follows the collection from the stored token with the state pipeline, queues a batch, yields it, and stores the token once the worker asks for more", async () => {
@@ -327,120 +324,6 @@ describe("watch", () => {
     ]);
     await connector.close();
     await pending;
-  });
-});
-
-describe("a lost resume token", () => {
-  /** Three decided documents: k0 unchanged since its answer, k1 changed, k2 never answered. */
-  function lostWorld(): FakeWorkerMongo {
-    const fake = installed();
-    const k0 = { _id: "k0", subject: "s0", body: "b" };
-    const k1 = { _id: "k1", subject: "s1 edited", body: "b" };
-    fake.insert(
-      "tickets",
-      { ...k0, facetdb: { status: "done", state_hash: hashOf(k0) } },
-      { ...k1, facetdb: { status: "done", state_hash: hashOf({ ...k1, subject: "s1" }) } },
-      { _id: "k2", subject: "s2", body: "b" },
-    );
-    return fake;
-  }
-
-  it("warns, opens a stream from a time taken first, queues exactly the documents whose state moved or that have no answer, then follows the new stream", async () => {
-    const fake = lostWorld();
-    const { warnings, connector } = await world({
-      fake,
-      token: '{"_data":"old"}',
-      target: target({ onChange: "reset" }),
-    });
-    fake.feed({
-      error: new FakeServerError(
-        286,
-        "ChangeStreamHistoryLost",
-        "Resume of change stream was not possible, as the resume point may no longer be in the oplog.",
-      ),
-    });
-    fake.feed({ changes: [change("k0", "n1")] });
-    const changes = connector.watch()[Symbol.asyncIterator]();
-
-    const pass: string[] = [];
-    while (!pass.includes("k1") || !pass.includes("k2")) {
-      pass.push(...((await changes.next()).value ?? []));
-    }
-    expect(pass.sort()).toEqual(["k1", "k2"]);
-    expect(warnings).toEqual([
-      "tickets: the change stream cannot resume from its stored point (MongoDB: Resume of change stream was not possible, as the resume point may no longer be in the oplog.), so changes made while the worker was away may be missing. FacetDB reads every document of app.tickets once and queues each whose state changed since its last answer, or that has none, then follows changes again from before that pass",
-    ]);
-    const [stale, fresh] = fake.callsOf("watch");
-    expect(stale?.start).toEqual({ kind: "after", token: { _data: "old" } });
-    expect(fresh?.start).toEqual({ kind: "at", time: fake.operationTimeIs });
-    // The time is taken before the pass reads a document.
-    const order = fake.calls
-      .filter(
-        (call) =>
-          call.kind === "operationTime" || (call.kind === "find" && call.collection === "tickets"),
-      )
-      .map((call) => call.kind);
-    expect(order[0]).toBe("operationTime");
-    // Only a decided document whose state moved goes back to pending, guarded by its stored hash.
-    const statuses = fake
-      .documents("tickets")
-      .map((document) => [
-        document["_id"],
-        (document["facetdb"] as { status?: string } | undefined)?.status,
-      ]);
-    expect(statuses).toEqual([
-      ["k0", "done"],
-      ["k1", "pending"],
-      ["k2", undefined],
-    ]);
-
-    expect((await changes.next()).value).toEqual(["k0"]);
-    expect(warnings[1]).toBe(
-      "tickets: the pass over app.tickets is done: 2 of 3 documents queued to be asked again; following changes",
-    );
-    expect(
-      fake
-        .documents("facetdb_jobs")
-        .map((job) => job["record_key"])
-        .sort(),
-    ).toEqual(["k0", "k1", "k2"]);
-  });
-
-  it("an unreadable stored point goes straight to the pass", async () => {
-    const fake = lostWorld();
-    const { warnings, connector } = await world({ fake, token: "not a token" });
-    const changes = connector.watch()[Symbol.asyncIterator]();
-    expect(((await changes.next()).value ?? []).slice().sort()).toEqual(["k1", "k2"]);
-    expect(warnings[0]).toMatch(
-      /^tickets: the stored resume point "not a token" is not a resume token\. FacetDB reads every document/,
-    );
-    expect(fake.callsOf("watch").map((call) => call.start.kind)).toEqual(["at"]);
-  });
-
-  it("a first start the oplog no longer reaches back to the install for reconciles too, in its own words", async () => {
-    const fake = lostWorld();
-    const { warnings, connector } = await world({ fake });
-    fake.feed({
-      error: new FakeServerError(286, "ChangeStreamHistoryLost", "the resume point is gone"),
-    });
-    const changes = connector.watch()[Symbol.asyncIterator]();
-    expect(((await changes.next()).value ?? []).slice().sort()).toEqual(["k1", "k2"]);
-    expect(warnings[0]).toBe(
-      "tickets: the oplog no longer reaches back to the install of app.tickets at 2026-11-03T18:30:12.345Z (MongoDB: the resume point is gone), so changes made before this first start may be missing. FacetDB reads every document of app.tickets once and queues each whose state changed since its last answer, or that has none, then follows changes again from before that pass",
-    );
-  });
-
-  it("throws any other error of the stream, never reconciling on it", async () => {
-    const fake = lostWorld();
-    const { warnings, connector } = await world({ fake, token: '{"_data":"old"}' });
-    fake.feed({
-      error: new FakeServerError(13, "Unauthorized", "not authorized on app to execute command"),
-    });
-    await expect(connector.watch()[Symbol.asyncIterator]().next()).rejects.toThrow(
-      "not authorized on app to execute command",
-    );
-    expect(warnings).toEqual([]);
-    expect(fake.callsOf("operationTime")).toEqual([]);
   });
 });
 

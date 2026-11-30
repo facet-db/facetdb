@@ -4,6 +4,7 @@ import { facetdb, noul, type SourceConfig } from "../config/index.ts";
 import { CliError } from "./program.ts";
 import {
   ownVariable,
+  readStoreCursor,
   requireStoreSecret,
   runStoreMigration,
   sameDatabase,
@@ -284,5 +285,86 @@ describe("the store's pooler check: the engine's one probe, in the store's words
       });
       expect(pooler.connections.open).toBe(0);
     }
+  });
+});
+
+describe("readStoreCursor: one row of the store's cursors for doctor, read and nothing else", () => {
+  const STORE = "postgres://owner:s3cret-owner@db.example.com:5432/app?sslmode=require";
+  const RUN = "lost:proj_tickets:tickets";
+
+  /** A store answering the two reads from `rows` (undefined: no cursors table), all noted. */
+  function storeWith(
+    rows: readonly Record<string, unknown>[] | undefined,
+    seen: string[],
+    failure?: Error,
+  ): SqlConnect {
+    const refused = () => Promise.reject(new Error("readStoreCursor runs nothing but its reads"));
+    return (url, options) => {
+      seen.push(`connect ${url === STORE} ${options?.connectTimeoutSeconds}`);
+      return {
+        query: (text, params) => {
+          seen.push(`${text} ${JSON.stringify(params ?? [])}`);
+          if (failure !== undefined) {
+            return Promise.reject(failure);
+          }
+          if (text.includes("to_regclass('facetdb.cursors')")) {
+            return Promise.resolve([{ present: rows !== undefined }]);
+          }
+          return Promise.resolve(rows ?? []);
+        },
+        transaction: refused,
+        pipeline: refused,
+        close: () => {
+          seen.push("close");
+          return Promise.resolve();
+        },
+      };
+    };
+  }
+
+  it("reads the row by its key, and closes the connection", async () => {
+    const seen: string[] = [];
+    const row = { cursor: '{"at":"2026-11-04T09:00:00.000Z","queued":3,"left":2}', done: true };
+    expect(
+      await readStoreCursor(storeWith([row], seen), { DATABASE_URL: STORE }, false, RUN),
+    ).toEqual(row);
+    expect(seen).toEqual([
+      "connect true 10",
+      "select to_regclass('facetdb.cursors') is not null as present []",
+      `select cursor, done from facetdb.cursors where run = $1 ["${RUN}"]`,
+      "close",
+    ]);
+  });
+
+  it("is undefined without the row, and without the cursors table, which it never creates", async () => {
+    expect(
+      await readStoreCursor(storeWith([], []), { DATABASE_URL: STORE }, false, RUN),
+    ).toBeUndefined();
+    const seen: string[] = [];
+    expect(
+      await readStoreCursor(storeWith(undefined, seen), { DATABASE_URL: STORE }, false, RUN),
+    ).toBeUndefined();
+    expect(seen).toEqual([
+      "connect true 10",
+      "select to_regclass('facetdb.cursors') is not null as present []",
+      "close",
+    ]);
+  });
+
+  it("refuses an unset store before connecting, and says a failure with the store's URL blanked", async () => {
+    const seen: string[] = [];
+    await expect(readStoreCursor(storeWith([], seen), {}, false, RUN)).rejects.toThrow(
+      "DATABASE_URL is not set, so FacetDB has no database for its store",
+    );
+    expect(seen).toEqual([]);
+    const failed = await readStoreCursor(
+      storeWith([], [], new Error(`password authentication failed for ${STORE}`)),
+      { DATABASE_URL: STORE },
+      false,
+      RUN,
+    ).catch((error: unknown) => error);
+    expect(failed).toBeInstanceOf(Error);
+    expect(String(failed)).toContain("password authentication failed for");
+    expect(String(failed)).not.toContain("s3cret-owner");
   });
 });

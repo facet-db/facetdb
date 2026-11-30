@@ -1,4 +1,4 @@
-import { BACKFILL_RUN_PREFIX, BACKFILL_RUN_SUFFIX } from "@facetdb/core";
+import { BACKFILL_RUN_PREFIX, BACKFILL_RUN_SUFFIX, LOST_RUN_PREFIX } from "@facetdb/core";
 import { quoteLiteral, type SqlQuery } from "../sql/index.ts";
 
 /**
@@ -9,7 +9,9 @@ import { quoteLiteral, type SqlQuery } from "../sql/index.ts";
  * - `backfill:<project>:<source>:all@v<n>` and `…:only@v<n>:<names>`, a backfill's place (core's
  *   `backfillRun`);
  * - `mongo:<project>:<source>`, a MongoDB change stream's resume token (`tokenRun`);
- * - `ct:<project>:<source>`, SQL Server Change Tracking's version (`versionRun`).
+ * - `ct:<project>:<source>`, SQL Server Change Tracking's version (`versionRun`);
+ * - `lost:<project>:<source>`, what a lost change feed's pass left for a backfill (core's
+ *   `lostRun`).
  *
  * They belong to the source and go with its uninstall, with or without `--purge`: left behind, a
  * reinstalled source would resume from a stale place and skip records. They are never an unfinished
@@ -19,7 +21,12 @@ import { quoteLiteral, type SqlQuery } from "../sql/index.ts";
  */
 
 /** The kinds of run key a source's resume rows have, each the start of its key. */
-export const RESUME_RUN_PREFIXES: readonly string[] = [BACKFILL_RUN_PREFIX, "mongo:", "ct:"];
+export const RESUME_RUN_PREFIXES: readonly string[] = [
+  BACKFILL_RUN_PREFIX,
+  "mongo:",
+  "ct:",
+  LOST_RUN_PREFIX,
+];
 
 /** The setting the delete reads the source's store id from. */
 const RESUME_SOURCE = "facetdb.resume_source";
@@ -27,7 +34,7 @@ const RESUME_SOURCE = "facetdb.resume_source";
 /**
  * The rows of `facetdb.cursors` that are one source's, as an SQL condition on its `run` column:
  * `id` is an SQL expression for the source's store id (a parameter or a setting, never a value).
- * The stream's and Change Tracking's keys are compared whole. A backfill's key is anchored at
+ * The stream's, Change Tracking's and the lost feed's keys are compared whole. A backfill's key is anchored at
  * both ends: it begins with `backfill:<id>:`, compared as text (the id is never read as a
  * pattern, so nothing in it needs escaping), and the rest of it is a whole `BACKFILL_RUN_SUFFIX`.
  * A prefix alone would not do: a project id is a directory's name and may hold `:all@v`, so project
@@ -35,7 +42,7 @@ const RESUME_SOURCE = "facetdb.resume_source";
  */
 export function resumeRowsOf(id: string): string {
   const scope = `${quoteLiteral(BACKFILL_RUN_PREFIX)} || ${id} || ':'`;
-  return `(run in ('mongo:' || ${id}, 'ct:' || ${id})
+  return `(run in ('mongo:' || ${id}, 'ct:' || ${id}, ${quoteLiteral(LOST_RUN_PREFIX)} || ${id})
         or (starts_with(run, ${scope})
             and substr(run, char_length(${scope}) + 1) ~ ${quoteLiteral(BACKFILL_RUN_SUFFIX)}))`;
 }

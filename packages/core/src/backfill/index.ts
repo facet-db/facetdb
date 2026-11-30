@@ -27,3 +27,10 @@ export {
   PRICE_PER_MILLION_INPUT_TOKENS,
   surveyBackfill,
 } from "./backfill.ts";
+export {
+  LOST_RUN_PREFIX,
+  type LostPass,
+  lostPassProgress,
+  lostRun,
+  readLostPass,
+} from "./lost-feed.ts";

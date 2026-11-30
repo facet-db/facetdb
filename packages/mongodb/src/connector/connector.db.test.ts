@@ -1,13 +1,14 @@
-import type {
-  BackfillProgress,
-  CursorStore,
-  EngineDeps,
-  EngineTarget,
-  Question,
-  QuestionSet,
-  RecordDecision,
-  RecordKey,
-  StateValue,
+import {
+  type BackfillProgress,
+  type CursorStore,
+  type EngineDeps,
+  type EngineTarget,
+  lostRun,
+  type Question,
+  type QuestionSet,
+  type RecordDecision,
+  type RecordKey,
+  type StateValue,
 } from "@facetdb/core";
 import {
   CONTRACT_PROBABILITIES_QUESTION,
@@ -37,6 +38,8 @@ import {
   type MongoConnector,
   optionOfField,
   probabilityField,
+  storedText,
+  storedValue,
   tokenRun,
 } from "./index.ts";
 
@@ -46,17 +49,19 @@ import {
  * (the printed mongosh lines are the same commands; mongosh itself is not needed), then the
  * connector contract suite with a peer, then what only a server proves: the pipeline keeps state
  * changes and drops FacetDB's own writes, a restart resumes from the stored token and misses
- * nothing, an invalid stored token reconciles exactly the documents that changed, a stale ack never
- * deletes the job a change queued, a backfill keeps a held claim, a lapsed lease is claimed again,
- * and doctor passes under the worker login.
+ * nothing, an invalid stored token and a real one moved before the oplog's start each queue only
+ * the answered documents that changed, a stale ack never deletes the job a change queued, a
+ * backfill keeps a held claim, a lapsed lease is claimed again, and doctor passes under the worker
+ * login.
  *
  * The test server runs without authentication, so it does not enforce the worker's role: the
- * worker's connection string still carries the login install created, and the driver
- * authenticates with it (a wrong password fails), so `connectionStatus` and doctor see the worker
- * and its role as a server that enforces them would. What the role forbids is proved only where
- * authentication is on (Atlas, a production replica set). The oplog of a fresh test server has
- * never been truncated, so `ChangeStreamHistoryLost` cannot be provoked per test: an invalid token
- * stored drives the same reconcile path.
+ * worker's connection string still carries the login install created, and the driver authenticates
+ * with it (a wrong password fails), so `connectionStatus` and doctor see the worker and its role as
+ * a server that enforces them would. What the role forbids is proved only where authentication is
+ * on (Atlas, a production replica set). The oplog of a test server has never rolled over, so the
+ * server never says `ChangeStreamHistoryLost` here: a token dated before its start is refused as
+ * not found, and a first start dated before it replays the oplog from its start instead of
+ * refusing. The first start's 286 is proved against the fake (reconcile.test.ts).
  */
 
 const START = Date.parse("2026-11-04T09:00:00.000Z");
@@ -667,8 +672,12 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the connector on MONGODB_URL", () =>
     expect(after.rows.find((row) => row.key === "push")?.state["items.sku"]).toBe('["a","pushed"]');
   });
 
-  it("an invalid stored token: a warning, then exactly the documents changed meanwhile are queued, then changes are followed again", async () => {
-    const made = await world(ticketsTarget("reset"));
+  /**
+   * Six answered documents and three never answered (one of them already queued), then, while the
+   * worker is away: three answered ones' state changes, a never-answered one's, a field outside
+   * the state, FacetDB's own field. Returns the never-answered documents as they stand.
+   */
+  async function awayWorld(made: World): Promise<readonly unknown[]> {
     await made.install();
     const keys = ["k0", "k1", "k2", "k3", "k4", "k5"];
     await made.tickets.insertMany(keys.map((key) => ({ _id: key, subject: key, body: "b" })));
@@ -677,28 +686,25 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the connector on MONGODB_URL", () =>
     for (const row of rows) {
       expect(await connector.write(row.key, decided, row.hash)).toEqual({ written: true });
     }
+    await made.tickets.insertMany(
+      ["n0", "n1", "n2"].map((key) => ({ _id: key, subject: key, body: "b" })),
+    );
     await made.jobs.deleteMany({});
-    // While the worker is away: three state changes, a field outside the state, FacetDB's own.
-    for (const key of ["k1", "k3", "k5"]) {
+    await connector.enqueue(["n2"]);
+    for (const key of ["k1", "k3", "k5", "n0"]) {
       await made.tickets.updateOne({ _id: key }, { $set: { subject: `${key} edited` } });
     }
     await made.tickets.updateOne({ _id: "k0" }, { $set: { other: 1 } });
     await made.tickets.updateOne({ _id: "k2" }, { $set: { "facetdb.reviewed": true } });
-    await made.tokens.save(tokenRun(made.target), {
-      cursor: JSON.stringify({ _data: "00" }),
-      done: false,
-    });
+    return made.tickets
+      .find({ _id: { $in: ["n0", "n1", "n2"] } })
+      .sort({ _id: 1 })
+      .toArray();
+  }
 
-    const watcher = await made.follower("w2");
-    await watcher.until(["k1", "k3", "k5"]);
-    await eventually(() => made.warnings.length >= 2, "the reconcile's closing line");
-    expect(made.warnings[0]).toMatch(
-      /^tickets: the change stream cannot resume from its stored point \(MongoDB: .+\), so changes made while the worker was away may be missing\. FacetDB reads every document of facetdb_t074_\d+_\d+\.tickets once/,
-    );
-    expect(made.warnings[1]).toMatch(
-      /3 of 6 documents queued to be asked again; following changes$/,
-    );
-    expect((await made.queue()).map((job) => job.key)).toEqual(["k1", "k3", "k5"]);
+  /** The pass's outcome: the queue, the statuses, the untouched, the row. */
+  async function expectAnsweredOnly(made: World, never: readonly unknown[]): Promise<void> {
+    expect((await made.queue()).map((job) => job.key)).toEqual(["k1", "k3", "k5", "n2"]);
     const statuses = await made.tickets
       .find({}, { projection: { "facetdb.status": 1 } })
       .sort({ _id: 1 })
@@ -712,12 +718,96 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the connector on MONGODB_URL", () =>
       ["k3", "pending"],
       ["k4", "done"],
       ["k5", "pending"],
+      ["n0", undefined],
+      ["n1", undefined],
+      ["n2", undefined],
+    ]);
+    expect(
+      await made.tickets
+        .find({ _id: { $in: ["n0", "n1", "n2"] } })
+        .sort({ _id: 1 })
+        .toArray(),
+    ).toEqual(never);
+    expect(made.tokens.saved.get(lostRun(PROJECT.id, "tickets"))).toEqual({
+      cursor: `{"at":"${new Date(START).toISOString()}","queued":3,"left":2}`,
+      done: true,
+    });
+    expect(made.warnings[1]).toMatch(
+      /^tickets: the pass over facetdb_t074_\d+_\d+\.tickets is done: of 9 documents read, it queued 3 it had answered whose state changed, and left 2 it never answered for facetdb backfill --source tickets; following changes$/,
+    );
+  }
+
+  it("an invalid stored token: a warning, then only the answered documents changed meanwhile are queued, the never-answered counted, then changes are followed again", async () => {
+    const made = await world(ticketsTarget("reset"));
+    const never = await awayWorld(made);
+    await made.tokens.save(tokenRun(made.target), {
+      cursor: JSON.stringify({ _data: "00" }),
+      done: false,
+    });
+
+    const watcher = await made.follower("w2");
+    await watcher.until(["k1", "k3", "k5"]);
+    await eventually(() => made.warnings.length >= 2, "the reconcile's closing line");
+    expect(made.warnings[0]).toMatch(
+      /^tickets: the change stream cannot resume from its stored point \(MongoDB: .+\), so changes made while the worker was away may be missing\. FacetDB reads every document of facetdb_t074_\d+_\d+\.tickets once and queues each it has answered whose state changed since; the documents it never answered are counted and left for facetdb backfill, which shows its estimate first\. Then it follows changes again from before that pass$/,
+    );
+    await expectAnsweredOnly(made, never);
+    expect(watcher.keys()).toEqual(new Set(["k1", "k3", "k5"]));
+    // Doctor says it from the row, under the worker login on the server.
+    const engine = createMongoEngine({ storeCursor: (run) => made.tokens.load(run) });
+    const checks = await engine.doctor(made.target, made.urls.worker, deps(made.clock));
+    expect(checks.filter((check) => check.name === "oplog" && check.status === "warn")).toEqual([
+      {
+        name: "oplog",
+        status: "warn",
+        detail: `the change stream of ${made.name}.tickets was lost at ${new Date(START).toISOString()}: the pass that followed queued 3 documents FacetDB had answered whose state had changed, and left 2 documents it never answered; facetdb backfill --source tickets asks them after its estimate`,
+      },
     ]);
 
     // The new stream started before the pass: a change now is followed.
     const before = new Map(watcher.seen);
     await made.tickets.updateOne({ _id: "k4" }, { $set: { body: "late" } });
     await watcher.until(["k4"], before);
+  });
+
+  it("a real resume token moved before the oplog's start: the server refuses to resume, then the same rule", async () => {
+    const made = await world(ticketsTarget("reset"));
+    await made.install();
+    // A real token, saved by a stream that followed one insert.
+    const first = await made.connector("w0");
+    const iterator = first.watch()[Symbol.asyncIterator]();
+    await made.tickets.insertOne({ _id: "seed", subject: "seed", body: "b" });
+    expect((await iterator.next()).value).toEqual(["seed"]);
+    const waiting = iterator.next();
+    await eventually(() => made.tokens.saves > 0, "the token to be saved");
+    await first.close();
+    await waiting;
+    await made.tickets.deleteOne({ _id: "seed" });
+    const real = storedValue(made.tokens.saved.get(tokenRun(made.target))?.cursor ?? "");
+    const data = typeof real === "object" && real !== null ? Reflect.get(real, "_data") : "";
+    // Its cluster time (the 8 bytes after the type byte 0x82) set to the second second of 1970.
+    expect(String(data).slice(0, 2)).toBe("82");
+    const old = { _data: `820000000100000001${String(data).slice(18)}` };
+    // The server itself refuses to resume from it, before the connector reads it: an oplog that
+    // never rolled over answers ChangeStreamFatalError (280, the token not found in it), one that
+    // did ChangeStreamHistoryLost; the connector reconciles on both.
+    const probe = made.tickets.watch([], { resumeAfter: old });
+    const refused = await probe.tryNext().catch((error: unknown) => error);
+    await probe.close();
+    expect([280, 286]).toContain(Reflect.get(Object(refused), "code"));
+
+    const never = await awayWorld(made);
+    await made.tokens.save(tokenRun(made.target), { cursor: storedText(old), done: false });
+    const watcher = await made.follower("w2");
+    await watcher.until(["k1", "k3", "k5"]);
+    await eventually(() => made.warnings.length >= 2, "the reconcile's closing line");
+    expect(made.warnings[0]).toMatch(
+      /^tickets: the change stream cannot resume from its stored point \(MongoDB: .+\), so changes made while the worker was away may be missing\./,
+    );
+    expect(made.warnings[0]).toContain(
+      String(Reflect.get(Object(refused), "message")).slice(0, 40),
+    );
+    await expectAnsweredOnly(made, never);
   });
 
   it("an ack from a batch read before a change never deletes the job that change queued", async () => {

@@ -1,4 +1,4 @@
-import type { CursorStore, DatabaseEngine, KeyText } from "@facetdb/core";
+import type { BackfillProgress, CursorStore, DatabaseEngine, KeyText } from "@facetdb/core";
 import {
   connectWorker,
   createMongoConnector,
@@ -65,6 +65,15 @@ export type OpenedCursors = {
 /** Opens the store's cursors, under the same `--allow-insecure` the source was opened with. */
 export type OpenCursors = (options: { readonly allowInsecure: boolean }) => Promise<OpenedCursors>;
 
+/**
+ * Reads one row of the store's cursors and changes nothing (no migration of a store that is
+ * behind), for doctor; undefined when the row is absent.
+ */
+export type ReadStoreCursor = (
+  run: string,
+  options: { readonly allowInsecure: boolean },
+) => Promise<BackfillProgress | undefined>;
+
 export type MongoEngineOptions = {
   /** The admin connection for the plans and their run: the mongodb driver by default. */
   readonly connect?: AdminConnect;
@@ -75,6 +84,11 @@ export type MongoEngineOptions = {
    * refuses in words: tools and tests that never follow changes need no store.
    */
   readonly cursors?: OpenCursors;
+  /**
+   * Doctor's read of what a lost stream's pass left (`lost:<project>:<source>`). Without it doctor
+   * says nothing of it: tools and tests that have no store.
+   */
+  readonly storeCursor?: ReadStoreCursor;
   /** Where a connector's warnings go (a lost resume token, a document it cannot key): stderr by default. */
   readonly warn?: (line: string) => void;
 };
@@ -174,7 +188,7 @@ export function createMongoEngine(options: MongoEngineOptions = {}): DatabaseEng
         },
       };
     },
-    doctor: (target, url, deps) => doctorChecks(worker, target, url, deps),
+    doctor: (target, url, deps) => doctorChecks(worker, target, url, deps, options.storeCursor),
   };
 }
 

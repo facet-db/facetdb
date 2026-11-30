@@ -9,4 +9,5 @@ export {
   mongoKeyText,
   type OpenCursors,
   type OpenedCursors,
+  type ReadStoreCursor,
 } from "./engine.ts";

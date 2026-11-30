@@ -1,6 +1,13 @@
-import { BACKFILL_RUN_PREFIX, backfillRun } from "@facetdb/core";
+import {
+  BACKFILL_RUN_PREFIX,
+  backfillRun,
+  lostPassProgress,
+  lostRun,
+  readLostPass,
+} from "@facetdb/core";
 import { describe, expect, it } from "vitest";
 import { pgliteClient } from "../sql/index.ts";
+import { createCursorStore } from "./operations.ts";
 import { readStoreLog, storePurgeRefusal, storePurgeStatements } from "./purge.ts";
 import {
   deleteCursorsSql,
@@ -180,6 +187,8 @@ describe("a source's resume rows in the store's cursors", () => {
     backfillRun(PROJECT, "listings", 3, ["spam", "category"]),
     `ct:${ID}`,
     `mongo:${ID}`,
+    // What a lost feed's pass left for a backfill.
+    lostRun(PROJECT, "listings"),
   ];
   /** Another source of the project, another project, a project whose id holds a colon, an old key. */
   const OTHERS = [
@@ -190,6 +199,11 @@ describe("a source's resume rows in the store's cursors", () => {
     // `backfill:<id>:all@v`.
     backfillRun(`${PROJECT}:listings:all@v2`, "x", 1, undefined),
     `mongo:${ID}_old`,
+    // The project's other source, another project's, and project `listings-market:listings`'s
+    // source `x`, whose key begins with this source's own.
+    lostRun(PROJECT, "orders"),
+    lostRun("another-project", "listings"),
+    lostRun(`${PROJECT}:listings`, "x"),
     "all@v1",
   ];
 
@@ -257,10 +271,49 @@ describe("a source's resume rows in the store's cursors", () => {
         [run],
       );
     }
-    expect(RESUME_RUN_PREFIXES).toEqual([BACKFILL_RUN_PREFIX, "mongo:", "ct:"]);
+    expect(RESUME_RUN_PREFIXES).toEqual([BACKFILL_RUN_PREFIX, "mongo:", "ct:", "lost:"]);
     expect(await client.query(`select run from facetdb.cursors where ${NOT_A_RESUME_ROW}`)).toEqual(
       [{ run: "all@v1" }],
     );
+  });
+
+  it("keeps one lost-feed row per source through the store's cursors, each pass replacing the last, and the source's uninstall takes it", async () => {
+    const { db } = await newStore();
+    const client = pgliteClient(db);
+    const cursors = createCursorStore(client);
+    const mine = lostRun(PROJECT, "listings");
+    const other = lostRun(PROJECT, "orders");
+    await cursors.save(
+      mine,
+      lostPassProgress({ at: Date.UTC(2026, 10, 19, 9), queued: 3, left: 2 }),
+    );
+    await cursors.save(other, lostPassProgress({ at: Date.UTC(2026, 10, 18), queued: 0, left: 7 }));
+    await cursors.save(
+      mine,
+      lostPassProgress({ at: Date.UTC(2026, 10, 19, 10), queued: 1, left: 0 }),
+    );
+    expect(
+      await client.query("select run, cursor, done from facetdb.cursors order by run"),
+    ).toEqual([
+      {
+        run: `lost:${ID}`,
+        cursor: '{"at":"2026-11-19T10:00:00.000Z","queued":1,"left":0}',
+        done: true,
+      },
+      {
+        run: `lost:${PROJECT}:orders`,
+        cursor: '{"at":"2026-11-18T00:00:00.000Z","queued":0,"left":7}',
+        done: true,
+      },
+    ]);
+    expect(readLostPass(mine, await cursors.load(mine))).toEqual({
+      at: Date.UTC(2026, 10, 19, 10),
+      queued: 1,
+      left: 0,
+    });
+    expect(await readResumeRows(client.query, ID)).toEqual([mine]);
+    await runAll(client, resumeRowsStatements(ID));
+    expect(await client.query("select run from facetdb.cursors")).toEqual([{ run: other }]);
   });
 
   it("reads a store with no cursors as none, and deletes from it as from an empty one", async () => {

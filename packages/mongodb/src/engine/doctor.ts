@@ -1,4 +1,11 @@
-import type { DoctorCheck, EngineDeps, EngineTarget } from "@facetdb/core";
+import {
+  type DoctorCheck,
+  type EngineDeps,
+  type EngineTarget,
+  type LostPass,
+  lostRun,
+  readLostPass,
+} from "@facetdb/core";
 import { Timestamp } from "mongodb";
 import {
   AWAIT_MS,
@@ -32,6 +39,7 @@ import {
   subjectOf,
   tlsVerdict,
 } from "../urls/index.ts";
+import type { ReadStoreCursor } from "./engine.ts";
 
 /**
  * `facetdb doctor`'s checks of a MongoDB source, under the worker login, on one connection,
@@ -80,7 +88,7 @@ export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: 
   {
     name: "oplog",
     looksAt:
-      "reads how many hours of changes the oplog holds, where the worker may read it: a worker stopped longer than that resumes with one full pass",
+      "reads how many hours of changes the oplog holds, where the worker may read it: a worker stopped longer than that resumes with one full pass; and, in the store's cursors, how many never-answered documents the last such pass left for facetdb backfill",
   },
   { name: "queue", looksAt: "counts the collection's jobs waiting and claimed in facetdb_jobs" },
 ];
@@ -398,7 +406,7 @@ async function oplogChecks(
   return [
     ok(
       "oplog",
-      `the oplog holds ${hours} hours of changes: a worker stopped longer than that resumes with one full pass over ${label}, queuing every document whose state changed since its last answer and every document never answered, unpaced and with no cost estimate first`,
+      `the oplog holds ${hours} hours of changes: a worker stopped longer than that resumes with one full pass over ${label}, queuing each document it answered whose state changed since, and leaving the documents it never answered for facetdb backfill, which shows its estimate first`,
     ),
     ...(hours < SHORT_OPLOG_HOURS
       ? [
@@ -408,6 +416,44 @@ async function oplogChecks(
           ),
         ]
       : []),
+  ];
+}
+
+/**
+ * What the last lost-stream pass left, as a warning under the oplog check while its row in the
+ * store's cursors says documents were left: counts and a time, never a document or a key. Nothing
+ * when the row is absent or left none; a warning in words when the row cannot be read.
+ */
+async function lostPassWarnings(
+  read: ReadStoreCursor | undefined,
+  target: EngineTarget,
+  label: string,
+  allowInsecure: boolean,
+): Promise<readonly DoctorCheck[]> {
+  if (read === undefined) {
+    return [];
+  }
+  const run = lostRun(target.project.id, target.source);
+  let pass: LostPass | undefined;
+  try {
+    pass = readLostPass(run, await read(run, { allowInsecure }));
+  } catch (error) {
+    return [
+      warn(
+        "oplog",
+        `doctor could not read the store's cursors, so it cannot say whether a lost change stream of ${label} left documents for facetdb backfill: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    ];
+  }
+  if (pass === undefined || pass.left === 0) {
+    return [];
+  }
+  const documents = (n: number) => `${n} ${n === 1 ? "document" : "documents"}`;
+  return [
+    warn(
+      "oplog",
+      `the change stream of ${label} was lost at ${new Date(pass.at).toISOString()}: the pass that followed queued ${documents(pass.queued)} FacetDB had answered whose state had changed, and left ${documents(pass.left)} it never answered; facetdb backfill --source ${target.source} asks ${pass.left === 1 ? "it" : "them"} after its estimate`,
+    ),
   ];
 }
 
@@ -439,6 +485,7 @@ export async function doctorChecks(
   target: EngineTarget,
   url: string,
   deps: EngineDeps,
+  storeCursor?: ReadStoreCursor,
 ): Promise<readonly DoctorCheck[]> {
   const subject = subjectOf(target);
   const skipped = (from: number, why = "not checked: the database check did not pass") =>
@@ -522,6 +569,14 @@ export async function doctorChecks(
     const install = await installCheck(client, target, database, capture.jobs);
     checks.push(install);
     checks.push(...(await oplogChecks(client, replicaSet.kind, `${database}.${target.table}`)));
+    checks.push(
+      ...(await lostPassWarnings(
+        storeCursor,
+        target,
+        `${database}.${target.table}`,
+        deps.allowInsecure,
+      )),
+    );
     checks.push(
       install.status === "fail" || !capture.jobs
         ? skip("queue", "nothing is installed to queue for")

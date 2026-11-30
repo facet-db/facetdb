@@ -7,6 +7,8 @@ import {
   type CursorStore,
   EngineRefusal,
   type EngineTarget,
+  lostPassProgress,
+  lostRun,
   type OpenConnector,
   parseCurrent,
   type ReadResult,
@@ -56,10 +58,12 @@ import { probabilitiesDocument } from "./probabilities.ts";
  *
  * The oplog is a window. A token it no longer holds (`ChangeStreamHistoryLost`), or one the server
  * cannot read, is never skipped past quietly: a warning line, then one pass over every document
- * queuing each whose stored `facetdb.state_hash` differs from the hash of its state now, or that
- * has none, then a new stream from a cluster time taken before that pass, so nothing changed during
- * it is missed either. The same pass runs on the first start when the oplog no longer reaches back
- * to the install.
+ * queuing each FacetDB has answered whose stored `facetdb.state_hash` differs from the hash of its
+ * state now, then a new stream from a cluster time taken before that pass, so nothing changed
+ * during it is missed either. A document never answered (no stored hash) is counted, not queued:
+ * the count is left in the store's cursors under `lost:<project>:<source>` for doctor to say, and
+ * `facetdb backfill` asks those documents after its estimate. The same pass runs on the first start
+ * when the oplog no longer reaches back to the install.
  *
  * Claims are MongoDB's atomic find-and-update: one job at a time, stamped with this worker, the
  * clock's time and a claim token; `ack` and `release` settle by the token, which the change path
@@ -613,20 +617,47 @@ export async function createMongoConnector(
     }
   }
 
+  /** The keys of `keys` that have a job in the queue now, claimed or not. */
+  async function inQueue(keys: readonly RecordKey[]): Promise<ReadonlySet<RecordKey>> {
+    const found = new Set<RecordKey>();
+    for (const part of chunks(keys, IN_LIST)) {
+      for (const job of await client.find(
+        JOBS_COLLECTION,
+        { [JOB_COLLECTION_FIELD]: collection, record_key: { $in: part } },
+        { projection: { record_key: 1 } },
+      )) {
+        const key = job["record_key"];
+        if (typeof key === "string") {
+          found.add(key);
+        }
+      }
+    }
+    return found;
+  }
+
   /**
    * The lost-token pass: a warning, a stream from a cluster time taken first, then every document
-   * once, queuing those whose state moved since their last answer or that have none. The stream is
-   * returned for `watch` to follow from that time on.
+   * once. A document FacetDB has answered carries the state hash of its last answer in
+   * `facetdb.state_hash` (every decision `write` lands sets it, whatever its status, the model's or
+   * a person's); one whose state moved since is queued, under `onChange: "reset"` set pending. A
+   * document with no stored hash was never answered: it is counted and left alone, nothing written
+   * to it, for `facetdb backfill`, which paces and shows its estimate first. One already in the
+   * queue is not left: the worker asks it. The figures go to the store's cursors under
+   * `lost:<project>:<source>` once the pass is done, replacing a past pass's, for doctor. A pass
+   * stopped before its end writes no row and saves no resume token, so the next start runs it again
+   * from the top. The stream is returned for `watch` to follow from that time on.
    */
   async function* reconcile(
     why: string,
   ): AsyncGenerator<readonly RecordKey[], ChangeFeed, undefined> {
+    const at = clock.now();
     warn(
-      `${target.source}: ${why}. FacetDB reads every document of ${label} once and queues each whose state changed since its last answer, or that has none, then follows changes again from before that pass`,
+      `${target.source}: ${why}. FacetDB reads every document of ${label} once and queues each it has answered whose state changed since; the documents it never answered are counted and left for facetdb backfill, which shows its estimate first. Then it follows changes again from before that pass`,
     );
     const feed = follow({ kind: "at", time: await client.operationTime() });
     let read = 0;
     let queuedCount = 0;
+    let left = 0;
     await sayOtherIds();
     let after: After | undefined;
     let next: ScanCursor | null;
@@ -634,22 +665,26 @@ export async function createMongoConnector(
       const page = await pageAfter(after, { [`${SUBDOCUMENT}.state_hash`]: 1 });
       read += page.documents.length;
       const moved: RecordKey[] = [];
-      const decided: { readonly id: unknown; readonly stored: string }[] = [];
+      const answered: { readonly id: unknown; readonly stored: string }[] = [];
+      const unanswered: RecordKey[] = [];
       for (const { key, document } of page.documents) {
         const stored = subdocumentOf(document)["state_hash"];
-        if (stored === rowOf(document, key).hash) {
-          continue;
+        if (typeof stored !== "string") {
+          unanswered.push(key);
+        } else if (stored !== rowOf(document, key).hash) {
+          moved.push(key);
+          answered.push({ id: document["_id"], stored });
         }
-        moved.push(key);
-        if (typeof stored === "string") {
-          decided.push({ id: document["_id"], stored });
-        }
+      }
+      if (unanswered.length > 0) {
+        const queuedAlready = await inQueue(unanswered);
+        left += unanswered.filter((key) => !queuedAlready.has(key)).length;
       }
       if (reset) {
         // Only while the stored hash is still the one read: a decision written since is current.
         await client.bulkUpdate(
           collection,
-          decided.map(({ id, stored }) => ({
+          answered.map(({ id, stored }) => ({
             filter: { _id: id, [`${SUBDOCUMENT}.state_hash`]: stored },
             update: { $set: { [`${SUBDOCUMENT}.status`]: "pending" } },
             upsert: false,
@@ -663,11 +698,19 @@ export async function createMongoConnector(
       if (moved.length > 0) {
         yield moved;
       }
+      if (isClosed()) {
+        // Stopped mid-pass: no row, no token; the next start runs the pass again from the top.
+        return feed;
+      }
       next = page.next;
       after = next === null ? undefined : parseCursor(next);
     } while (next !== null);
+    await cursors.save(
+      lostRun(target.project.id, target.source),
+      lostPassProgress({ at, queued: queuedCount, left }),
+    );
     warn(
-      `${target.source}: the pass over ${label} is done: ${queuedCount} of ${read} documents queued to be asked again; following changes`,
+      `${target.source}: the pass over ${label} is done: of ${read} documents read, it queued ${queuedCount} it had answered whose state changed, and left ${left} it never answered for facetdb backfill --source ${target.source}; following changes`,
     );
     return feed;
   }

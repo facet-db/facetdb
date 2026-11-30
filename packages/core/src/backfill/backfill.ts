@@ -915,7 +915,8 @@ function newReport(estimated: BackfillEstimate): MutableReport {
 /**
  * How every backfill run key in the cursor store begins. The store's other rows of a source carry
  * their own prefix (`mongo:` for a change stream's resume token, `ct:` for Change Tracking's
- * version), so uninstall tells a source's resume rows from anything else by it.
+ * version, `lost:` for what a lost feed's pass left), so uninstall tells a source's resume rows
+ * from anything else by it.
  */
 export const BACKFILL_RUN_PREFIX = "backfill:";
 

@@ -217,7 +217,7 @@ describe("doctor", () => {
       "ok login: facetdb_worker holds facetdb_worker_tickets@app, with every right it needs: find, update and changeStream on app.tickets; find, insert, update and remove on app.facetdb_jobs; and find on app.facetdb_meta",
       "ok capture: app.facetdb_jobs is there",
       "ok install: the marker of project proj_tickets on app.tickets, facetdb_jobs and its 2 indexes are there",
-      "ok oplog: the oplog holds 30 hours of changes: a worker stopped longer than that resumes with one full pass over app.tickets, queuing every document whose state changed since its last answer and every document never answered, unpaced and with no cost estimate first",
+      "ok oplog: the oplog holds 30 hours of changes: a worker stopped longer than that resumes with one full pass over app.tickets, queuing each document it answered whose state changed since, and leaving the documents it never answered for facetdb backfill, which shows its estimate first",
       "ok queue: 1 job waits for tickets, 1 is claimed (a claim lapses after 15 minutes)",
     ]);
     expect(
