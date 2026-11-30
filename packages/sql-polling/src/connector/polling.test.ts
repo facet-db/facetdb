@@ -159,6 +159,7 @@ describe("the polling connector's state hash, on any dialect", () => {
     h: stored,
     x: false,
     c: "2026-11-03 10:00:00",
+    t: null,
   });
 
   it("yields only the rows whose state hash differs from the stored one, and marks those pending", async () => {
@@ -169,9 +170,11 @@ describe("the polling connector's state hash, on any dialect", () => {
     const iterator = connector.watch()[Symbol.asyncIterator]();
     expect(await iterator.next()).toEqual({ done: false, value: ["2"] });
     await iterator.return?.();
+    // Guarded by the stored hash as the poll read it, in one transaction.
     expect(client.statements[1]).toMatchObject({
-      text: `update "main"."tickets" set "facetdb_status" = 'pending' where "id" in (:1) and ("facetdb_status" is null or "facetdb_status" <> 'pending')`,
-      params: ["2"],
+      text: `update "main"."tickets" set "facetdb_status" = 'pending' where "id" in (:1) and ("facetdb_status" is null or "facetdb_status" <> 'pending') and (("id" = :1 and upper("facetdb_state_hash") = :2))`,
+      params: ["2", answered.toUpperCase()],
+      inTransaction: true,
     });
   });
 

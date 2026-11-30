@@ -114,26 +114,34 @@ alter table "listings" drop ("is_scam", "is_scam_probability", "facetdb_status",
 alter table "listings" drop ("is_scam", "is_scam_probability");
 
 -- connector, watch: the first poll by updated_at, over two pages
-select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c from "listings" order by "updated_at", "id" fetch first :1 rows only;
+select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c, "facetdb_status" as t from "listings" order by "updated_at", "id" fetch first :1 rows only;
 -- binds: [2]
-update "listings" set "facetdb_status" = 'pending' where "id" in (:1, :2) and "facetdb_status" is null;
+update "listings" set "facetdb_status" = 'pending' where "id" in (:1, :2) and "facetdb_status" is null and "facetdb_state_hash" is null;
 -- binds: ["1","2"]
-select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c from "listings" where ("updated_at" > :1 or ("updated_at" = :1 and "id" > :2)) order by "updated_at", "id" fetch first :3 rows only;
+select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c, "facetdb_status" as t from "listings" where ("updated_at" > :1 or ("updated_at" = :1 and "id" > :2)) order by "updated_at", "id" fetch first :3 rows only;
 -- binds: ["2026-11-03 10:00:00+00","2",2]
 
 -- connector, watch: the next poll, from the last updated_at seen
-select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c from "listings" where "updated_at" >= :1 order by "updated_at", "id" fetch first :2 rows only;
+select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c, "facetdb_status" as t from "listings" where "updated_at" >= :1 order by "updated_at", "id" fetch first :2 rows only;
 -- binds: ["2026-11-03 10:00:00+00",2]
-update "listings" set "facetdb_status" = 'pending' where "id" in (:1) and "facetdb_status" is null;
+update "listings" set "facetdb_status" = 'pending' where "id" in (:1) and "facetdb_status" is null and "facetdb_state_hash" is null;
 -- binds: ["3"]
 
 -- connector, watch: the hourly full scan, without a last-changed column
-select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x from "listings" order by "id" fetch first :1 rows only;
+select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, "facetdb_status" as t from "listings" order by "id" fetch first :1 rows only;
 -- binds: [2]
-update "listings" set "facetdb_status" = 'pending' where "id" in (:1, :2) and "facetdb_status" is null;
+update "listings" set "facetdb_status" = 'pending' where "id" in (:1, :2) and "facetdb_status" is null and "facetdb_state_hash" is null;
 -- binds: ["1","2"]
-select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x from "listings" where "id" > :1 order by "id" fetch first :2 rows only;
+select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, "facetdb_status" as t from "listings" where "id" > :1 order by "id" fetch first :2 rows only;
 -- binds: ["2",2]
+
+-- connector, watch: decided records edited, each set pending under the stored hash the poll read
+select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c, "facetdb_status" as t from "listings" order by "updated_at", "id" fetch first :1 rows only;
+-- binds: [2]
+update "listings" set "facetdb_status" = 'pending' where "id" in (:1, :2) and ("facetdb_status" is null or "facetdb_status" <> 'pending') and (("id" = :1 and upper("facetdb_state_hash") = :3) or ("id" = :2 and upper("facetdb_state_hash") = :4));
+-- binds: ["1","2","0A7C822744D7A63A74CF972F14E665D3EB3F9D6EE9E75AA87185234E3C2081FC","45B4FD4D3C55E46EF99E00112D1E196540D404244C36BCA5C1ADA209B8B66BED"]
+select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c, "facetdb_status" as t from "listings" where ("updated_at" > :1 or ("updated_at" = :1 and "id" > :2)) order by "updated_at", "id" fetch first :3 rows only;
+-- binds: ["2026-11-03 10:00:00+00","2",2]
 
 -- connector, read
 select to_char("id") as k, to_char("title") as s0, to_char("description") as s1, "facetdb_state_hash" as h, 0 as x, to_char("updated_at") as c from "listings" where "id" in (:1, :2);

@@ -135,6 +135,9 @@ export const POLLING_CAPABILITIES: Capabilities = {
 /** A row of the state select, after the boundary check. `changed` is the last-changed column as text. */
 type Polled = ReadRow & { readonly stored: string | null; readonly changed: string | null };
 
+/** A row of the poll's own select, which also reads `facetdb_status`. */
+type PolledStatus = Polled & { readonly status: string | null };
+
 /**
  * Polling with a state hash, through the dialect's SQL. No trigger and no jobs table; `watch` reads
  * rows changed since the last poll (or the whole table hourly), hashes their state fields with
@@ -178,6 +181,19 @@ export function createPollingConnector(
   // by this worker.
   const waiting = new Set<RecordKey>();
   const claimed = new Set<RecordKey>();
+  // Three marks, each dropped when its key settles, so none outgrows the queue:
+  // - `enqueuing`: the keys an `enqueue` call is marking in the table, with how many calls hold
+  //   each, dropped as each chunk's update returns or fails. No claim takes one meanwhile (as
+  //   `skip locked` passes a job row the trigger engines' enqueue holds), so no write of this
+  //   worker lands before the update to have its fresh hash put in capitals by it, and no key is
+  //   queued again after its answer.
+  // - `editedWhileClaimed`: a claimed key the poll saw changed, with the state hash it saw.
+  // - `writtenWhileClaimed`: a claimed key's last landed `write`, with the hash it stored.
+  //   Both dropped at `ack` or `release`: `ack` queues the key again when the poll saw a state its
+  //   write did not answer, so an edit made after the write and before the ack is still asked.
+  const enqueuing = new Map<RecordKey, number>();
+  const editedWhileClaimed = new Map<RecordKey, string>();
+  const writtenWhileClaimed = new Map<RecordKey, string>();
   // `close()` sets the flag while `watch` awaits; the loop reads it through a call because
   // TypeScript narrows a bare flag to `false` inside `while (!closing)` and would call the later
   // check dead.
@@ -304,13 +320,21 @@ export function createPollingConnector(
     return dialect.transactionalDdl ? transaction(work) : work(client.query);
   }
 
-  /** One page of the table in the order the caller's keyset needs, `limit` rows at most. */
-  async function page(where: string, params: readonly unknown[], order: string, limit: number) {
-    const rows = await client.query(
-      `select ${await rowColumns()} from ${table}${where === "" ? "" : ` where ${where}`} order by ${order} ${dialect.limit(placeholder(params.length + 1))}`,
+  /**
+   * One page of the table in the order the caller's keyset needs, `limit` rows at most, as the
+   * driver returned it; `extra` adds columns after the state select's (the poll's status).
+   */
+  async function page(
+    where: string,
+    params: readonly unknown[],
+    order: string,
+    limit: number,
+    extra = "",
+  ): Promise<readonly PollingRow[]> {
+    return client.query(
+      `select ${await rowColumns()}${extra} from ${table}${where === "" ? "" : ` where ${where}`} order by ${order} ${dialect.limit(placeholder(params.length + 1))}`,
       [...params, limit],
     );
-    return rows.map(parseRow);
   }
 
   /**
@@ -323,50 +347,72 @@ export function createPollingConnector(
     cursor: string | null,
   ): Promise<{ keys: RecordKey[]; cursor: string | null }> {
     const order = changedColumn === undefined ? keyColumn : `${changedColumn}, ${keyColumn}`;
+    // The poll alone reads the status too, so it updates only a row whose status the change moves;
+    // a waiting record polled again (each hourly scan, each row at the cursor) costs no statement
+    // once it is pending for its state.
+    const withStatus = `, ${dialect.quoteIdent(STATUS_COLUMN)} as t`;
+    const pollPage = async (where: string, params: readonly unknown[]) =>
+      (await page(where, params, order, pageSize, withStatus)).map(
+        (row): PolledStatus => ({ ...parseRow(row), status: textOrNull(row["t"], STATUS_COLUMN) }),
+      );
     let next = cursor;
     let after: Polled | undefined;
     const found: RecordKey[] = [];
     for (;;) {
-      let batch: Polled[];
+      let batch: PolledStatus[];
       if (after === undefined) {
         batch =
           changedColumn !== undefined && cursor !== null
-            ? await page(`${changedColumn} >= ${placeholder(1)}`, [cursor], order, pageSize)
-            : await page("", [], order, pageSize);
+            ? await pollPage(`${changedColumn} >= ${placeholder(1)}`, [cursor])
+            : await pollPage("", []);
       } else if (lastChangedColumn === undefined) {
-        batch = await page(`${keyColumn} > ${placeholder(1)}`, [after.key], order, pageSize);
+        batch = await pollPage(`${keyColumn} > ${placeholder(1)}`, [after.key]);
       } else {
         // Keyset paging with the key as the tie-breaker: many rows may share one updated_at.
-        batch = await page(
+        batch = await pollPage(
           dialect.after([lastChangedColumn, target.key], [placeholder(1), placeholder(2)]),
           [after.changed, after.key],
-          order,
-          pageSize,
         );
       }
-      const fresh = batch.filter(
-        (row) => row.stored !== row.hash && !waiting.has(row.key) && !claimed.has(row.key),
-      );
       // A stored hash that differs from the state's is a change, and the source's `onChange`
       // applies; `enqueue` writes the stored hash in capitals, so the old hash still reads and a
       // record edited after it was queued is a change too. Not a change: a NULL hash (a record
       // never answered, marked pending only while it has no status) and a marked hash of the state
       // as it is (queued and unchanged: the record keeps its status and its answers until the new
       // answer lands).
-      await markPending(
-        fresh
-          .filter((row) => row.stored !== null && row.stored.toLowerCase() !== row.hash)
-          .map((row) => row.key),
-        onChange,
-      );
-      await markPending(
-        fresh.filter((row) => row.stored === null).map((row) => row.key),
-        "keep",
-      );
-      for (const row of fresh) {
-        waiting.add(row.key);
-        found.push(row.key);
+      const changed: Polled[] = [];
+      const unanswered: Polled[] = [];
+      for (const row of batch) {
+        if (row.stored === row.hash) {
+          continue;
+        }
+        const queuedAsItIs = row.stored !== null && row.stored.toLowerCase() === row.hash;
+        // Every row that differs is marked below, waiting and claimed keys too, as the trigger
+        // engines' trigger sets a queued record pending (S:229). Queued here, before the update,
+        // only a key neither waiting nor claimed: a claim taken meanwhile reads the row after this
+        // poll did, and a write that lands first is what the update's guard keeps.
+        if (claimed.has(row.key)) {
+          // Its write may answer an older state, landed before the edit: `ack` asks it again.
+          if (!queuedAsItIs) {
+            editedWhileClaimed.set(row.key, row.hash);
+          }
+        } else if (!waiting.has(row.key)) {
+          waiting.add(row.key);
+          found.push(row.key);
+        }
+        if (row.stored === null) {
+          if (row.status === null) {
+            unanswered.push(row);
+          }
+        } else if (
+          !queuedAsItIs &&
+          (onChange === "reset" ? row.status !== "pending" : row.status === null)
+        ) {
+          changed.push(row);
+        }
       }
+      await markPending(changed, onChange);
+      await markPending(unanswered, "keep");
       const last = batch.at(-1);
       if (last === undefined) {
         break;
@@ -380,22 +426,47 @@ export function createPollingConnector(
     return { keys: found, cursor: next };
   }
 
-  /** A changed record is pending until its new decision lands (`keep` leaves a decided one). */
+  /**
+   * A changed record is pending until its new decision lands (`keep` leaves a decided one). Each
+   * row's update is guarded, in its own `where`, by the stored hash as the poll read it (NULL, or
+   * the hash whatever its case: `enqueue`'s capitals are no decision), so a decision written
+   * between the poll's read and this statement, which stores another hash, is never set back to
+   * pending; one statement per chunk, atomic per row, run again whole when the server restarts it
+   * (CockroachDB's 40001), the guard checked anew.
+   */
   async function markPending(
-    keys: readonly RecordKey[],
+    rows: readonly Polled[],
     policy: PollingTarget["onChange"],
   ): Promise<void> {
-    if (keys.length === 0) {
+    if (rows.length === 0) {
       return;
     }
     const status = dialect.quoteIdent(STATUS_COLUMN);
+    const hash = dialect.quoteIdent(STATE_HASH_COLUMN);
     const pending = dialect.quoteLiteral("pending");
     const condition =
       policy === "reset" ? `(${status} is null or ${status} <> ${pending})` : `${status} is null`;
-    for (const chunk of inChunks(keys, dialect.maxInList)) {
-      await client.query(
-        `update ${table} set ${status} = ${pending} where ${keyColumn} ${dialect.inList(chunk.length)} and ${condition}`,
-        chunk,
+    for (const chunk of inChunks(rows, dialect.maxInList)) {
+      // The `in` list's binds first, then each stored hash; a key's own placeholder again in its
+      // guard (Oracle and the plain dialect bind by name, Postgres's `$n` repeats).
+      const params: unknown[] = chunk.map((row) => row.key);
+      const asRead = chunk.every((row) => row.stored === null)
+        ? `${hash} is null`
+        : `(${chunk
+            .map((row, index) => {
+              const key = `${keyColumn} = ${placeholder(index + 1)}`;
+              if (row.stored === null) {
+                return `(${key} and ${hash} is null)`;
+              }
+              params.push(row.stored.toUpperCase());
+              return `(${key} and upper(${hash}) = ${placeholder(params.length)})`;
+            })
+            .join(" or ")})`;
+      await transaction((query) =>
+        query(
+          `update ${table} set ${status} = ${pending} where ${keyColumn} ${dialect.inList(chunk.length)} and ${condition} and ${asRead}`,
+          params,
+        ),
       );
     }
   }
@@ -461,7 +532,7 @@ export function createPollingConnector(
   ): Promise<WriteResult> {
     const columns = await rowColumns();
     // A restart (CockroachDB's 40001) runs the whole check again: never a failed write.
-    return transaction(async (query) => {
+    const result = await transaction(async (query): Promise<WriteResult> => {
       // The row lock holds the state still between the hash check and the update.
       const current = await query(
         `select ${columns} from ${table} where ${keyColumn} = ${placeholder(1)} for update`,
@@ -530,6 +601,39 @@ export function createPollingConnector(
       );
       return { written: true };
     });
+    // What a held key's write answered, for `ack` to compare with what the poll saw.
+    if (result.written && claimed.has(key)) {
+      writtenWhileClaimed.set(key, expectedHash);
+    }
+    return result;
+  }
+
+  /** Drops a key's marks of its claim: it settled, back to `waiting` or out of the queue. */
+  function unclaim(key: RecordKey): void {
+    claimed.delete(key);
+    editedWhileClaimed.delete(key);
+    writtenWhileClaimed.delete(key);
+  }
+
+  /**
+   * The keys of one `enqueue` are held from every claim until their chunk's update has returned (or
+   * failed); a count, since two calls may hold one key.
+   */
+  function hold(keys: readonly RecordKey[]): void {
+    for (const key of keys) {
+      enqueuing.set(key, (enqueuing.get(key) ?? 0) + 1);
+    }
+  }
+
+  function unhold(keys: readonly RecordKey[]): void {
+    for (const key of keys) {
+      const count = (enqueuing.get(key) ?? 0) - 1;
+      if (count > 0) {
+        enqueuing.set(key, count);
+      } else {
+        enqueuing.delete(key);
+      }
+    }
   }
 
   /**
@@ -567,7 +671,7 @@ export function createPollingConnector(
 
   async function scan(cursor: ScanCursor | null): Promise<ScanPage> {
     // Keyset paging by key, newest (highest) first: rows added meanwhile never shift a page.
-    const rows =
+    const rows = (
       cursor === null
         ? await page("", [], `${keyColumn} desc`, pageSize + 1)
         : await page(
@@ -575,7 +679,8 @@ export function createPollingConnector(
             [cursor],
             `${keyColumn} desc`,
             pageSize + 1,
-          );
+          )
+    ).map(parseRow);
     const visible = rows.slice(0, pageSize);
     const last = visible.at(-1);
     return {
@@ -644,6 +749,8 @@ export function createPollingConnector(
       // After the commit: a failed uninstall keeps the queue, so a running watch loses nothing.
       waiting.clear();
       claimed.clear();
+      editedWhileClaimed.clear();
+      writtenWhileClaimed.clear();
     },
     watch,
     read,
@@ -655,32 +762,53 @@ export function createPollingConnector(
       // claimed job: the loop's write stores the hash it answered at.
       const wanted = [...new Set(keys)].filter((key) => !claimed.has(key));
       const hash = dialect.quoteIdent(STATE_HASH_COLUMN);
-      for (const chunk of inChunks(wanted, dialect.maxInList)) {
-        // The stored hash is the queue's durable half: written in capitals (core's `stateHash` is
-        // lowercase hex, so the mark differs from any hash the poll computes and the old hash still
-        // reads), the record is re-found by the first poll of any later worker, as a changed row
-        // is, and a change made meanwhile is still told from a record merely queued. A NULL hash
-        // (never answered) stays NULL and is re-found as before. A failed update queues nothing of
-        // its chunk, so a backfill reports it and leaves its page unsaved. No status moves, then or
-        // after a restart: the poll marks pending only a change or a record with no status.
-        await transaction((query) =>
-          query(
-            `update ${table} set ${hash} = upper(${hash}) where ${keyColumn} ${dialect.inList(chunk.length)}`,
-            chunk,
-          ),
-        );
-        for (const key of chunk) {
-          // A claim taken while the update ran keeps its key out of `waiting`.
-          if (!claimed.has(key)) {
+      // Every wanted key is held from a claim, at once, before the first await, and let go of chunk
+      // by chunk as its update returns: no key of the call is claimed, written and acked while its
+      // update runs (its fresh hash put in capitals after the write would have it asked again), so
+      // each one goes to `waiting` after, and is asked once, for its state then.
+      hold(wanted);
+      let held = wanted;
+      try {
+        for (const chunk of inChunks(wanted, dialect.maxInList)) {
+          // The stored hash is the queue's durable half: written in capitals (core's `stateHash`
+          // is lowercase hex, so the mark differs from any hash the poll computes and the old hash
+          // still reads), the record is re-found by the first poll of any later worker, as a
+          // changed row is, and a change made meanwhile is still told from a record merely queued.
+          // A NULL hash (never answered) stays NULL and is re-found as before. A failed update
+          // queues nothing of its chunk, so a backfill reports it and leaves its page unsaved. No
+          // status moves, then or after a restart: the poll marks pending only a change or a
+          // record with no status.
+          await transaction((query) =>
+            query(
+              `update ${table} set ${hash} = upper(${hash}) where ${keyColumn} ${dialect.inList(chunk.length)}`,
+              chunk,
+            ),
+          );
+          held = held.slice(chunk.length);
+          unhold(chunk);
+          // Held since the call began, so none of the chunk is claimed: each one waits.
+          for (const key of chunk) {
             waiting.add(key);
           }
         }
+      } finally {
+        // A failed chunk lets go of its keys and of every later chunk's: nothing stays held.
+        unhold(held);
       }
       // Every key: marked and waiting, or held by this worker, which is asking it.
       return keys;
     },
     claim(limit) {
-      const taken = [...waiting].slice(0, limit);
+      // A key an `enqueue` holds is passed over and stays waiting, for a later claim.
+      const taken: RecordKey[] = [];
+      for (const key of waiting) {
+        if (taken.length >= limit) {
+          break;
+        }
+        if (!enqueuing.has(key)) {
+          taken.push(key);
+        }
+      }
       for (const key of taken) {
         waiting.delete(key);
         claimed.add(key);
@@ -688,7 +816,7 @@ export function createPollingConnector(
       return Promise.resolve(taken);
     },
     claimKey(key) {
-      if (waiting.has(key) || claimed.has(key)) {
+      if (waiting.has(key) || claimed.has(key) || enqueuing.has(key)) {
         return Promise.resolve(false);
       }
       claimed.add(key);
@@ -696,13 +824,22 @@ export function createPollingConnector(
     },
     ack(keys) {
       for (const key of keys) {
-        claimed.delete(key);
+        const edited = editedWhileClaimed.get(key);
+        const written = writtenWhileClaimed.get(key);
+        const held = claimed.has(key);
+        unclaim(key);
+        // The poll saw a state the claim's write did not answer (the write landed before the edit,
+        // or there was none): the record is asked again, for its state now.
+        if (held && edited !== undefined && edited !== written) {
+          waiting.add(key);
+        }
       }
       return Promise.resolve();
     },
     release(keys) {
       for (const key of keys) {
-        if (claimed.delete(key)) {
+        if (claimed.has(key)) {
+          unclaim(key);
           waiting.add(key);
         }
       }

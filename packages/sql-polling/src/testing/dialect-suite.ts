@@ -297,6 +297,8 @@ function stateRow(
     h: null,
     x: dialect.booleans === undefined ? false : dialect.booleans.bind(false),
     ...(changed === undefined ? {} : { c: changed }),
+    // The poll's select reads the status too; read and scan ignore it.
+    t: null,
   };
 }
 
@@ -355,6 +357,23 @@ async function connectorStatements(
     hourly.next(),
   );
   await hourly.return?.();
+
+  // Decided records the application edited, one of them queued by a backfill (its old hash in
+  // capitals): each pending only where the stored hash is still the one the poll read.
+  const edited = open("updated_at");
+  const before = stateHash(LISTINGS.read, { title: "a", description: "old" });
+  const queuedBefore = stateHash(LISTINGS.read, { title: "c", description: "old" });
+  const editedPoll = edited.connector.watch()[Symbol.asyncIterator]();
+  edited.client.answer([
+    { ...row("1", ["a", "b"], first), h: before, t: "done" },
+    { ...row("2", ["c", "d"], first), h: queuedBefore.toUpperCase(), t: "needs_review" },
+  ]);
+  await take(
+    "watch: decided records edited, each set pending under the stored hash the poll read",
+    edited.client,
+    () => editedPoll.next(),
+  );
+  await editedPoll.return?.();
 
   const { client, connector } = open("updated_at");
   await take("read", client, () => connector.read(["1", "2"]));

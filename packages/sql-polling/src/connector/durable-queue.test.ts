@@ -52,10 +52,13 @@ function database() {
             s1: row.body,
             h: row.hash,
             x: false,
+            t: row.status,
           }),
         );
     }
-    const keys = params.map(String);
+    // The `in` list's binds come first; the poll's update binds each stored hash after them.
+    const listed = /\bin \(([^)]*)\)/.exec(text)?.[1]?.split(",").length ?? 0;
+    const keys = params.slice(0, listed).map(String);
     if (text.startsWith(CLEAR)) {
       for (const key of keys) {
         const row = rows.get(key);
@@ -67,7 +70,7 @@ function database() {
     }
     if (text.startsWith(MARK)) {
       // `reset` marks any record not pending; `keep` only one FacetDB never decided.
-      const reset = text.endsWith(`("facetdb_status" is null or "facetdb_status" <> 'pending')`);
+      const reset = text.includes(`("facetdb_status" is null or "facetdb_status" <> 'pending')`);
       for (const key of keys) {
         const row = rows.get(key);
         if (row !== undefined && (row.status === null || (reset && row.status !== "pending"))) {

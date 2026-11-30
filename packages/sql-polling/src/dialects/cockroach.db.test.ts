@@ -17,8 +17,8 @@ import {
   runConnectorContract,
 } from "@facetdb/core/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createPollingConnector } from "../connector/index.ts";
-import type { PollingClient, PollingConnect, SqlDialect } from "../dialect/index.ts";
+import { createPollingConnector, RESTART_RETRIES } from "../connector/index.ts";
+import type { PollingClient, PollingConnect, PollingQuery, SqlDialect } from "../dialect/index.ts";
 import { pollingEngine } from "../engine/index.ts";
 import { plainDialect, serverUrl, skipUnless } from "../testing/index.ts";
 import { cockroachDialect, connectCockroach, postgresWireEngine } from "./cockroach.ts";
@@ -620,6 +620,99 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     });
     const iterator = connector.watch()[Symbol.asyncIterator]();
     expect(await yieldedWithin(iterator.next(), clock, 1)).toEqual(["r1"]);
+  });
+
+  it("sets a record a backfill queued pending at the next poll when the application edits it, and asks it for its new state", async () => {
+    await installListings();
+    await edit("r1", "one", 1_700_000_000);
+    const connector = await workerConnector();
+    const iterator = connector.watch()[Symbol.asyncIterator]();
+    expect(await yieldedWithin(iterator.next(), clock, 1)).toEqual(["r1"]);
+    await answer(connector, "r1");
+    // A backfill queues the decided record: waiting, its hash in capitals, still done.
+    expect(await connector.enqueue(["r1"])).toEqual(["r1"]);
+    expect(await stored()).toMatchObject({ title: "one", facetdb_status: "done" });
+
+    await edit("r1", "two", 1_700_000_200);
+    // Already waiting, so the poll yields nothing new; the status moves all the same.
+    const quiet = iterator.next();
+    expect(await yieldedWithin(quiet, clock, 3)).toBe("quiet");
+    expect(await stored()).toMatchObject({ title: "two", facetdb_status: "pending" });
+
+    await answer(connector, "r1");
+    const { rows } = await connector.read(["r1"]);
+    expect(await stored()).toEqual({
+      title: "two",
+      facetdb_status: "done",
+      facetdb_state_hash: rows[0]?.hash,
+    });
+    expect(await connector.claim(10)).toEqual([]);
+  });
+
+  it("never sets back to pending a decision written between the poll's read and its update: the update's guard is the stored hash the poll read", async () => {
+    await installListings();
+    await edit("r1", "one", 1_700_000_000);
+    // Another connection of the worker login: the loop's write, or a person's at review.
+    const writer = createPollingConnector(
+      cockroachDialect,
+      connectCockroach(workerUrl),
+      { ...target, key: "id" },
+      { lastChangedColumn: "updated_at", clock, warn: () => undefined },
+    );
+    opened.push(writer);
+    const first = await writer.read(["r1"]);
+    expect(await writer.write("r1", decided, first.rows[0]?.hash ?? "")).toEqual({
+      written: true,
+    });
+    await edit("r1", "two", 1_700_000_200);
+
+    // The poll's connection lets the decision for the state it read land just before its update.
+    const client = connectCockroach(workerUrl);
+    let landed: string | undefined;
+    const restarts = { count: 0 };
+    const beforeMark =
+      (query: PollingQuery): PollingQuery =>
+      async (text, params) => {
+        if (landed === undefined && text.includes(`set "facetdb_status" = 'pending'`)) {
+          const now = await writer.read(["r1"]);
+          landed = now.rows[0]?.hash ?? "";
+          expect(await writer.write("r1", decided, landed)).toEqual({ written: true });
+        }
+        return query(text, params);
+      };
+    const pausing: PollingClient = {
+      query: beforeMark(client.query),
+      transaction: (work) =>
+        client
+          .transaction((query) => work(beforeMark(query)))
+          .catch((error: unknown) => {
+            if ((error as { code?: unknown }).code === "40001") {
+              restarts.count += 1;
+            }
+            throw error;
+          }),
+      close: () => client.close(),
+    };
+    const connector = createPollingConnector(
+      cockroachDialect,
+      pausing,
+      { ...target, key: "id" },
+      { lastChangedColumn: "updated_at", clock, warn: () => undefined },
+    );
+    opened.push(connector);
+    const iterator = connector.watch()[Symbol.asyncIterator]();
+    expect(await yieldedWithin(iterator.next(), clock, 1)).toEqual(["r1"]);
+    expect(landed).toBeDefined();
+    // Whether the node restarted the update or not, its guard found another hash: zero rows.
+    expect(restarts.count).toBeLessThanOrEqual(RESTART_RETRIES);
+    expect(await stored()).toEqual({
+      title: "two",
+      facetdb_status: "done",
+      facetdb_state_hash: landed,
+    });
+    // Answered at its state: the next polls find nothing, and the status stays.
+    expect(await yieldedWithin(iterator.next(), clock, 3)).toBe("quiet");
+    expect(await stored()).toMatchObject({ facetdb_status: "done" });
   });
 
   it("passes doctor under the worker login: the login, the pooler, the install that polls every 10 seconds", async () => {

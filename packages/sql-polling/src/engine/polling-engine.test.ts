@@ -415,7 +415,10 @@ describe("the polling engine's open, checkUrl and doctor", () => {
     const connector = await engine.open(target(), WORKER_URL, { ...deps, maxConnections: 7 });
     expect(connect.opened).toEqual([{ url: WORKER_URL, max: 7 }]);
     const iterator = connector.watch()[Symbol.asyncIterator]();
-    client.answer([{ k: "1", s0: "a", s1: "b", h: null, x: false, c: "2026-11-03 10:00:00" }], []);
+    client.answer(
+      [{ k: "1", s0: "a", s1: "b", h: null, x: false, c: "2026-11-03 10:00:00", t: null }],
+      [],
+    );
     expect(await iterator.next()).toEqual({ done: false, value: ["1"] });
     const poll = client.statements.find((statement) => statement.text.startsWith("select cast"));
     expect(poll?.text).toContain(`order by "updated_at", "id" fetch first :1 rows only`);

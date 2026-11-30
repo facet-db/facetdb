@@ -293,7 +293,10 @@ describe("the polling connector and doctor with lastChanged: what migrate said",
     const { engine, deps, clock } = engineOn(client, warnings);
     const connector = await engine.open(target("changed_on"), WORKER_URL, deps);
     const iterator = connector.watch()[Symbol.asyncIterator]();
-    client.answer([{ k: "1", s0: "a", s1: "b", h: null, x: false, c: "2026-11-04 10:00:00" }], []);
+    client.answer(
+      [{ k: "1", s0: "a", s1: "b", h: null, x: false, c: "2026-11-04 10:00:00", t: null }],
+      [],
+    );
     expect(await iterator.next()).toEqual({ done: false, value: ["1"] });
     const poll = client.statements.find((statement) => statement.text.startsWith("select cast"));
     expect(poll?.text).toContain(`order by "changed_on", "id" fetch first :1 rows only`);
@@ -309,7 +312,7 @@ describe("the polling connector and doctor with lastChanged: what migrate said",
     const { engine, deps, clock } = engineOn(client, warnings);
     const connector = await engine.open(target(false), WORKER_URL, deps);
     const iterator = connector.watch()[Symbol.asyncIterator]();
-    client.answer([{ k: "1", s0: "a", s1: "b", h: null, x: false }], []);
+    client.answer([{ k: "1", s0: "a", s1: "b", h: null, x: false, t: null }], []);
     expect(await iterator.next()).toEqual({ done: false, value: ["1"] });
     const poll = client.statements.find((statement) => statement.text.startsWith("select cast"));
     expect(poll?.text).toContain(`order by "id" fetch first :1 rows only`);
