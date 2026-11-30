@@ -12,6 +12,8 @@ export {
 // A polling install as it was before the install marked a table's project (the pinned fixture's).
 export { pollingInstallSql } from "./polling.ts";
 export { createScratchDatabase, type ScratchDatabase, serverUrl } from "./postgres.ts";
+// A client answering doctor's pooler probe from a session of its own, as on a server.
+export { ownSession, sessionNumbers } from "./sessions.ts";
 // The world the uninstall and prune tests (install/) and the engine's tests (engine/) share.
 export {
   APP_COLUMNS,

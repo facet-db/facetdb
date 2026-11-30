@@ -234,7 +234,7 @@ describe("the CockroachDB plans", () => {
       if (text.includes("current_user")) {
         return [{ name: "facetdb_worker" }];
       }
-      if (text.includes("pg_backend_pid")) {
+      if (text.includes("pg_backend_pid") || text.includes("show session_id")) {
         return [{ pid: "7" }];
       }
       return undefined;

@@ -3,6 +3,7 @@ import type {
   LoginRule,
   PollingQuery,
   PollingRow,
+  PoolerRule,
   SqlDialect,
   TableFacts,
   TableRef,
@@ -152,8 +153,9 @@ const policy = (name: string, command: "select" | "update") =>
   end if;`;
 
 /**
- * Supabase serves transaction mode on port 6543: Supavisor on its pooler hosts and the dedicated
- * PgBouncer beside the database (the trigger engine's doctor, the same rule).
+ * Supabase serves transaction mode on port 6543: Supavisor on its pooler hosts
+ * (`*.pooler.supabase.com`, session mode on 5432) and the dedicated PgBouncer beside the database
+ * (`db.<project ref>.supabase.co`, the database itself on 5432).
  */
 function supabaseTransactionPort(url: string): string | undefined {
   try {
@@ -166,6 +168,18 @@ function supabaseTransactionPort(url: string): string | undefined {
     return undefined;
   }
 }
+
+/**
+ * Postgres's pooler rule, for every pooler check on Postgres (the trigger engine's, the store's,
+ * this dialect's): a statement with a parameter, so the driver prepares it under a name as it does
+ * the worker's, answering `pg_backend_pid()`, the server process, which no two sessions open at
+ * once share on any Postgres version.
+ */
+export const POSTGRES_POOLER: PoolerRule = {
+  probe: "select pg_backend_pid() as pid, $1::int as run",
+  goneState: "26000",
+  known: supabaseTransactionPort,
+};
 
 const worker = quoteIdent(WORKER_ROLE);
 
@@ -295,11 +309,7 @@ export function createPostgresDialect(options: PostgresDialectOptions): SqlDiale
     },
     login: LOGIN,
     ping: "select 1",
-    pooler: {
-      probe: "select pg_backend_pid() as pid, $1::int as run",
-      goneState: "26000",
-      known: supabaseTransactionPort,
-    },
+    pooler: POSTGRES_POOLER,
   };
 }
 

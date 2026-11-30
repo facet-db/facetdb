@@ -1,4 +1,5 @@
 import {
+  type DoctorCheck,
   type EngineDeps,
   type EnginePlan,
   EngineRefusal,
@@ -8,12 +9,14 @@ import {
 } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
-import type { PollingRow, SqlDialect } from "../dialect/index.ts";
+import type { PollingConnect, PollingRow, SqlDialect } from "../dialect/index.ts";
 import {
+  fakePooler,
   PLAIN_COLUMNS,
   PLAIN_KEY,
   PLAIN_LOGIN,
   PLAIN_MARKS,
+  type PoolerModel,
   plainDialect,
   type RecordingClient,
   recordingClient,
@@ -515,5 +518,72 @@ describe("the polling engine's open, checkUrl and doctor", () => {
       ["install", "skip"],
       ["worker", "skip"],
     ]);
+  });
+
+  describe("with a pooler rule: the one probe of every pooler check", () => {
+    const pooled: SqlDialect = {
+      ...plainDialect,
+      pooler: {
+        probe: "select session() as pid, $1 as run",
+        goneState: "26000",
+        known: () => undefined,
+      },
+    };
+    /**
+     * The probe's two connections (`lend: false`) go through the pooler model; every other one is
+     * the recording world's, where the catalog is.
+     */
+    function doctorThrough(model: PoolerModel) {
+      const pooler = fakePooler(model);
+      const catalog = recordingConnect(world(installed()));
+      const connect: PollingConnect = (url, options) =>
+        options?.lend === false ? pooler.connect(url, options) : catalog(url, options);
+      const engine = pollingEngine(pooled, connect, { warn: () => undefined });
+      return { pooler, checks: engine.doctor(target(), WORKER_URL, deps) };
+    }
+    const poolerOf = async (checks: Promise<readonly DoctorCheck[]>) =>
+      (await checks).find((check) => check.name === "pooler");
+
+    it("fails an idle transaction pool of one session, through the dialect's probe, and closes both connections", async () => {
+      const { pooler, checks } = doctorThrough({
+        kind: "transaction",
+        sessions: 1,
+        order: "newest",
+      });
+      expect(await poolerOf(checks)).toEqual({
+        name: "pooler",
+        status: "fail",
+        detail:
+          '"tickets" on localhost/app: the database is behind a transaction-mode pooler (Supabase port 6543, PgBouncer transaction mode): two connections open at once were answered by one server session',
+        fix: "use the session pooler (port 5432) or a direct connection in TICKETS_URL; the worker prepares each statement once per connection",
+      });
+      expect(pooler.ran.every((one) => one.text === pooled.pooler?.probe)).toBe(true);
+      expect(pooler.asked).toEqual([
+        { max: 1, lend: false },
+        { max: 1, lend: false },
+      ]);
+      expect(pooler.connections).toEqual({ opened: 2, open: 0, mostOpen: 2 });
+    });
+
+    it("fails a pool handed out oldest first, by a connection moved to another session", async () => {
+      const { checks } = doctorThrough({ kind: "transaction", sessions: 5, order: "oldest" });
+      expect((await poolerOf(checks))?.detail).toContain(
+        "one prepared statement ran in two server sessions on one connection",
+      );
+    });
+
+    it.each<[string, PoolerModel]>([
+      ["a direct connection", { kind: "direct" }],
+      ["a session pooler", { kind: "session", sessions: 3 }],
+    ])("passes %s", async (_name, model) => {
+      const { pooler, checks } = doctorThrough(model);
+      expect(await poolerOf(checks)).toEqual({
+        name: "pooler",
+        status: "ok",
+        detail:
+          'prepared statements stay on one server session on "tickets" (a direct connection or a session pooler)',
+      });
+      expect(pooler.connections).toEqual({ opened: 2, open: 0, mostOpen: 2 });
+    });
   });
 });

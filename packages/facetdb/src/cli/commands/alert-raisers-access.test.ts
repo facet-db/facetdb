@@ -294,8 +294,10 @@ describe("the running worker's reading of each table source (alert-raisers)", ()
     );
     expect(doctor.filter((text) => DOCTOR_LOGIN.test(text))).toHaveLength(1);
     // The database check (current_user and three round trips), the pooler probe twice, the
-    // install's three catalog reads: 9 statements. The store is another database here, so the
-    // heartbeat read is not made from the source.
+    // install's three catalog reads: 9 statements. The probe's two connections borrow the worker's
+    // own pool, which answers both from one session, so it stops at its second statement, and the
+    // worker skips the check. The store is another database here, so the heartbeat read is not made
+    // from the source.
     expect(doctor).toHaveLength(9);
     expect((await history()).lines).toEqual([]);
 

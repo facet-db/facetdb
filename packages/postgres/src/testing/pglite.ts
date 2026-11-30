@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { pgliteClient, type SqlClient, type SqlConnect, unlistenAll } from "../sql/index.ts";
+import { ownSession, sessionNumbers } from "./sessions.ts";
 
 /**
  * Fast PGlite instances for tests. A plain `new PGlite()` spends about 1.3 s in `initdb`, the
@@ -129,7 +130,9 @@ export async function resetPgliteWorld(world: PgliteWorld): Promise<void> {
  * hands the same client to any code written against `SqlConnect` (migrate, the connectors), so the
  * production code runs its own SQL on a real Postgres engine with nothing installed. PGlite is one
  * connection and one superuser: it proves SQL shape, triggers and NOTIFY, not roles or two workers
- * (those are `*.db.test.ts`, see `postgres.ts`).
+ * (those are `*.db.test.ts`, see `postgres.ts`). Each client `connect` hands out reads
+ * `pg_backend_pid()` as a session of its own (`ownSession`), so doctor's pooler probe sees a
+ * direct connection, not one session shared by two.
  */
 export type PgliteWorld = {
   readonly db: PGlite;
@@ -141,10 +144,12 @@ export type PgliteWorld = {
 export async function createPgliteWorld(): Promise<PgliteWorld> {
   const db = await freshPglite();
   const client = pgliteClient(db);
+  const session = sessionNumbers();
   return {
     db,
     client,
-    connect: () => client,
+    // Each connection doctor's pooler probe opens answers from a session of its own, as on a server.
+    connect: () => ownSession(client, session()),
     close: () => db.close(),
   };
 }

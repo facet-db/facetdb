@@ -19,6 +19,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./oracle": "./src/oracle.ts",
+    "./pooler": "./src/pooler.ts",
     "./testing": "./src/testing/index.ts"
   },
   "publishConfig": {
@@ -30,6 +31,10 @@
       "./oracle": {
         "types": "./dist/oracle.d.ts",
         "import": "./dist/oracle.js"
+      },
+      "./pooler": {
+        "types": "./dist/pooler.d.ts",
+        "import": "./dist/pooler.js"
       }
     }
   },

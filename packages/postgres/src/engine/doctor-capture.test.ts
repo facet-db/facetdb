@@ -9,7 +9,13 @@ import type {
 import { FakeClock } from "@facetdb/core/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { SqlConnect } from "../sql/index.ts";
-import { createPgliteWorld, type PgliteWorld, resetPgliteWorld } from "../testing/index.ts";
+import {
+  createPgliteWorld,
+  ownSession,
+  type PgliteWorld,
+  resetPgliteWorld,
+  sessionNumbers,
+} from "../testing/index.ts";
 import { createPostgresEngine } from "./engine.ts";
 
 /**
@@ -66,20 +72,29 @@ const admin = createPostgresEngine({
   pgHost: undefined,
 });
 
-/** The worker login's connection: every statement runs as `facetdb_worker` on PGlite's one session. */
-const asWorker: SqlConnect = () => ({
-  query: async (text, params) => {
-    await world.client.query("set role facetdb_worker");
-    try {
-      return await world.client.query(text, params);
-    } finally {
-      await world.client.query("reset role");
-    }
-  },
-  transaction: (work) => world.client.transaction(work),
-  pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
-  close: () => Promise.resolve(),
-});
+const session = sessionNumbers();
+
+/**
+ * The worker login's connection: every statement runs as `facetdb_worker` on PGlite's one session,
+ * each connection answering the pooler probe from a session of its own, as on a server.
+ */
+const asWorker: SqlConnect = () =>
+  ownSession(
+    {
+      query: async (text, params) => {
+        await world.client.query("set role facetdb_worker");
+        try {
+          return await world.client.query(text, params);
+        } finally {
+          await world.client.query("reset role");
+        }
+      },
+      transaction: (work) => world.client.transaction(work),
+      pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
+      close: () => Promise.resolve(),
+    },
+    session(),
+  );
 
 const worker = createPostgresEngine({ connect: asWorker, pgHost: undefined });
 

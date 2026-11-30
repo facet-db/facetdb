@@ -4,11 +4,13 @@ import { facetdb, noul, type ProjectConfig } from "../../config/index.ts";
 import { runInProcess } from "../program.ts";
 import {
   createPgliteWorld,
+  ownSession,
   type PgliteWorld,
   pollingEngines,
   resetPgliteWorld,
   type SqlConnect,
   SteppedClock,
+  sessionNumbers,
   storeScript,
   storeStepStatements,
   WORKER_ROLE,
@@ -279,19 +281,25 @@ describe('facetdb uninstall with connector: "polling"', () => {
 
 describe('facetdb doctor with connector: "polling"', () => {
   /** The worker login's connection: every statement as the worker, on the same engine. */
-  const asWorker: SqlConnect = () => ({
-    query: async (text, params) => {
-      await world.client.query(`set role ${WORKER_ROLE}`);
-      try {
-        return await world.client.query(text, params);
-      } finally {
-        await world.client.query("reset role");
-      }
-    },
-    transaction: (work) => world.client.transaction(work),
-    pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
-    close: () => Promise.resolve(),
-  });
+  // Each connection answers the pooler probe from a server session of its own.
+  const session = sessionNumbers();
+  const asWorker: SqlConnect = () =>
+    ownSession(
+      {
+        query: async (text, params) => {
+          await world.client.query(`set role ${WORKER_ROLE}`);
+          try {
+            return await world.client.query(text, params);
+          } finally {
+            await world.client.query("reset role");
+          }
+        },
+        transaction: (work) => world.client.transaction(work),
+        pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
+        close: () => Promise.resolve(),
+      },
+      session(),
+    );
 
   it("says the source polls every 10 seconds with no trigger, and checks the store in its own group", async () => {
     expect((await run(["migrate", "--yes", "--admin-url", ADMIN_URL])).code).toBe(0);

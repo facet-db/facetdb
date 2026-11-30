@@ -16,9 +16,11 @@ import {
   createPgliteWorld,
   createStore,
   freshPglite,
+  ownSession,
   type PgliteWorld,
   type SqlConnect,
   SteppedClock,
+  sessionNumbers,
 } from "../testing.ts";
 import { COMMANDS } from "./index.ts";
 
@@ -513,12 +515,18 @@ describe("a MySQL user reaches a config and a green doctor from the prompts alon
 
   /** The store's Postgres on PGlite, each connection one the caller may close. */
   function storeConnect(): SqlConnect {
-    return () => ({
-      query: (text, params) => world.client.query(text, params),
-      transaction: (work) => world.client.transaction(work),
-      pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
-      close: () => Promise.resolve(),
-    });
+    // Each connection answers the pooler probe from a server session of its own.
+    const session = sessionNumbers();
+    return () =>
+      ownSession(
+        {
+          query: (text, params) => world.client.query(text, params),
+          transaction: (work) => world.client.transaction(work),
+          pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
+          close: () => Promise.resolve(),
+        },
+        session(),
+      );
   }
 
   it("answers three prompts, sets the two variables the steps name, and doctor passes", async () => {

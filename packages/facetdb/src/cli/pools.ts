@@ -8,7 +8,11 @@ import type { SqlClient, SqlConnect } from "@facetdb/postgres";
  * 15 connections per user and database, and two pools of ten plus LISTEN would pass it). Since the
  * engine opens its connectors with the driver it was built with, the sharing lives here, below
  * every engine, instead of in the worker. A pool closes when the last holder lets go; a connection
- * asked for without a size, with no pool open for its URL, is its own.
+ * asked for without a size, with no pool open for its URL, is its own. So is one asked for with
+ * `lend: false` (doctor's pooler probe): with no pool open for its URL it opens its own and lends
+ * it to no one, so the probe's two connections open at once are two clients with a server session
+ * each, never one pool read as one session; with one open (the worker's), it borrows it, as before,
+ * and the worker skips that check (dashboard-door.ts).
  */
 
 type Shared = { readonly client: SqlClient; holders: number };
@@ -41,7 +45,7 @@ export function sharePools(connect: SqlConnect): SqlConnect {
     if (open !== undefined) {
       return borrow(url, open);
     }
-    if (options?.max === undefined) {
+    if (options?.max === undefined || options.lend === false) {
       return connect(url, options);
     }
     const shared: Shared = { client: connect(url, options), holders: 0 };

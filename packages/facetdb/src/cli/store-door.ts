@@ -33,6 +33,7 @@ import {
   storePurgeStatements,
   storeScript,
   storeVersion,
+  transactionPooler,
 } from "@facetdb/postgres";
 import type { SourceConfig } from "../config/index.ts";
 import { databaseChanged, isPostgresUrl, schemeOf } from "./engines.ts";
@@ -777,66 +778,13 @@ export async function storeCheck(
   }
 }
 
-/** A statement with a parameter, so the driver prepares it under a name, as it does the worker's. */
-const POOLER_PROBE = "select pg_backend_pid() as pid, $1::int as run";
-
-/** The server's error code, read off the driver's error (a boundary). */
-function sqlState(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-  return typeof error.code === "string" ? error.code : undefined;
-}
-
-/**
- * Supabase serves transaction mode on port 6543: Supavisor on its pooler hosts
- * (`*.pooler.supabase.com`, session mode on 5432) and the dedicated PgBouncer beside the database
- * (`db.<project ref>.supabase.co`, the database itself on 5432).
- */
-function supabaseTransactionPort(url: string): boolean {
-  try {
-    const { port, hostname } = new URL(url);
-    return (
-      port === "6543" &&
-      (hostname.endsWith(".pooler.supabase.com") || /^db\.[^.]+\.supabase\.co$/.test(hostname))
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Why the store's connection cannot keep the worker's prepared statements, or undefined when it
- * can: one prepared statement run twice on one client connection (`max: 1`) either finds itself
- * gone (SQLSTATE 26000) or runs in two server sessions behind a transaction pooler.
- */
-async function transactionPooler(connect: SqlConnect, url: string): Promise<string | undefined> {
-  if (supabaseTransactionPort(url)) {
-    return "port 6543 of a Supabase host is its transaction-mode pooler";
-  }
-  const client = connect(url, { max: 1, connectTimeoutSeconds: DOCTOR_CONNECT_TIMEOUT_S });
-  try {
-    const first = await client.query(POOLER_PROBE, [1]);
-    const second = await client.query(POOLER_PROBE, [2]);
-    return first[0]?.["pid"] === second[0]?.["pid"]
-      ? undefined
-      : "one prepared statement ran in two server sessions on one connection";
-  } catch (error) {
-    if (sqlState(error) === "26000") {
-      return "a prepared statement was gone on its second run (SQLSTATE 26000, prepared statement does not exist)";
-    }
-    throw error;
-  } finally {
-    await client.close();
-  }
-}
-
 const STORE_POOLER_FIX =
   "use the session pooler (port 5432) or a direct connection in DATABASE_URL; the worker prepares each statement once per connection";
 
 /**
- * The store's connection keeps a prepared statement from one run to the next, as the engine's
- * pooler check proves a source's: the store's pool is the worker's busiest.
+ * The store's connection keeps a prepared statement from one run to the next, by the engine's own
+ * probe (`transactionPooler`), as its pooler check proves a source's: the store's pool is the
+ * worker's busiest.
  */
 export async function storePoolerCheck(connect: SqlConnect, url: string): Promise<DoctorCheck> {
   const where = `the store on ${databaseLabel(url)}`;

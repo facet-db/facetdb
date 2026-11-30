@@ -43,10 +43,12 @@ export {
 export {
   createPgliteWorld,
   freshPglite,
+  ownSession,
   type PgliteWorld,
   pollingInstallSql,
   resetPglite,
   resetPgliteWorld,
+  sessionNumbers,
   TEST_SECRET,
 } from "@facetdb/postgres/testing";
 

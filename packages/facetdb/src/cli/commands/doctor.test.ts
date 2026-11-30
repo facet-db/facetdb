@@ -15,11 +15,13 @@ import {
   createPgliteWorld,
   createStore,
   freshPglite,
+  ownSession,
   type PgliteWorld,
   postgresEngines,
   readingDatabaseUrl,
   type SqlConnect,
   SteppedClock,
+  sessionNumbers,
   WORKER_ROLE,
 } from "../testing.ts";
 import { COMMANDS } from "./index.ts";
@@ -107,39 +109,44 @@ afterEach(async () => {
 
 /** The connection a worker login would get: the same engine, with its privileges for the session. */
 function asWorker(role: string | null = WORKER_ROLE): SqlConnect {
+  const session = sessionNumbers();
   return () => {
     let entered: Promise<unknown> | undefined;
     const enter = () => {
       entered ??= role === null ? Promise.resolve() : world.client.query(`set role ${role}`);
       return entered;
     };
-    return {
-      query: async (text, params) => {
-        await enter();
-        // The test wraps everything in one transaction; a savepoint lets a failed query leave the
-        // connection usable, as it is on a real one.
-        await world.client.query("savepoint doctor_query");
-        try {
-          const rows = await world.client.query(text, params);
-          await world.client.query("release savepoint doctor_query");
-          return rows;
-        } catch (error) {
-          await world.client.query("rollback to savepoint doctor_query");
-          throw error;
-        }
+    // Each connection answers the pooler probe from a server session of its own.
+    return ownSession(
+      {
+        query: async (text, params) => {
+          await enter();
+          // The test wraps everything in one transaction; a savepoint lets a failed query leave the
+          // connection usable, as it is on a real one.
+          await world.client.query("savepoint doctor_query");
+          try {
+            const rows = await world.client.query(text, params);
+            await world.client.query("release savepoint doctor_query");
+            return rows;
+          } catch (error) {
+            await world.client.query("rollback to savepoint doctor_query");
+            throw error;
+          }
+        },
+        transaction: async (work) => {
+          await enter();
+          return world.client.transaction(work);
+        },
+        pipeline: async (text, paramSets) => {
+          await enter();
+          return world.client.pipeline(text, paramSets);
+        },
+        close: async () => {
+          await world.client.query("reset role");
+        },
       },
-      transaction: async (work) => {
-        await enter();
-        return world.client.transaction(work);
-      },
-      pipeline: async (text, paramSets) => {
-        await enter();
-        return world.client.pipeline(text, paramSets);
-      },
-      close: async () => {
-        await world.client.query("reset role");
-      },
-    };
+      session(),
+    );
   };
 }
 
@@ -939,7 +946,7 @@ describe("facetdb doctor, a transaction-mode pooler", () => {
    * The connection of `asWorker`, behind a pretend pooler: the doctor's prepared statement is
    * `dropped` on its second run (a server connection that never parsed it: SQLSTATE 26000), or
    * `moved` to another server session (the driver prepared it again there). It records the pool
-   * size each probe asked for.
+   * size each connection of a probe asked for (two connections a probe).
    */
   function pooled(behaviour: "dropped" | "moved" | "session"): {
     readonly connect: SqlConnect;
@@ -986,11 +993,12 @@ describe("facetdb doctor, a transaction-mode pooler", () => {
     const probe = pooled("session");
     const result = await doctor([], { connect: probe.connect });
     expect(result.code, result.stdout + result.stderr).toBe(0);
-    // The source and the store share DATABASE_URL here: one connection, checked once.
+    // The source and the store share DATABASE_URL here: one connection string, checked once, by two
+    // connections of one each held at once.
     expect(lineFor(result.stdout, "pooler")).toBe(
       'ok    pooler: prepared statements stay on one server session on "listings" (a direct connection or a session pooler)',
     );
-    expect(probe.pools).toEqual([1]);
+    expect(probe.pools).toEqual([1, 1]);
   });
 
   it("fails when the statement is gone on its second run (SQLSTATE 26000), and says what to use", async () => {
@@ -1035,8 +1043,8 @@ describe("facetdb doctor, a transaction-mode pooler", () => {
         `"listings" on ${host}:6543/postgres: ${POOLER_DETAIL}: port 6543 of a Supabase host is its transaction-mode pooler`,
       );
       expect(line).not.toContain("s3cret-worker-password");
-      // DATABASE_URL (the store) is another connection: it was probed, and passed.
-      expect(probe.pools).toEqual([1]);
+      // DATABASE_URL (the store) is another connection string: it was probed, and passed.
+      expect(probe.pools).toEqual([1, 1]);
       expect(line).not.toContain("the store on");
     },
   );
@@ -1051,8 +1059,8 @@ describe("facetdb doctor, a transaction-mode pooler", () => {
       connect: probe.connect,
     });
     expect(lineFor(result.stdout, "pooler")).toMatch(/^ok/);
-    // The source's database and the store's are two connections, each probed once.
-    expect(probe.pools).toEqual([1, 1]);
+    // The source's database and the store's are two connection strings, each probed once.
+    expect(probe.pools).toEqual([1, 1, 1, 1]);
   });
 });
 

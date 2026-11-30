@@ -14,9 +14,11 @@ import { createPostgresEngine } from "../engine/index.ts";
 import type { SqlConnect } from "../sql/index.ts";
 import {
   createPgliteWorld,
+  ownSession,
   type PgliteWorld,
   pollingInstallSql,
   resetPgliteWorld,
+  sessionNumbers,
 } from "../testing/index.ts";
 import { postgresDialect } from "./index.ts";
 
@@ -68,21 +70,29 @@ const admin = pollingEngine(postgresDialect, (url, options) => world.connect(url
   warn: (message) => warnings.push(message),
 });
 
-/** The worker login's connection: every statement runs as `role` on the same engine. */
+/**
+ * The worker login's connection: every statement runs as `role` on the same engine, each
+ * connection answering the pooler probe from a session of its own, as on a server.
+ */
 function as(role: string): SqlConnect {
-  return () => ({
-    query: async (text, params) => {
-      await world.client.query(`set role ${role}`);
-      try {
-        return await world.client.query(text, params);
-      } finally {
-        await world.client.query("reset role");
-      }
-    },
-    transaction: (work) => world.client.transaction(work),
-    pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
-    close: () => Promise.resolve(),
-  });
+  const session = sessionNumbers();
+  return () =>
+    ownSession(
+      {
+        query: async (text, params) => {
+          await world.client.query(`set role ${role}`);
+          try {
+            return await world.client.query(text, params);
+          } finally {
+            await world.client.query("reset role");
+          }
+        },
+        transaction: (work) => world.client.transaction(work),
+        pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
+        close: () => Promise.resolve(),
+      },
+      session(),
+    );
 }
 
 const worker = pollingEngine(postgresDialect, as("facetdb_worker"), {

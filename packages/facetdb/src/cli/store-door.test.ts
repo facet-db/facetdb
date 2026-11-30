@@ -1,3 +1,4 @@
+import { type FakePooler, fakePooler } from "@facetdb/sql-polling/testing";
 import { describe, expect, it } from "vitest";
 import { facetdb, noul, type SourceConfig } from "../config/index.ts";
 import { CliError } from "./program.ts";
@@ -7,6 +8,7 @@ import {
   runStoreMigration,
   sameDatabase,
   showStoreMigration,
+  storePoolerCheck,
   storeSecretWarning,
   storeSharedFor,
   storeUrlProblem,
@@ -240,5 +242,47 @@ describe("runStoreMigration", () => {
     // The step pinned the install's lock timeout right after the store's lock, as printed.
     expect(store.sent.slice(0, 2)).toEqual(storeStepStatements().slice(0, 2));
     expect(store.sent[1]).toBe("set local lock_timeout = '10s'");
+  });
+});
+
+describe("the store's pooler check: the engine's one probe, in the store's words", () => {
+  /** The pooler model's client as the store's driver type: the probe never pipelines. */
+  function through(pooler: FakePooler): SqlConnect {
+    return (url, options) => ({
+      ...pooler.connect(url, options),
+      pipeline: () => Promise.reject(new Error("the pooler probe never pipelines")),
+    });
+  }
+  const STORE = "postgres://owner:s3cret-owner@db.example.com:5432/app?sslmode=require";
+
+  it("fails an idle transaction pool, naming the store, the session shared and the fix, with no secret", async () => {
+    const pooler = fakePooler({ kind: "transaction", sessions: 4, order: "newest" });
+    const check = await storePoolerCheck(through(pooler), STORE);
+    expect(check).toEqual({
+      name: "pooler",
+      status: "fail",
+      detail:
+        "the store on db.example.com:5432/app: the database is behind a transaction-mode pooler (Supabase port 6543, PgBouncer transaction mode): two connections open at once were answered by one server session",
+      fix: "use the session pooler (port 5432) or a direct connection in DATABASE_URL; the worker prepares each statement once per connection",
+    });
+    expect(JSON.stringify(check)).not.toContain("s3cret-owner");
+    expect(pooler.connections).toEqual({ opened: 2, open: 0, mostOpen: 2 });
+    expect(pooler.asked).toEqual([
+      { max: 1, lend: false, connectTimeoutSeconds: 10 },
+      { max: 1, lend: false, connectTimeoutSeconds: 10 },
+    ]);
+  });
+
+  it("passes a direct connection and a session pooler in the words it had", async () => {
+    for (const model of [{ kind: "direct" }, { kind: "session", sessions: 3 }] as const) {
+      const pooler = fakePooler(model);
+      expect(await storePoolerCheck(through(pooler), STORE)).toEqual({
+        name: "pooler",
+        status: "ok",
+        detail:
+          "prepared statements stay on one server session on the store (a direct connection or a session pooler)",
+      });
+      expect(pooler.connections.open).toBe(0);
+    }
   });
 });

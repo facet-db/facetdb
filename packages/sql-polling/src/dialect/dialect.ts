@@ -33,8 +33,15 @@ export type PollingClient = {
   close(): Promise<void>;
 };
 
-/** Opens a client for a connection string; `max` is the most connections its pool keeps open. */
-export type PollingConnect = (url: string, options?: { readonly max?: number }) => PollingClient;
+/**
+ * Opens a client for a connection string; `max` is the most connections its pool keeps open, and
+ * `lend: false` keeps that pool from being lent to another connection to the URL where the
+ * composition root shares pools by URL (doctor's pooler probe, which holds two at once).
+ */
+export type PollingConnect = (
+  url: string,
+  options?: { readonly max?: number; readonly lend?: boolean },
+) => PollingClient;
 
 /** A table as the dialect quotes it: its schema (the dialect's default when the config names none) and its name. */
 export type TableRef = { readonly schema: string; readonly name: string };
@@ -177,10 +184,14 @@ export type LoginRule = {
 
 /**
  * How doctor finds a transaction-mode pooler in front of a database whose driver prepares
- * statements: the probe runs twice on one connection and must answer from one session (`pid`).
+ * statements (`probePooler`, engine/pooler.ts): the probe runs on two connections held open at
+ * once, and each must answer from a session of its own that never changes (`pid`).
  */
 export type PoolerRule = {
-  /** One statement with one bind parameter, answering the server session as the column `pid`. */
+  /**
+   * One statement with one bind parameter, answering the server session as the column `pid`: a
+   * value no two sessions open at once share, so two connections answered alike share a session.
+   */
   readonly probe: string;
   /** The server's code for "prepared statement does not exist", read off the driver's error. */
   readonly goneState: string;

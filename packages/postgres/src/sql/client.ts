@@ -39,6 +39,13 @@ export type SqlClient = {
 export type SqlConnectOptions = {
   readonly max?: number;
   readonly connectTimeoutSeconds?: number;
+  /**
+   * `false`: the pool stays its opener's, never lent to another connection to the same URL by a
+   * composition root that shares pools (cli/pools.ts); it still borrows a pool already open there.
+   * Doctor's pooler probe holds two connections at once, and two that shared one pool would read as
+   * one server session answering both. The driver itself ignores it.
+   */
+  readonly lend?: boolean;
 };
 
 /**

@@ -6,7 +6,9 @@ import {
   type EngineTarget,
   HEARTBEAT_LOSS_MS,
 } from "@facetdb/core";
+import { probePooler } from "@facetdb/sql-polling/pooler";
 import { installOwnedColumns, triggerName, WORKER_ROLE } from "../install/index.ts";
+import { POSTGRES_POOLER } from "../polling/index.ts";
 import { SIDE_TABLE_SCHEMA, sideTableName } from "../scan/index.ts";
 import type { SqlConnect, SqlQuery } from "../sql/index.ts";
 import { databaseLabel, plainMessage, subjectOf, urlProblem } from "./urls.ts";
@@ -36,7 +38,7 @@ export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: 
   {
     name: "pooler",
     looksAt:
-      "runs one prepared statement twice on each connection the worker opens, to find a transaction-mode pooler",
+      "holds two connections open at once and runs a prepared statement on each, to find a transaction-mode pooler",
   },
   {
     name: "capture",
@@ -262,9 +264,6 @@ async function databaseCheck(
   }
 }
 
-/** A statement with a parameter, so the driver prepares it under a name, as it does the worker's. */
-const POOLER_PROBE = "select pg_backend_pid() as pid, $1::int as run";
-
 /** The server's error code, read off the driver's error (a boundary). */
 function sqlState(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null || !("code" in error)) {
@@ -274,46 +273,22 @@ function sqlState(error: unknown): string | undefined {
 }
 
 /**
- * Supabase serves transaction mode on port 6543: Supavisor on its pooler hosts
- * (`*.pooler.supabase.com`, session mode on 5432) and the dedicated PgBouncer beside the database
- * (`db.<project ref>.supabase.co`, the database itself on 5432).
+ * Why a Postgres connection string cannot keep the worker's prepared statements, or undefined when
+ * it can: Supabase's port 6543 by name, else the one probe of every pooler check (`probePooler`):
+ * two client connections of one connection each (`max: 1`), held open at once and kept out of any
+ * shared pool (`lend: false`), each opening within `seconds`. The trigger engine's check and the
+ * CLI's store door both ask this.
  */
-function supabaseTransactionPort(url: string): boolean {
-  try {
-    const { port, hostname } = new URL(url);
-    return (
-      port === "6543" &&
-      (hostname.endsWith(".pooler.supabase.com") || /^db\.[^.]+\.supabase\.co$/.test(hostname))
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Why a connection cannot keep the worker's prepared statements, or undefined when it can: one
- * prepared statement run twice on one client connection (`max: 1`) either finds itself gone
- * (SQLSTATE 26000) or runs in two server sessions behind a transaction-mode pooler.
- */
-async function transactionPooler(connect: SqlConnect, url: string): Promise<string | undefined> {
-  if (supabaseTransactionPort(url)) {
-    return "port 6543 of a Supabase host is its transaction-mode pooler";
-  }
-  const client = connect(url, { max: 1 });
-  try {
-    const first = await client.query(POOLER_PROBE, [1]);
-    const second = await client.query(POOLER_PROBE, [2]);
-    return first[0]?.["pid"] === second[0]?.["pid"]
-      ? undefined
-      : "one prepared statement ran in two server sessions on one connection";
-  } catch (error) {
-    if (sqlState(error) === "26000") {
-      return "a prepared statement was gone on its second run (SQLSTATE 26000, prepared statement does not exist)";
-    }
-    throw error;
-  } finally {
-    await client.close();
-  }
+export function transactionPooler(
+  connect: SqlConnect,
+  url: string,
+  seconds: number = DOCTOR_CONNECT_TIMEOUT_S,
+): Promise<string | undefined> {
+  return probePooler(
+    POSTGRES_POOLER,
+    () => connect(url, { max: 1, lend: false, connectTimeoutSeconds: seconds }),
+    url,
+  );
 }
 
 const poolerFix = (subject: string) =>
@@ -328,7 +303,7 @@ async function poolerCheck(
   const where = `"${target.source}" on ${databaseLabel(url)}`;
   const fix = poolerFix(subjectOf(target));
   try {
-    const why = await transactionPooler(connect, url);
+    const why = await transactionPooler(connect, url, seconds);
     return why === undefined
       ? ok(
           "pooler",

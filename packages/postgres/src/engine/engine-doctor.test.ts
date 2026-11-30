@@ -10,7 +10,13 @@ import { EngineRefusal } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { SqlConnect } from "../sql/index.ts";
-import { createPgliteWorld, type PgliteWorld, resetPgliteWorld } from "../testing/index.ts";
+import {
+  createPgliteWorld,
+  ownSession,
+  type PgliteWorld,
+  resetPgliteWorld,
+  sessionNumbers,
+} from "../testing/index.ts";
 import { DOCTOR_CONNECT_TIMEOUT_S } from "./doctor.ts";
 import { createPostgresEngine } from "./engine.ts";
 
@@ -54,21 +60,29 @@ const admin = createPostgresEngine({
   pgHost: undefined,
 });
 
-/** The worker login's connection: every statement runs as `role` on the same engine. */
+/**
+ * The worker login's connection: every statement runs as `role` on the same engine, each
+ * connection answering the pooler probe from a session of its own, as on a server.
+ */
 function as(role: string): SqlConnect {
-  return () => ({
-    query: async (text, params) => {
-      await world.client.query(`set role ${role}`);
-      try {
-        return await world.client.query(text, params);
-      } finally {
-        await world.client.query("reset role");
-      }
-    },
-    transaction: (work) => world.client.transaction(work),
-    pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
-    close: () => Promise.resolve(),
-  });
+  const session = sessionNumbers();
+  return () =>
+    ownSession(
+      {
+        query: async (text, params) => {
+          await world.client.query(`set role ${role}`);
+          try {
+            return await world.client.query(text, params);
+          } finally {
+            await world.client.query("reset role");
+          }
+        },
+        transaction: (work) => world.client.transaction(work),
+        pipeline: (text, paramSets) => world.client.pipeline(text, paramSets),
+        close: () => Promise.resolve(),
+      },
+      session(),
+    );
 }
 
 const worker = createPostgresEngine({ connect: as("facetdb_worker"), pgHost: undefined });
@@ -142,7 +156,7 @@ describe("checks", () => {
       {
         name: "pooler",
         looksAt:
-          "runs one prepared statement twice on each connection the worker opens, to find a transaction-mode pooler",
+          "holds two connections open at once and runs a prepared statement on each, to find a transaction-mode pooler",
       },
       {
         name: "capture",
@@ -337,10 +351,12 @@ describe("doctor's connect timeout", () => {
     const checks = await recording.doctor(target(), WORKER_URL, shared);
     expect(checks.slice(0, 4)).toEqual([DATABASE_OK, POOLER_OK, CAPTURE_OK, INSTALL_OK]);
     expect(DOCTOR_CONNECT_TIMEOUT_S).toBe(10);
-    // The database, the pooler (one connection, kept for its two runs), the catalog, the heartbeat.
+    // The database, the pooler (two connections of one each, held at once and lent to no shared
+    // pool), the catalog, the heartbeat.
     expect(opened).toEqual([
       { connectTimeoutSeconds: 10 },
-      { max: 1, connectTimeoutSeconds: 10 },
+      { max: 1, lend: false, connectTimeoutSeconds: 10 },
+      { max: 1, lend: false, connectTimeoutSeconds: 10 },
       { connectTimeoutSeconds: 10 },
       { connectTimeoutSeconds: 10 },
     ]);
@@ -372,11 +388,12 @@ describe("doctor's connect timeout", () => {
       "open 1",
       "database",
       "open 2",
-      "pooler",
       "open 3",
+      "pooler",
+      "open 4",
       "capture",
       "install",
-      "open 4",
+      "open 5",
       "worker",
     ]);
     expect(checks.map((check) => check.name)).toEqual([
@@ -388,7 +405,8 @@ describe("doctor's connect timeout", () => {
     ]);
     expect(opened).toEqual([
       { connectTimeoutSeconds: 2.5 },
-      { max: 1, connectTimeoutSeconds: 2.5 },
+      { max: 1, lend: false, connectTimeoutSeconds: 2.5 },
+      { max: 1, lend: false, connectTimeoutSeconds: 2.5 },
       { connectTimeoutSeconds: 2.5 },
       { connectTimeoutSeconds: 2.5 },
     ]);

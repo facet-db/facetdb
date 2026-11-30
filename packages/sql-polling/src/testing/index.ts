@@ -14,6 +14,9 @@ export {
   PLAIN_MARKS,
   plainDialect,
 } from "./plain-dialect.ts";
+// A model of a direct connection, a session pooler and a transaction pooler, for the pooler probe
+// of every caller.
+export { type FakePooler, fakePooler, type PoolerModel } from "./pooler.ts";
 export {
   type RecordedStatement,
   type RecordingClient,

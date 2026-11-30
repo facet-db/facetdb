@@ -2,6 +2,7 @@ import type { Clock, DoctorCheck, EngineDeps, EngineTarget } from "@facetdb/core
 import type { PollingConnect, PollingQuery, PoolerRule, SqlDialect } from "../dialect/index.ts";
 import { labelOf, ownedColumnNames, readTable } from "../install/index.ts";
 import { hourlyScan, keyProblem, pollingWords, unreadColumn } from "./plans.ts";
+import { probePooler } from "./pooler.ts";
 import { databaseLabel, plainMessage, subjectOf, urlProblem } from "./urls.ts";
 
 /**
@@ -32,7 +33,7 @@ export function doctorChecksOf(
           {
             name: "pooler",
             looksAt:
-              "runs one prepared statement twice on each connection the worker opens, to find a transaction-mode pooler",
+              "holds two connections open at once and runs a prepared statement on each, to find a transaction-mode pooler",
           },
         ]),
     {
@@ -142,45 +143,6 @@ async function databaseCheck(
   }
 }
 
-/** The server's error code, read off the driver's error (a boundary). */
-function sqlState(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-  return typeof error.code === "string" ? error.code : undefined;
-}
-
-/**
- * Why a connection cannot keep the worker's prepared statements, or undefined when it can: one
- * prepared statement run twice on one client connection either finds itself gone or runs in two
- * server sessions behind a transaction-mode pooler.
- */
-async function transactionPooler(
-  pooler: PoolerRule,
-  connect: PollingConnect,
-  url: string,
-): Promise<string | undefined> {
-  const known = pooler.known(url);
-  if (known !== undefined) {
-    return known;
-  }
-  const client = connect(url, { max: 1 });
-  try {
-    const first = await client.query(pooler.probe, [1]);
-    const second = await client.query(pooler.probe, [2]);
-    return first[0]?.["pid"] === second[0]?.["pid"]
-      ? undefined
-      : "one prepared statement ran in two server sessions on one connection";
-  } catch (error) {
-    if (sqlState(error) === pooler.goneState) {
-      return `a prepared statement was gone on its second run (SQLSTATE ${pooler.goneState}, prepared statement does not exist)`;
-    }
-    throw error;
-  } finally {
-    await client.close();
-  }
-}
-
 async function poolerCheck(
   pooler: PoolerRule,
   connect: PollingConnect,
@@ -190,7 +152,9 @@ async function poolerCheck(
   const where = `"${target.source}" on ${databaseLabel(url)}`;
   const fix = `use the session pooler (port 5432) or a direct connection in ${subjectOf(target)}; the worker prepares each statement once per connection`;
   try {
-    const why = await transactionPooler(pooler, connect, url);
+    // The one probe of every pooler check: two connections of one each, held at once and kept out
+    // of a pool the composition root shares by URL.
+    const why = await probePooler(pooler, () => connect(url, { max: 1, lend: false }), url);
     return why === undefined
       ? ok(
           "pooler",

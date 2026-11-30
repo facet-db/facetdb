@@ -507,10 +507,13 @@ export const cockroachDialect: SqlDialect = {
   },
   login: LOGIN,
   ping: "select 1",
-  // A transaction-mode PgBouncer can stand in front of CockroachDB too, and the worker prepares
-  // its statements: the same probe, `pg_backend_pid()` being the session's own on CockroachDB.
+  // A transaction-mode PgBouncer can stand in front of CockroachDB too, and the worker prepares its
+  // statements: the same probe, answered by the session's id. Not `pg_backend_pid()`: on
+  // CockroachDB it is the node's number and 20 random bits of the session's cancel key, so two
+  // sessions open at once on one node share it about once in a million, and the probe compares two
+  // connections' sessions.
   pooler: {
-    probe: "select pg_backend_pid() as pid, $1::int as run",
+    probe: "select (select session_id from [show session_id]) as pid, $1::int as run",
     goneState: "26000",
     known: () => undefined,
   },
