@@ -218,6 +218,11 @@ const LOGIN: LoginRule = {
   secretText: `-- the worker login ${WORKER}: created by facetdb migrate with the password of the source's connection string, bound, never printed`,
   secret: (password) => ({ text: CREATE_LOGIN, params: [password] }),
   create: () => [`grant create session to ${worker}`],
+  // The password goes quoted where the placeholder stands, as the creation quotes it.
+  changePassword: (placeholder) => `alter user ${worker} identified by ${placeholder}`,
+  // ORA-01017 at connect, which the driver's connection turns into this refusal (oracle-connect.ts).
+  refusedPassword: (error) =>
+    error instanceof EngineRefusal && error.refusal.code === "database-login",
   grants: (ref, _select, update) => [
     // Oracle grants no column-level select: the worker reads the whole table.
     `grant select on ${table(ref)} to ${worker}`,

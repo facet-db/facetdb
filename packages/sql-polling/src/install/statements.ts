@@ -1,4 +1,10 @@
-import { OWNED_MARK, type PlanStatement, type QuestionSet, STATE_HASH_COLUMN } from "@facetdb/core";
+import {
+  OWNED_MARK,
+  type PlanStatement,
+  type QuestionSet,
+  STATE_HASH_COLUMN,
+  type StatementPurpose,
+} from "@facetdb/core";
 import type { LoginRule, SqlDialect, TableRef } from "../dialect/index.ts";
 import { ownedColumns, projectMark } from "./columns.ts";
 
@@ -14,6 +20,28 @@ export type Statement = Omit<PlanStatement, "database">;
 const of =
   (purpose: Statement["purpose"]) =>
   (text: string): Statement => ({ purpose, text });
+
+/**
+ * A statement of a polling plan by its purpose, in plain words, for a run that stops at it:
+ * install, prune and uninstall alike, so no word says which way the statement went. Polling plans
+ * tag only these five; any other purpose is another engine's.
+ */
+export function purposeWords(purpose: StatementPurpose): string {
+  switch (purpose) {
+    case "settings":
+      return "the statement that sets up the run";
+    case "columns":
+      return "the statement that changes FacetDB's columns";
+    case "marker":
+      return "the statement that changes the table's project mark";
+    case "login":
+      return "the statement that creates the worker login";
+    case "grants":
+      return "the statement that changes the worker login's rights";
+    default:
+      return `a statement of the plan (${purpose})`;
+  }
+}
 
 /**
  * What a plan with statements starts with: the dialect's settings (Postgres's lock timeout, as the

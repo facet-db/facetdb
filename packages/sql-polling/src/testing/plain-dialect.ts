@@ -91,6 +91,13 @@ const login: LoginRule = {
     params: [password],
   }),
   create: () => [`grant connect to ${quoteIdent(WORKER)}`],
+  changePassword: (placeholder) => `alter user ${quoteIdent(WORKER)} password ${placeholder}`,
+  // An imagined database: its driver's refusal of a password is an error coded `refused-password`.
+  refusedPassword: (error) =>
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "refused-password",
   grants: (ref, _select, update) => [
     // Whole-table reads: this database has no column-level select.
     `grant select on ${table(ref)} to ${quoteIdent(WORKER)}`,

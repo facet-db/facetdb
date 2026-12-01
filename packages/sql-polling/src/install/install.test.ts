@@ -244,6 +244,10 @@ describe("the column a polled table is read by, as lastChanged says", () => {
   });
 });
 
+/** The install plan's note for a worker login it did not find. */
+const LOGIN_CREATED =
+  "the worker login facetdb_worker does not exist yet: the install creates it with the password in TICKETS_URL";
+
 describe("the polling install with lastChanged", () => {
   it("a named column: the note says the poll compares it and the application must set it; no warning", async () => {
     const { engine, deps } = engineOn(world({ columns: APP }));
@@ -252,6 +256,7 @@ describe("the polling install with lastChanged", () => {
     );
     expect(plan.notes).toEqual([
       "FacetDB polls main.tickets every 10 seconds by changed_on, the column lastChanged names: the application must set changed_on on every insert and every update, or a change it makes is never noticed",
+      LOGIN_CREATED,
     ]);
   });
 
@@ -262,6 +267,7 @@ describe("the polling install with lastChanged", () => {
     );
     expect(plan.notes).toEqual([
       "FacetDB reads main.tickets whole every hour, as lastChanged: false says, so a change is noticed within the hour; name in lastChanged a column holding a time, NOT NULL, that the application sets on every insert and every update, and FacetDB polls it every 10 seconds",
+      LOGIN_CREATED,
     ]);
   });
 

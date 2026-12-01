@@ -182,6 +182,7 @@ describe("the polling engine's plans", () => {
     // The column found is the application's to keep current: said once, at migrate.
     expect(plan.notes).toEqual([
       "FacetDB polls main.tickets every 10 seconds by updated_at: the application must set updated_at on every insert and every update, or a change it makes is never noticed",
+      "the worker login facetdb_worker does not exist yet: the install creates it with the password in TICKETS_URL",
     ]);
     const login = plan.statements.filter((statement) => statement.purpose === "login");
     expect(login).toEqual([
@@ -314,9 +315,10 @@ describe("the polling engine's run", () => {
       text: `create user "facetdb_worker" password :1`,
       params: [PASSWORD],
     });
+    // The statement's purpose in plain words, then the driver's cut to their fixed words.
     expect(ran.stopped).toEqual({
       at: failAt,
-      error: "permission denied (the password *** was refused)",
+      error: "the statement that creates the worker login failed: permission denied […]",
     });
     // No transactional DDL: what ran before the stop stays, and a fresh plan made after the stop
     // (from the table as it is then: those columns present) completes it.
@@ -348,7 +350,10 @@ describe("the polling engine's run", () => {
       text: 'lock table "main"."tickets"',
     });
     const ran = await engine.run(target(), plan, ADMIN, { ...deps, workerPassword: PASSWORD });
-    expect(ran.stopped).toEqual({ at: 0, error: "canceling statement due to lock timeout" });
+    expect(ran.stopped).toEqual({
+      at: 0,
+      error: "the statement that sets up the run failed: canceling statement due to lock timeout",
+    });
     expect(plan.statements[ran.stopped?.at ?? -1]?.purpose).toBe("settings");
     expect(ran.ran).toEqual([]);
     expect(client.transactions).toEqual({ committed: 0, rolledBack: 1 });

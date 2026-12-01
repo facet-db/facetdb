@@ -15,11 +15,15 @@ import { DOCTOR_STEP_MS, withinStep } from "./doctor.ts";
  *    `capture` where the doctor has it (the jobs table and the trigger, which were the
  *    install check's before, so a reading still waits on them as it did);
  *  - the right to write them: `grants` (MySQL, MariaDB, SQL Server: the privilege views for FacetDB's
- *    columns), `login` (MongoDB: the rights the login holds on the collection) and `file` (SQLite:
- *    the file and its directory are writable, and the file has no other login).
- * PostgreSQL, CockroachDB, Oracle and libSQL have no check of the worker login's rights on the new
- * columns (a libSQL token that is accepted may still be read-only), so their doctor cannot tell and
- * the source waits for migrate and a restart, as before.
+ *    columns; CockroachDB: the worker login's select and update on the whole table, as the
+ *    node's `has_table_privilege` answers it, since it grants no column alone), `login` (MongoDB:
+ *    the rights the login holds on the collection) and `file` (SQLite: the file and its directory
+ *    are writable, and the file has no other login).
+ * PostgreSQL (trigger and polling), Oracle and libSQL have no check of the worker login's rights on
+ * the new columns (a libSQL token that is accepted may still be read-only), so their doctor cannot
+ * tell and the source waits for migrate and a restart, as before. A rights check the doctor skipped
+ * (no table to ask of) read nothing: it fails the reading, and its "not checked" words are left out
+ * of what the reading says is missing when another check says why.
  */
 const COLUMN_CHECKS: readonly string[] = ["capture", "install", "marks"];
 const RIGHTS_CHECKS: readonly string[] = ["grants", "login", "file"];
@@ -52,7 +56,10 @@ export function installVerdict(
   const rightsRead = rights.length > 0;
   const failed = [...columns, ...rights].filter((check) => !passed(check));
   if (failed.length > 0) {
-    return { kind: "missing", missing: failed.map((check) => check.detail).join("; "), rightsRead };
+    // A skipped check says only that it was not checked: the failure that skipped it says why.
+    const said = failed.filter((check) => check.status !== "skip");
+    const missing = (said.length > 0 ? said : failed).map((check) => check.detail).join("; ");
+    return { kind: "missing", missing, rightsRead };
   }
   return { kind: "holds", rightsRead };
 }

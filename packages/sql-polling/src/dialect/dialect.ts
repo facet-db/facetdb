@@ -159,14 +159,38 @@ export type LoginRule = {
   secret(password: string): SecretStatement;
   /** The statements that create the login once the secret statement ran. */
   create(): readonly string[];
+  /**
+   * The admin's statement that gives the existing login a new password, with `placeholder` written
+   * bare where the quoted password goes (`<the password in LISTINGS_URL>`), never a password, so
+   * the statement pasted as printed is a syntax error: what the install plan's note shows for a
+   * login it found, which keeps its password, and doctor's fix when the server refuses the
+   * worker's. The login's name is quoted as `create` quotes it.
+   */
+  changePassword(placeholder: string): string;
+  /**
+   * Whether a driver's error at connect says the server refused the login's password (Postgres's
+   * and CockroachDB's SQLSTATE 28P01, Oracle's ORA-01017), read off the raw error before its words
+   * are cut: doctor then names `changePassword` as the fix.
+   */
+  refusedPassword(error: unknown): boolean;
   /** The worker's rights: read `select`, write `update`, on `table`, and what else it needs there. */
   grants(table: TableRef, select: readonly string[], update: readonly string[]): readonly string[];
   /**
-   * The install plan's note where `grants` reaches wider than the columns it was given, because the
-   * database grants a table whole (CockroachDB has no column-level grants), naming the table as the
-   * words show it (`public.listings`). Absent where the grants name the columns.
+   * Where `grants` reaches wider than the columns it was given, because the database grants a table
+   * whole (CockroachDB has no column-level grants). Absent where the grants name the columns ("the
+   * least permission that works", said when the least is the whole table). Doctor reads `rights` on
+   * a `grants` line of its own.
    */
-  grantsNote?(table: string): string;
+  readonly wholeTable?: {
+    /** The install plan's note, naming the table as the words show it (`public.listings`). */
+    note(table: string): string;
+    /**
+     * A query run as the connection's own login (the worker's, in doctor), the table's schema
+     * bound first and its name second, answering whether that login may select from the table
+     * (`can_select`) and update it (`can_update`), as the database itself decides it.
+     */
+    readonly rights: string;
+  };
   /**
    * Whether `grants` also gives the worker the use of the table's schema (Postgres's `usage`).
    * Uninstall leaves it, and says so: another FacetDB table in that schema may still need it.

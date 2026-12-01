@@ -103,6 +103,10 @@ const PRIMARY_KEY = `select a.attname::text as name
 
 const ROLE_EXISTS = "select 1 from pg_catalog.pg_roles where rolname = $1";
 
+/** Whether the connection's own login may select from and update the table: doctor's grants line. */
+const TABLE_RIGHTS = `select pg_catalog.has_table_privilege(${RELATION}::oid, 'SELECT') as can_select,
+       pg_catalog.has_table_privilege(${RELATION}::oid, 'UPDATE') as can_update`;
+
 const names = (rows: readonly PollingRow[]) => rows.map((row) => String(row["name"]));
 
 /** The catalog's facts of a table, read with whichever login the call has (the worker's in doctor). */
@@ -144,6 +148,17 @@ const worker = quoteIdent(WORKER);
  */
 const CREATE_LOGIN = `create user if not exists ${worker} with login password $1`;
 
+/** SQLSTATE `invalid_password`: the node refused the login's password. */
+const INVALID_PASSWORD = "28P01";
+
+/** The server's error code, read off the driver's error (a boundary). */
+function sqlState(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) {
+    return undefined;
+  }
+  return typeof error.code === "string" ? error.code : undefined;
+}
+
 const LOGIN: LoginRule = {
   name: WORKER,
   exists: async (query) => (await query(ROLE_EXISTS, [WORKER])).length > 0,
@@ -151,14 +166,20 @@ const LOGIN: LoginRule = {
   // Core's verifier, the Postgres install's too: CockroachDB stores a pre-hashed password as given.
   secret: (password) => ({ text: CREATE_LOGIN, params: [scramVerifier(password)] }),
   create: () => [],
+  changePassword: (placeholder) => `alter user ${worker} with password ${placeholder}`,
+  refusedPassword: (error) => sqlState(error) === INVALID_PASSWORD,
   // Table-level: `grant select (…)` does not parse on CockroachDB. The note below says so.
   grants: (ref) => [
     `grant usage on schema ${quoteIdent(ref.schema)} to ${worker}`,
     `grant select on table ${table(ref)} to ${worker}`,
     `grant update on table ${table(ref)} to ${worker}`,
   ],
-  grantsNote: (label) =>
-    `CockroachDB has no column-level grants, so the worker login ${WORKER} may read and update every column of ${label}, not only its key, the state fields and FacetDB's own columns (FacetDB reads and writes only those); keep a column the worker must never read in another table`,
+  wholeTable: {
+    note: (label) =>
+      `CockroachDB has no column-level grants, so the worker login ${WORKER} may read and update every column of ${label}, not only its key, the state fields and FacetDB's own columns (FacetDB reads and writes only those); keep a column the worker must never read in another table`,
+    // The login's own rights as the node decides them, its roles' included.
+    rights: TABLE_RIGHTS,
+  },
   schemaUsage: true,
   revoke: (ref) => [`revoke all on table ${table(ref)} from ${worker}`],
   // Nothing to take back column by column: the worker's read is the whole table's.

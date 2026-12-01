@@ -183,6 +183,20 @@ export const POSTGRES_POOLER: PoolerRule = {
 
 const worker = quoteIdent(WORKER_ROLE);
 
+/**
+ * Whether the server, or a pooler in front of it, refused the password: SQLSTATE `invalid_password`
+ * (28P01) read off the driver's error (a boundary), or a pooler's words that send another code, as
+ * the trigger engine's doctor reads them.
+ */
+function refusedPassword(error: unknown): boolean {
+  const code =
+    typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+  return (
+    code === "28P01" ||
+    (error instanceof Error && /password authentication failed/i.test(error.message))
+  );
+}
+
 const LOGIN: LoginRule = {
   name: WORKER_ROLE,
   exists: async (query) => (await query(ROLE_EXISTS, [WORKER_ROLE])).length > 0,
@@ -191,6 +205,10 @@ const LOGIN: LoginRule = {
   // A fresh SCRAM verifier, never the password: nothing the server logs can give it back.
   secret: (password) => ({ text: PASSWORD_STATEMENT, params: [scramVerifier(password)] }),
   create: () => [ROLE_BLOCK],
+  // The trigger engine's doctor's statement, its placeholder bare: pasted as printed it is a syntax
+  // error, never the public text set as the password.
+  changePassword: (placeholder) => `alter role ${worker} password ${placeholder}`,
+  refusedPassword,
   grants: (table, select, update) => {
     const target = quoteTable({ schema: table.schema, name: table.name });
     return [

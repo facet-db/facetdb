@@ -27,6 +27,7 @@ import {
   uninstallStatements,
   withHeader,
 } from "../install/index.ts";
+import { subjectOf } from "./urls.ts";
 
 /**
  * A polling source's install, uninstall and prune as the engine contract's plans, from the table as
@@ -52,7 +53,7 @@ export function anotherProject(table: string, owner: string): string {
 
 /** Making an install afresh with its answers kept, the end of `typeDrift`'s words. */
 const REINSTALL =
-  "run facetdb uninstall without --purge, which keeps the decision log; then facetdb migrate; then facetdb backfill --from-log, which writes the logged decisions back.";
+  "run facetdb uninstall without --purge, which keeps the decision log; then facetdb migrate; then facetdb backfill --from-log, which writes the logged decisions back";
 
 /**
  * FacetDB's columns that hold another type than the install makes, in the trigger install's words:
@@ -60,23 +61,44 @@ const REINSTALL =
  * question changed: they are a Postgres install made before 0.1.0 (`real`), which only a fresh
  * install brings to the type FacetDB writes, its decisions written back from the log the uninstall
  * keeps. When only a question's other columns differ, the question changed type. A column of
- * FacetDB's own belongs to no question: it is changed back, or the install made afresh.
+ * FacetDB's own belongs to no question: it is changed back, or the install made afresh. What is
+ * found and what to do apart, as doctor shows them; `typeDrift` joins them.
  */
-export function typeDrift(table: string, drifted: readonly DriftedColumn[]): string {
+export function typeDriftParts(
+  table: string,
+  drifted: readonly DriftedColumn[],
+): { readonly problem: string; readonly fix: string } {
   if (drifted.every(({ part }) => part === "number")) {
     const found = drifted.map(({ name, type }) => `${name} is ${type}`).join(", ");
-    return `${table}: ${found}; FacetDB now installs an answer's numbers as ${drifted[0]?.wanted} and never changes a column's type in place. These columns come from an install made before FacetDB 0.1.0: ${REINSTALL}`;
+    return {
+      problem: `${table}: ${found}; FacetDB now installs an answer's numbers as ${drifted[0]?.wanted} and never changes a column's type in place. These columns come from an install made before FacetDB 0.1.0`,
+      fix: REINSTALL,
+    };
   }
   if (drifted.every(({ part }) => part === "answer")) {
     const found = drifted
       .map(({ name, type, wanted }) => `${name} is ${type} and the question now needs ${wanted}`)
       .join("; ");
-    return `${table}: ${found}; a question's type cannot change in place. Remove the question (migrate --prune drops its columns), then add it back.`;
+    return {
+      problem: `${table}: ${found}; a question's type cannot change in place`,
+      fix: "remove the question (migrate --prune drops its columns), then add it back",
+    };
   }
   const found = drifted
     .map(({ name, type, wanted }) => `${name} is ${type} and FacetDB needs ${wanted}`)
     .join("; ");
-  return `${table}: ${found}; FacetDB never changes a column's type in place. Change it back, or ${REINSTALL}`;
+  return {
+    problem: `${table}: ${found}; FacetDB never changes a column's type in place`,
+    fix: `change it back, or ${REINSTALL}`,
+  };
+}
+
+/** `typeDriftParts` as migrate's refusal says it, in one message. */
+export function typeDrift(table: string, drifted: readonly DriftedColumn[]): string {
+  const { problem, fix } = typeDriftParts(table, drifted);
+  return drifted.every(({ part }) => part === "number")
+    ? `${problem}: ${fix}.`
+    : `${problem}. ${fix.charAt(0).toUpperCase()}${fix.slice(1)}.`;
 }
 
 /** A table FacetDB's trigger watches: a trigger install, which polling neither makes nor removes. */
@@ -184,6 +206,41 @@ export function lastChangedRefused(found: PollingTable): PlanResult | undefined 
   return refusal === undefined ? undefined : { ok: false, refusal };
 }
 
+/**
+ * Where the admin's statement puts the password: the variable that holds it, never a password.
+ * Written bare where the quoted password goes, so the statement pasted as printed is a syntax error
+ * on every dialect and never sets this public text as the worker's password.
+ */
+function passwordPlaceholder(target: Pick<EngineTarget, "urlVariable">): string {
+  return target.urlVariable === undefined
+    ? "<the worker password>"
+    : `<the password in ${target.urlVariable}>`;
+}
+
+/** How a found login gets the password the source's connection string holds: the admin's statement. */
+function changeWords(rule: LoginRule, target: EngineTarget): string {
+  return `if ${subjectOf(target)} has another one, run this as the admin with that password quoted in place of <…>: ${rule.changePassword(passwordPlaceholder(target))}`;
+}
+
+/**
+ * Doctor's fix when the server refuses the worker login's password, in the trigger engine's words:
+ * migrate never changes the password of a login it finds.
+ */
+export function refusedPasswordFix(rule: LoginRule, target: EngineTarget): string {
+  return `facetdb migrate keeps the password of a worker login it finds; ${changeWords(rule, target)}`;
+}
+
+/**
+ * Whether the install creates the worker login or found it, as the plan read it. A login made after
+ * the plan was read stops the run at the login's statement (`run`), so "creates" is never said of a
+ * login whose password the run left alone.
+ */
+function loginNote(rule: LoginRule, exists: boolean, target: EngineTarget): string {
+  return exists
+    ? `the worker login ${rule.name} exists already and keeps its password; ${changeWords(rule, target)}`
+    : `the worker login ${rule.name} does not exist yet: the install creates it with the password in ${subjectOf(target)}`;
+}
+
 /** Why the worker login stays after an uninstall, in the trigger engine's words for one login. */
 const LOGIN_KEPT = "uninstall never drops it: every project on the server may share it";
 
@@ -262,7 +319,8 @@ export function installPlan(
         : []),
       ...(kept === undefined ? [] : [kept]),
       ...(scan === undefined ? [] : [`${scan.detail}; ${scan.fix}`]),
-      ...(login?.rule.grantsNote === undefined ? [] : [login.rule.grantsNote(label)]),
+      ...(login === undefined ? [] : [loginNote(login.rule, login.exists, target)]),
+      ...(login?.rule.wholeTable === undefined ? [] : [login.rule.wholeTable.note(label)]),
     ],
   };
 }

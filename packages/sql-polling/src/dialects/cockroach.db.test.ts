@@ -391,6 +391,42 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     expect(await probabilitiesOf("listings", "kind", "1")).toBeNull();
   }
 
+  it("refuses the admin's statement a found login's note gives as a syntax error when pasted as printed, and with a quoted password in place of the placeholder it names the install's own login, the --insecure node refusing only the password", async () => {
+    // The login is this case's own: beforeAll and the case before it leave none, and the
+    // `finally` removes it, so the first install's case after it finds the node as before.
+    const users = () => root.query("select 1 from [show users] where username = 'facetdb_worker'");
+    expect(await users()).toHaveLength(0);
+    await createListings();
+    await root.query("create user facetdb_worker");
+    let quoted: string;
+    try {
+      const plan = planned(await engine.planInstall(target, adminUrl, deps));
+      const note = plan.notes.find((one) => one.startsWith("the worker login facetdb_worker"));
+      const lead = "in place of <…>: ";
+      const printed = note?.slice(note.indexOf(lead) + lead.length) ?? "";
+      expect(printed).toBe(
+        `alter user "facetdb_worker" with password <the password in LISTINGS_URL>`,
+      );
+      // As printed it cannot run: the placeholder is never set as the password.
+      await expect(root.query(printed)).rejects.toMatchObject({ code: "42601" });
+      // With a quoted password in its place it parses and finds the login: only the password is
+      // refused, as an --insecure node refuses every one (an unknown login would be 42704).
+      quoted = printed.replace("<the password in LISTINGS_URL>", "'a-long-random-password'");
+      await expect(root.query(quoted)).rejects.toMatchObject({
+        code: "28P01",
+        message: "setting or updating a password is not supported in insecure mode",
+      });
+    } finally {
+      await root.query("drop user if exists facetdb_worker");
+    }
+    // Gone, the node names the very login the statement quotes.
+    await expect(root.query(quoted)).rejects.toMatchObject({
+      code: "42704",
+      message: 'role/user "facetdb_worker" does not exist',
+    });
+    expect(await users()).toHaveLength(0);
+  });
+
   it("installs the listings fixture by the polling engine's plan: on the --insecure node the login's statement is refused for its password after the columns ran, and a fresh plan, once the login is made by hand, completes it", async () => {
     await createListings();
     const plan = planned(
@@ -398,12 +434,18 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     );
     expect(plan.transactional).toBe(false);
     expect(plan.statements.filter((statement) => statement.secret === true)).toHaveLength(1);
+    expect(plan.notes).toContain(
+      "the worker login facetdb_worker does not exist yet: the install creates it with the password in LISTINGS_URL",
+    );
     const stopped = await engine.run(target, plan, adminUrl, { ...deps, workerPassword: PASSWORD });
     const at = plan.statements.findIndex((statement) => statement.secret === true);
+    // The statement's purpose in plain words, then the node's.
     expect(stopped.stopped).toEqual({
       at,
-      error: "setting or updating a password is not supported in insecure mode",
+      error:
+        "the statement that creates the worker login failed: setting or updating a password is not supported in insecure mode",
     });
+    expect(JSON.stringify(stopped)).not.toContain(PASSWORD);
     // Each column's group committed with its mark: what stays is marked, the claim first; the
     // login does not stay.
     expect(stopped.ran).toEqual(plan.statements.slice(0, at));
@@ -425,6 +467,7 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     expect(fresh.statements.some((statement) => statement.purpose === "login")).toBe(false);
     expect(fresh.notes).toEqual([
       "FacetDB polls public.listings every 10 seconds by updated_at: the application must set updated_at on every insert and every update, or a change it makes is never noticed",
+      `the worker login facetdb_worker exists already and keeps its password; if LISTINGS_URL has another one, run this as the admin with that password quoted in place of <…>: alter user "facetdb_worker" with password <the password in LISTINGS_URL>`,
       "CockroachDB has no column-level grants, so the worker login facetdb_worker may read and update every column of public.listings, not only its key, the state fields and FacetDB's own columns (FacetDB reads and writes only those); keep a column the worker must never read in another table",
     ]);
     const ran = await engine.run(target, fresh, adminUrl, deps);
@@ -568,6 +611,26 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     return { connector, restarts };
   }
 
+  /**
+   * Resolves once a transaction waits on a lock of `table` in the scratch database, as the node's
+   * lock view (`crdb_internal.cluster_locks`) shows a waiter: a request not granted. Asked every
+   * 10 ms; a waiter that never shows within 10 seconds fails the case rather than hang it.
+   */
+  async function waiterOn(table: string): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const waiting = await root.query(
+        "select 1 from crdb_internal.cluster_locks where database_name = $1 and table_name = $2 and not granted",
+        [SCRATCH, table],
+      );
+      if (waiting.length > 0) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`no transaction waited on a lock of ${table} within 10 seconds`);
+  }
+
   /** The application's update of r1's state, in a transaction of its own. */
   function applicationUpdate(priority: "high" | "normal"): Promise<void> {
     return admin.transaction(async (query) => {
@@ -609,8 +672,9 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     let waiting: Promise<void> = Promise.resolve();
     const { connector, restarts } = racingConnector(async () => {
       waiting = applicationUpdate("normal");
-      // Long enough for the update to reach the row and queue behind the write's lock.
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      // Until the update has reached the row and waits behind the write's lock (the node's lock
+      // view, where a fixed 200 ms guessed it).
+      await waiterOn("listings");
     });
     const { rows } = await connector.read(["r1"]);
     const hash = rows[0]?.hash ?? "";
@@ -752,18 +816,49 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     expect(await yieldedWithin(iterator.next(), clock, 3)).toBe("quiet");
   });
 
-  it("passes doctor under the worker login: the login, the pooler, the install that polls every 10 seconds", async () => {
+  it("passes doctor under the worker login: the login, the pooler, the install that polls every 10 seconds, and the whole-table grants it says", async () => {
     await installListings();
     const checks = await engine.doctor(target, workerUrl, deps);
     expect(checks.map((check) => [check.name, check.status])).toEqual([
       ["database", "ok"],
       ["pooler", "ok"],
       ["install", "ok"],
+      ["grants", "ok"],
       ["worker", "skip"],
     ]);
     expect(checks[2]?.detail).toBe(
       "the answer columns and facetdb_state_hash are in place; FacetDB polls public.listings every 10 seconds by updated_at; no trigger",
     );
+    // True of the node: the worker holds select and update on the table, not on columns.
+    expect(await workerRights()).toEqual(["SELECT", "UPDATE"]);
+    expect(checks[3]?.detail).toBe(
+      "facetdb_worker may read and update every column of public.listings, as CockroachDB grants a table whole; FacetDB reads only the key, the state fields, the column it polls by and its own columns, and writes only its own",
+    );
+  });
+
+  it("fails doctor's grants line when an admin revoked the worker's UPDATE, as the node itself answers it, and the next migrate grants it again", async () => {
+    await installListings();
+    await admin.query("revoke update on table listings from facetdb_worker");
+    try {
+      expect(await workerRights()).toEqual(["SELECT"]);
+      const checks = await engine.doctor(target, workerUrl, deps);
+      expect(checks.find((check) => check.name === "install")?.status).toBe("ok");
+      expect(checks.find((check) => check.name === "grants")).toEqual({
+        name: "grants",
+        status: "fail",
+        detail:
+          "facetdb_worker may not update public.listings, so the worker cannot write its answers",
+        fix: "run facetdb migrate: it grants facetdb_worker its read and update of public.listings again",
+      });
+      // The fix it names: migrate's plan holds the grants every time, and puts the right back.
+      await migrate();
+      expect(await workerRights()).toEqual(["SELECT", "UPDATE"]);
+      const again = await engine.doctor(target, workerUrl, deps);
+      expect(again.find((check) => check.name === "grants")?.status).toBe("ok");
+    } finally {
+      // The right back whatever happened above; afterEach drops the table and its grants.
+      await admin.query("grant update on table listings to facetdb_worker");
+    }
   });
 
   it("warns of the hourly full scan on a table without a last-changed column: in the plan, in doctor and in the worker's log", async () => {
@@ -842,6 +937,7 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
       ["database", "ok"],
       ["pooler", "ok"],
       ["install", "ok"],
+      ["grants", "ok"],
       ["worker", "skip"],
     ]);
   });

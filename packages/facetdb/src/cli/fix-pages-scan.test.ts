@@ -186,7 +186,6 @@ const PASSED_ON: Readonly<Record<string, readonly [sites: number, why: string]>>
 
 /** Codes one engine group gives today that are placed by name in a shared area, and why. */
 const PLACED_BY_NAME: Readonly<Record<string, string>> = {
-  "doctor-grants": "every engine's one name for the check of the worker's rights",
   "table-busy": "Oracle's today; Postgres, MySQL and SQL Server add it later",
 };
 

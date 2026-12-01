@@ -48,6 +48,9 @@ const listings: QuestionSet = {
 const ADMIN = "postgres://admin@localhost/app";
 const WORKER_URL = "postgres://facetdb_worker:a-long-random-password@localhost/app";
 const PASSWORD = "a-long-random-password";
+/** The install plan's note for a worker login it did not find. */
+const LOGIN_CREATED =
+  "the worker login facetdb_worker does not exist yet: the install creates it with the password in LISTINGS_URL";
 const clock = new FakeClock(10_000_000);
 const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
 
@@ -247,6 +250,7 @@ describe("the polling engine's install on Postgres", () => {
     expect(plan.statements.filter((statement) => statement.secret === true)).toHaveLength(1);
     expect(plan.notes).toEqual([
       "FacetDB polls public.listings every 10 seconds by updated_at: the application must set updated_at on every insert and every update, or a change it makes is never noticed",
+      LOGIN_CREATED,
     ]);
   });
 
@@ -297,6 +301,19 @@ describe("the polling engine's install on Postgres", () => {
     expect(again.statements.some((statement) => statement.purpose === "login")).toBe(false);
     expect({ columns: await columns(), rights: await workerRights() }).toEqual(before);
     expect(await commentOf("facetdb_state_hash")).toBe("facetdb:proj_listings");
+    // The login found keeps its password; the note gives the admin's statement, its placeholder
+    // bare: pasted as printed it is a syntax error, never this text set as the password, and with a
+    // quoted password in its place it runs.
+    const lead = "in place of <…>: ";
+    const note = again.notes.find((one) => one.includes(lead)) ?? "";
+    expect(note).toBe(
+      `the worker login facetdb_worker exists already and keeps its password; if LISTINGS_URL has another one, run this as the admin with that password quoted in place of <…>: alter role "facetdb_worker" password <the password in LISTINGS_URL>`,
+    );
+    const printed = note.slice(note.indexOf(lead) + lead.length);
+    await expect(world.client.query(printed)).rejects.toMatchObject({ code: "42601" });
+    await world.client.query(
+      printed.replace("<the password in LISTINGS_URL>", "'a-long-random-password'"),
+    );
   });
 
   it("recognises a polling table installed by an earlier version by its facetdb_state_hash, and marks it on the next migrate", async () => {
@@ -311,6 +328,7 @@ describe("the polling engine's install on Postgres", () => {
     expect(plan.notes).toEqual([
       "public.listings was installed in polling mode before FacetDB marked a table's project; this migrate marks it as project proj_listings's, so facetdb uninstall and migrate --prune find it",
       "FacetDB polls public.listings every 10 seconds by updated_at: the application must set updated_at on every insert and every update, or a change it makes is never noticed",
+      LOGIN_CREATED,
     ]);
     expect(await commentOf("facetdb_state_hash")).toBe("facetdb:proj_listings");
   });
@@ -322,6 +340,7 @@ describe("the polling engine's install on Postgres", () => {
     );
     expect(none.notes).toEqual([
       "public.listings has no last-changed column (an updated_at or modified_at holding a time, NOT NULL), so FacetDB reads the whole table every hour; give public.listings an updated_at, NOT NULL, that the application sets on every insert and every update; FacetDB then polls it every 10 seconds",
+      LOGIN_CREATED,
     ]);
     await world.client.query("drop table public.listings");
     await createListings("nullable");
@@ -958,6 +977,7 @@ describe("a source that names its last-changed column on Postgres (lastChanged)"
     const plan = await migrate({ lastChanged: "changed_on" });
     expect(plan.notes).toEqual([
       "FacetDB polls public.listings every 10 seconds by changed_on, the column lastChanged names: the application must set changed_on on every insert and every update, or a change it makes is never noticed",
+      LOGIN_CREATED,
     ]);
     const rights = await workerRights();
     expect(rights).toContain("SELECT:changed_on");
@@ -983,6 +1003,7 @@ describe("a source that names its last-changed column on Postgres (lastChanged)"
     const plan = await migrate({ lastChanged: false });
     expect(plan.notes).toEqual([
       "FacetDB reads public.listings whole every hour, as lastChanged: false says, so a change is noticed within the hour; name in lastChanged a column holding a time, NOT NULL, that the application sets on every insert and every update, and FacetDB polls it every 10 seconds",
+      LOGIN_CREATED,
     ]);
     // No column to poll by: the worker is given no read of updated_at.
     expect(await workerRights()).not.toContain("SELECT:updated_at");

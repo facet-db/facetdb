@@ -35,6 +35,7 @@ export {
   loginStatements,
   markStatements,
   pruneStatements,
+  purposeWords,
   type Statement,
   uninstallStatements,
   withHeader,

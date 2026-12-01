@@ -1,4 +1,7 @@
 import type { DoctorCheck } from "@facetdb/core";
+import { FakeClock } from "@facetdb/core/testing";
+import { cockroachDialect, pollingEngine } from "@facetdb/sql-polling";
+import { recordingClient } from "@facetdb/sql-polling/testing";
 import { describe, expect, it, vi } from "vitest";
 import { facetdb, noul } from "../../config/index.ts";
 import { CliError } from "../program.ts";
@@ -216,5 +219,113 @@ describe("whether the rights were read or stood in for", () => {
         true,
       ),
     ).toEqual({ kind: "missing", missing: "has no trigger facetdb_listings", rightsRead: false });
+  });
+});
+
+describe("CockroachDB's grants line as the rights read", () => {
+  const owned = [
+    "is_scam",
+    "is_scam_probability",
+    "facetdb_status",
+    "facetdb_updated_at",
+    "facetdb_reviewed",
+    "facetdb_state_hash",
+  ];
+
+  /**
+   * The polling engine's doctor over the CockroachDB dialect on recording clients: the listings
+   * table installed for the project (or with no table at all), and the worker's rights on it as
+   * the node would answer the dialect's read of them.
+   */
+  async function doctorOf(table: "installed" | "none", select: boolean, update: boolean) {
+    const rightsQuery = cockroachDialect.login?.wholeTable?.rights;
+    let session = 0;
+    const connect = () => {
+      session += 1;
+      const own = session;
+      return recordingClient((text, params) => {
+        if (text === rightsQuery) {
+          return [{ can_select: select, can_update: update }];
+        }
+        if (text.includes(" as present")) {
+          return [{ present: table === "installed" }];
+        }
+        if (text.includes("format_type")) {
+          const app = ["id", "title", "updated_at"];
+          return [...app, ...owned].map((name) => ({
+            name,
+            type: name === "updated_at" ? "timestamp with time zone" : "text",
+            comment: app.includes(name)
+              ? null
+              : name === "facetdb_state_hash"
+                ? "facetdb:proj_listings"
+                : "facetdb",
+            time: name === "updated_at",
+            nullable: name !== "id" && name !== "updated_at",
+            readable: true,
+          }));
+        }
+        if (text.includes("indisprimary")) {
+          return [{ name: "id" }];
+        }
+        if (text.includes("current_user")) {
+          return [{ name: "facetdb_worker" }];
+        }
+        if (text.includes("show session_id")) {
+          return [{ pid: `session-${own}`, run: params[0] }];
+        }
+        return undefined;
+      });
+    };
+    const engine = pollingEngine(cockroachDialect, connect, {
+      warn: () => undefined,
+      cursors: undefined,
+    });
+    return engine.doctor(
+      {
+        project: { id: "proj_listings", name: "Listings" },
+        source: "listings",
+        table: "listings",
+        storage: "inline",
+        onChange: "reset",
+        questionSet: {
+          questions: [
+            {
+              type: "noul",
+              name: "is_scam",
+              instructions: "Is this listing a scam?",
+              stakes: "low",
+            },
+          ],
+          read: ["title"],
+          model: "jev-1.14.0",
+          thresholds: {},
+        },
+      },
+      "cockroachdb://facetdb_worker:pw@127.0.0.1:26257/app",
+      { clock: new FakeClock(), allowInsecure: true, storeShared: false },
+    );
+  }
+
+  it("holds only when the doctor read select and update on the table", async () => {
+    expect(installVerdict("CockroachDB", await doctorOf("installed", true, true))).toEqual({
+      kind: "holds",
+      rightsRead: true,
+    });
+    expect(installVerdict("CockroachDB", await doctorOf("installed", true, false))).toEqual({
+      kind: "missing",
+      missing:
+        "facetdb_worker may not update public.listings, so the worker cannot write its answers",
+      rightsRead: true,
+    });
+  });
+
+  it("says why the install is missing without a stray 'not checked' from the grants line it skipped", async () => {
+    const verdict = installVerdict("CockroachDB", await doctorOf("none", true, true));
+    expect(verdict).toEqual({
+      kind: "missing",
+      missing: "listings: the table public.listings does not exist",
+      rightsRead: true,
+    });
   });
 });
