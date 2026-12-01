@@ -21,7 +21,13 @@ import { openConnector, requireUsableUrl } from "../engines.ts";
 import { type CliDeps, CliError, defineCommand, EXIT_SETUP, EXIT_USAGE } from "../program.ts";
 import { requireUsableStoreUrl, storeSharedFor, storeSourceId, storeUrlOf } from "../store-door.ts";
 import { costWords } from "./backfill-cost.ts";
-import { addedQuestionsEnd, fromLogEnd, leftOver, wholeSetEnd } from "./backfill-left.ts";
+import {
+  addedQuestionsEnd,
+  FROM_TOP_AFTER_LOST_FEED,
+  fromLogEnd,
+  leftOver,
+  wholeSetEnd,
+} from "./backfill-left.ts";
 import {
   ALLOW_INSECURE_OPTION,
   loadPluginHost,
@@ -397,6 +403,8 @@ export const backfillCommand = defineCommand<BackfillOptions>("backfill", {
       const report = await backfill.run({
         pace,
         ...(onlyQuestions === undefined ? {} : { onlyQuestions }),
+        // A lost change feed's left records may lie before an earlier run's saved place.
+        onFromTop: () => print(FROM_TOP_AFTER_LOST_FEED),
         onEstimate: async (estimate) => {
           print(
             `Backfill of ${name} (source ${source.name}), ${picked.kind === "plugin" ? "records in the plugin's order" : "newest records first"}:`,

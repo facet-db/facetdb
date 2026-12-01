@@ -510,6 +510,21 @@ export type EngineVoice = {
   readonly note: (message: string) => void;
 };
 
+/**
+ * A change feed found lost and the pass that followed it: counts only, never a record's key or
+ * content.
+ */
+export type FeedLoss = {
+  /** The source's name, as the config names it. */
+  readonly source: string;
+  /** When the feed was found lost, in the connector's clock's milliseconds. */
+  readonly at: number;
+  /** Records FacetDB had answered whose state moved since: queued to be asked again. */
+  readonly queued: number;
+  /** Records FacetDB never answered, not in the queue: left for `facetdb backfill`. */
+  readonly left: number;
+};
+
 export type OpenOptions = EngineDeps &
   EngineVoice & {
     /** Names this worker's claims; two workers never share one. A fresh id when absent. */
@@ -526,6 +541,14 @@ export type OpenOptions = EngineDeps &
      * begins; without it a wait ends with `close` or its own bound.
      */
     readonly stopSignal?: () => AbortSignal;
+    /**
+     * Told once at the end of each completed pass that follows a lost change feed (a MongoDB change
+     * stream that cannot resume; SQL Server's Change Tracking), after the pass's `lost:` row is
+     * saved; the worker raises Change feed lost from it. Not awaited by the connector, and a
+     * rejection is said once, through `warn`, and never stops the watch. Absent, nothing is told:
+     * the row and the warning line remain.
+     */
+    readonly feedLost?: (loss: FeedLoss) => Promise<void>;
   };
 
 /** How many rows an inspection samples from the chosen table. */

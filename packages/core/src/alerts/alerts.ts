@@ -1,4 +1,5 @@
-import type { ChannelMessage, Clock } from "../contracts/index.ts";
+import type { ChannelMessage, Clock, FeedLoss } from "../contracts/index.ts";
+import { changeFeedLostEvent, changeFeedLostKey } from "./change-feed-lost.ts";
 import {
   ALERT_TITLES,
   ALERT_WINDOW_MS,
@@ -339,7 +340,26 @@ export type AlertSignals = {
     /** Put in the worker's queue (a whole-set run); the worker answers them. */
     readonly queued: number;
     readonly question: string | null;
+    /**
+     * A whole-set run from the top removed the source's `lost:` row it read at its start,
+     * unchanged: the source's Change feed lost alert is resolved. Absent for every other run.
+     */
+    readonly feedLostCleared?: true;
   }): Promise<void>;
+  /**
+   * The pass after a lost change feed ended (the connector's `feedLost`): when it left records
+   * unasked, raises Change feed lost, one alert per source per 30 minutes until a whole-set
+   * backfill resolves it; when it left none, raises nothing and resolves an open one (the pass read
+   * every record, so what an earlier loss left is answered or queued now).
+   */
+  feedLost(loss: FeedLoss): Promise<void>;
+  /**
+   * The source's `lost:` row as a loop's open read it (null: none; a row whose pass left nothing
+   * counts as none). A row with no open alert raises it (the worker stopped between saving the row
+   * and raising); no row resolves an open one (a backfill removed the row and stopped before
+   * resolving, or no channel took the resolved message). A row whose alert is open sends nothing.
+   */
+  feedChecked(loss: FeedLoss | null): Promise<void>;
   backfillFailed(summary: {
     readonly failed: number;
     readonly question: string | null;
@@ -357,9 +377,11 @@ export type Alerts = {
   dropKept(key: string, options?: { readonly anyTime?: true }): Promise<void>;
   /**
    * Sends the resolved message once a channel takes it, and waits for it; later calls find nothing
-   * active. A healthy model call does not wait: it starts the same delivery off its path.
+   * active. A healthy model call does not wait: it starts the same delivery off its path. `why`,
+   * when given, is what the resolved message says happened in place of the kind's own words (a
+   * source taken out of the config, whose problem is not mended but no longer FacetDB's).
    */
-  resolve(key: string): Promise<AlertOutcome>;
+  resolve(key: string, options?: { readonly why?: string }): Promise<AlertOutcome>;
   /**
    * `resolve` for an event that something healthy resolves again and again (a plugin's delivered
    * action resolves its Action credential refused): no store read while this process knows the key
@@ -529,6 +551,11 @@ function owedPeriod(window: QuietWindow, at: number): QuietPeriod | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** An error's own message, or what it is in words: what a caller's hide reads. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** The words a failed delivery is kept with: a `ChannelFailed`'s, cleaned, or the fixed ones. */
@@ -791,12 +818,15 @@ export function createAlerts(deps: AlertsDeps): Alerts {
     return { status: "sent", failures };
   }
 
-  async function resolve(key: string): Promise<AlertOutcome> {
+  async function resolve(
+    key: string,
+    options: { readonly why?: string } = {},
+  ): Promise<AlertOutcome> {
     const active = openOf(await store.getActive(key));
     if (active === undefined) {
       return { status: "idle", failures: [] };
     }
-    return resolveActive(key, active);
+    return resolveActive(key, active, options.why);
   }
 
   /**
@@ -807,7 +837,11 @@ export function createAlerts(deps: AlertsDeps): Alerts {
    * channel took. Quiet hours judge it by the event's own severity: a warning's resolved message is
    * held as the warning was, a critical alert's goes through as it did.
    */
-  async function resolveActive(key: string, active: ActiveAlert): Promise<AlertOutcome> {
+  async function resolveActive(
+    key: string,
+    active: ActiveAlert,
+    why?: string,
+  ): Promise<AlertOutcome> {
     // Who hears that it is over is who heard of it: the channels that send the event's own severity.
     const now = clock.now();
     const keeps = HELD_AFTER_RESOLVE_KINDS.includes(active.event.kind);
@@ -833,7 +867,7 @@ export function createAlerts(deps: AlertsDeps): Alerts {
       }
       await store.setActive(key, { ...active, lastTriedAt: now });
     }
-    const { reached, failures, deliveries } = await deliver(to, resolvedMessage(active.event));
+    const { reached, failures, deliveries } = await deliver(to, resolvedMessage(active.event, why));
     if (!reached) {
       // Stays active, the attempt written: the next one waits out the pace.
       pacedUntil.set(key, now + RETRY_EVERY_MS);
@@ -1015,8 +1049,10 @@ export function createAlerts(deps: AlertsDeps): Alerts {
         // alerted once by another worker and the alert never resolves.
         await store.saveHeartbeat(scope.project, clock.now());
       },
-      async backfillFinished({ answered, queued, question }) {
-        await raise({
+      async backfillFinished({ answered, queued, question, feedLostCleared }) {
+        // The row is already removed, so the resolve never waits on this raise: a raise that fails
+        // is thrown once the resolve has run.
+        const finished = raise({
           kind: "backfill_finished",
           what:
             queued > 0
@@ -1025,7 +1061,50 @@ export function createAlerts(deps: AlertsDeps): Alerts {
           ...scope,
           question,
           did: "Every page was settled; the cursor is cleared.",
-        });
+        }).then(
+          () => undefined,
+          (error: unknown) => ({ error }),
+        );
+        const failure = await finished;
+        // Only a whole-set run's finish that removed the row it read at its start.
+        if (question === null && feedLostCleared === true) {
+          try {
+            await resolve(changeFeedLostKey(scope));
+          } catch (error) {
+            // Both failed: neither is dropped.
+            if (failure !== undefined) {
+              throw new AggregateError(
+                [failure.error, error],
+                `${messageOf(failure.error)}; resolving Change feed lost failed too: ${messageOf(error)}`,
+              );
+            }
+            throw error;
+          }
+        }
+        if (failure !== undefined) {
+          throw failure.error;
+        }
+      },
+      async feedLost(loss) {
+        const key = changeFeedLostKey(scope);
+        // A pass that left nothing read every record: the records an earlier loss left are each
+        // answered or queued now, so its alert, if one is open, is over, and nothing is raised.
+        if (loss.left === 0) {
+          await resolve(key);
+          return;
+        }
+        await raise(changeFeedLostEvent({ ...loss, source: scope.source }, scope));
+      },
+      async feedChecked(loss) {
+        const key = changeFeedLostKey(scope);
+        const open = openOf(await store.getActive(key));
+        // A row whose pass left nothing is no row: no alert is owed for it.
+        const left = loss !== null && loss.left > 0 ? loss : null;
+        if (left !== null && open === undefined) {
+          await raise(changeFeedLostEvent({ ...left, source: scope.source }, scope));
+        } else if (left === null && open !== undefined) {
+          await resolveActive(key, open);
+        }
       },
       async backfillFailed({ failed, question }) {
         await raise({

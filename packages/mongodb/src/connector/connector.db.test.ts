@@ -3,6 +3,7 @@ import {
   type CursorStore,
   type EngineDeps,
   type EngineTarget,
+  type FeedLoss,
   lostRun,
   type Question,
   type QuestionSet,
@@ -178,6 +179,8 @@ class World {
   readonly clock = new FakeClock(START);
   readonly tokens = new MemoryCursors();
   readonly warnings: string[] = [];
+  /** What each connector's `feedLost` was told. */
+  readonly feedLosses: FeedLoss[] = [];
   readonly name: string;
   readonly urls: { readonly admin: string; readonly worker: string };
   readonly root: MongoClient;
@@ -265,6 +268,10 @@ class World {
       cursors: this.tokens,
       allowInsecure: false,
       warn: (line) => this.warnings.push(line),
+      feedLost: (loss) => {
+        this.feedLosses.push(loss);
+        return Promise.resolve();
+      },
       workerId,
       maxConnections: 4,
       installer: { install: () => this.install(), uninstall: () => this.uninstall() },
@@ -753,6 +760,9 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the connector on MONGODB_URL", () =>
     );
     await expectAnsweredOnly(made, never);
     expect(watcher.keys()).toEqual(new Set(["k1", "k3", "k5"]));
+    // The pass's figures told once to the worker's Change feed lost, counts only.
+    await eventually(() => made.feedLosses.length > 0, "the pass's feedLost");
+    expect(made.feedLosses).toEqual([{ source: "tickets", at: START, queued: 3, left: 2 }]);
     // Doctor says it from the row, under the worker login on the server.
     const engine = createMongoEngine({ storeCursor: (run) => made.tokens.load(run) });
     const checks = await engine.doctor(made.target, made.urls.worker, deps(made.clock));

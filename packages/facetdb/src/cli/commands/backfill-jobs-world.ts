@@ -97,6 +97,8 @@ const QUIET: AlertSignals = {
   beat: () => Promise.resolve(),
   backfillFinished: () => Promise.resolve(),
   backfillFailed: () => Promise.resolve(),
+  feedLost: () => Promise.resolve(),
+  feedChecked: () => Promise.resolve(),
 };
 
 /** The jobs of a worker whose one loop is the world's, with the model, the log and the cap faked. */

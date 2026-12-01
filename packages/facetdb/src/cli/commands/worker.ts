@@ -12,6 +12,7 @@ import {
   createWorkerWatch,
   DEFAULT_WORKER_LIMITS,
   type EngineVoice,
+  type FeedLoss,
   type HeldModel,
   holdModel,
   type KeyText,
@@ -152,6 +153,7 @@ import {
   sourceUrlOf,
   splitTable,
 } from "./database.ts";
+import { createFeedLostRaiser } from "./feed-lost.ts";
 import { createHooksDoor, hooklessNotes } from "./hooks-door.ts";
 import { installReading, installRuns } from "./install-check.ts";
 import { createMigrateDoor, UNAVAILABLE_MIGRATE_DOOR } from "./migrate-door.ts";
@@ -296,7 +298,12 @@ export type WorkerParts = {
    */
   readonly openTable: (
     source: SourceConfig,
-    options: EngineVoice & { readonly workerId: string; readonly maxConnections: number },
+    options: EngineVoice & {
+      readonly workerId: string;
+      readonly maxConnections: number;
+      /** A loop's connector raises Change feed lost through it; a job's has none. */
+      readonly feedLost?: (loss: FeedLoss) => Promise<void>;
+    },
     config: ProjectConfig,
   ) => Promise<OpenConnector>;
   /**
@@ -564,6 +571,16 @@ export async function runWorkers(
    */
   let servedStudio: string | undefined;
   const links = createLinks({ configured: config.studioUrl, served: () => servedStudio });
+  // Change feed lost, told by a table source's connector after a lost feed's pass, and made to
+  // agree with the source's `lost:` row at each loop's open.
+  const feeds = createFeedLostRaiser({
+    alerts,
+    cursors: store.cursors,
+    project: project.id,
+    link: links.feedLost,
+    hide,
+    print,
+  });
   const spending: SpendingGate = spendingUnder(
     () => capOf(projectInForce),
     store,
@@ -705,13 +722,15 @@ export async function runWorkers(
     const voice = log.voice(source.name, hide);
     const connector = await parts.openTable(
       source,
-      { workerId, maxConnections: connections, ...voice },
+      { workerId, maxConnections: connections, ...voice, feedLost: feeds.told(source.name) },
       from,
     );
     // Its log and versions are kept in the store under the source's name, registered as a
     // plugin-kind source, as backfill does (the store has no third kind).
     try {
       const { version, heldModel } = await start(source, "plugin", questionSet);
+      // The source's Change feed lost alert made to agree with its `lost:` row.
+      feeds.opened(source.name);
       return await inForce({
         source,
         questionSet,
@@ -1012,6 +1031,8 @@ export async function runWorkers(
         maxInFlight: limitsFor(connections).maxInFlight,
         clock,
         cursors: store.cursors,
+        // A job's whole set from the top that finishes resolves Change feed lost.
+        lostFeed: store.cursors,
         log: (name) => store.log(storeSourceId(project.id, name)),
         runs: (name) => ({ log: store.runs, source: storeSourceId(project.id, name) }),
         reviews: (name) => reviewsOf(store.reviews, storeSourceId(project.id, name)),
@@ -1561,6 +1582,8 @@ export async function runWorkers(
     clockWatch.end();
     // A raise or a resolve still on its way off a loop's path, before the store closes.
     await raisers.settled();
+    // A Change feed lost raise or resolve still on its way, before the store closes.
+    await feeds.settled();
     // A resolved message still on its way, before the store closes; a stop has already cut its
     // delivery off, so this waits no longer than the channel's bound.
     await alerts.drain();
@@ -2018,7 +2041,7 @@ export async function runWorkerProcess(
     readonly open: (
       source: SourceConfig,
       from: ProjectConfig,
-      open: EngineVoice & { readonly workerId: string; readonly maxConnections: number },
+      open: Parameters<WorkerParts["openTable"]>[1],
     ) => Promise<OpenConnector>;
     readonly keyText: (voice: Pick<EngineVoice, "warn">) => Promise<KeyText | undefined>;
     /** Its facts and doctor for the source and question set of `from`. */
@@ -2071,6 +2094,7 @@ export async function runWorkerProcess(
             allowInsecure,
             storeShared,
             stopSignal: deps.stopSignal,
+            // The loop's worker id, connections, voice and its Change feed lost.
             ...open,
           },
         ),

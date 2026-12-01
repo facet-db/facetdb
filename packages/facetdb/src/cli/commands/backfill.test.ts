@@ -5,6 +5,8 @@ import {
   type Connector,
   type CursorStore,
   type EngineTarget,
+  lostPassProgress,
+  lostRun,
   type QuestionSet,
   type RecordKey,
   reviewsOf,
@@ -96,6 +98,15 @@ class Memory implements CursorStore {
     this.saved.set(run, progress);
     return Promise.resolve();
   }
+  /** The store's removal of a lost feed's row, only as it was read. */
+  dropIf(run: string, expected: BackfillProgress) {
+    const row = this.saved.get(run);
+    const same = row !== undefined && row.cursor === expected.cursor && row.done === expected.done;
+    if (same) {
+      this.saved.delete(run);
+    }
+    return Promise.resolve(same);
+  }
 }
 
 type World = {
@@ -157,6 +168,7 @@ function depsFor(provider: FakeProvider, connector: Connector = world.connector)
     worker: provider,
     clock: world.clock,
     cursorStore: world.cursors,
+    lostFeed: world.cursors,
     log: world.log,
     reviews: reviewsOf(new FakeReviewQueue(), source.name),
     questionSet,
@@ -495,6 +507,25 @@ describe("facetdb backfill", () => {
     for (const key of KEYS) {
       expect(world.db.decisionOf(key)?.status).toBe("done");
     }
+  });
+
+  it("starts from the top, and says so, when the source's change feed was lost and an earlier run left a saved place", async () => {
+    const lost = lostRun(PROJECT.id, source.name);
+    world.cursors.saved.set(ALL_V1, {
+      cursor: (await world.connector.scan(null)).next,
+      done: false,
+    });
+    world.cursors.saved.set(lost, lostPassProgress({ at: 0, queued: 0, left: 2 }));
+
+    const result = await run(["backfill", "--yes"], createFakeProvider(SCRIPT));
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain(
+      "The change feed was lost, so this backfill starts from the top, not from the saved place.\n",
+    );
+    // The newest page, before the saved place, is read again.
+    expect(world.connector.queued.slice(0, 2)).toEqual(["r6", "r5"]);
+    expect(world.cursors.saved.has(lost)).toBe(false);
   });
 
   it("names the questions it has when --question is wrong, as a bad invocation", async () => {

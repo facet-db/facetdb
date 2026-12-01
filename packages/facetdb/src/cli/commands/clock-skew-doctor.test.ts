@@ -260,7 +260,7 @@ describe("facetdb doctor's clock check", () => {
 
     const lines = printed(result.stdout);
     expect(lines.find((text) => text.slice(6).startsWith("worker heartbeat:"))).toMatch(
-      /^FAIL  worker heartbeat: DATABASE_URL is not set/,
+      /^FAIL {2}worker heartbeat: DATABASE_URL is not set/,
     );
     expect(lines).toContain("skip  clock: not checked: the worker heartbeat check did not pass");
     expect(store.opened).toEqual([]);
@@ -285,7 +285,7 @@ describe("facetdb doctor's clock check", () => {
 
     const lines = printed(result.stdout);
     expect(lines.find((text) => text.slice(6).startsWith("worker heartbeat:"))).toMatch(
-      /^FAIL  worker heartbeat: the store could not be read: connect ECONNREFUSED/,
+      /^FAIL {2}worker heartbeat: the store could not be read: connect ECONNREFUSED/,
     );
     expect(lines).toContain("skip  clock: not checked: the worker heartbeat check did not pass");
     expect(lines.filter((text) => text.startsWith("FAIL"))).toHaveLength(1);
@@ -314,7 +314,7 @@ describe("facetdb doctor's clock check", () => {
 
     const lines = printed(result.stdout);
     expect(lines.find((text) => text.slice(6).startsWith("worker heartbeat:"))).toMatch(
-      /^FAIL  worker heartbeat: the worker has never sent a heartbeat/,
+      /^FAIL {2}worker heartbeat: the worker has never sent a heartbeat/,
     );
     expect(lines).toContain(DOCTOR_LINES.fail);
   });

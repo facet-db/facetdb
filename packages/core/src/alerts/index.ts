@@ -33,6 +33,12 @@ export {
   summaryMessage,
   testMessage,
 } from "./alerts.ts";
+export {
+  changeFeedLostEvent,
+  changeFeedLostFix,
+  changeFeedLostKey,
+  changeFeedLostWords,
+} from "./change-feed-lost.ts";
 export type { WorkerWatch, WorkerWatchDeps, WorkerWatchStep } from "./dead-worker.ts";
 export { createWorkerWatch } from "./dead-worker.ts";
 export type { AlertEvent, AlertKind, AlertSeverity, ModelChange, SourceStop } from "./events.ts";
@@ -48,6 +54,7 @@ export {
   FAILURE_WINDOW_MS,
   HEARTBEAT_LOSS_MS,
   HELD_AFTER_RESOLVE_KINDS,
+  leftConfigWords,
   MODEL_NAME_MAX,
   modelChangedWords,
   modelNameWords,

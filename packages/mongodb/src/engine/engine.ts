@@ -171,6 +171,8 @@ export function createMongoEngine(options: MongoEngineOptions = {}): DatabaseEng
         ...(openOptions.maxConnections === undefined
           ? {}
           : { maxConnections: openOptions.maxConnections }),
+        // The worker's Change feed lost alert, told at the end of a lost-token pass.
+        ...(openOptions.feedLost === undefined ? {} : { feedLost: openOptions.feedLost }),
       });
       return {
         ...connector,

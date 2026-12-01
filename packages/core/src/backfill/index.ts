@@ -29,8 +29,13 @@ export {
 } from "./backfill.ts";
 export {
   LOST_RUN_PREFIX,
+  type LostFeedRows,
   type LostPass,
   lostPassProgress,
+  lostRowMark,
   lostRun,
   readLostPass,
+  readSavedPlace,
+  type SavedPlace,
+  savedPlaceText,
 } from "./lost-feed.ts";

@@ -44,6 +44,11 @@ export type Links = {
   /** A source that stopped by itself: Sources, else the docs fix page. */
   readonly stopped: () => string;
   /**
+   * A source's change feed lost: Sources, whose Answer existing records runs the whole-set backfill
+   * that resolves it, else the docs fix page `change-feed-lost`.
+   */
+  readonly feedLost: () => string;
+  /**
    * An action or a webhook that gave up: the Alerts page, which lists the event with its delivery
    * and last error (the studio shows no outbox of its own), else the docs page of that kind.
    */
@@ -129,6 +134,7 @@ export function createLinks(base: StudioBase): Links {
     backfill: () => page("/sources", "backfill"),
     access: () => page("/sources", "worker-login"),
     stopped: () => page("/sources", "source-stopped"),
+    feedLost: () => page("/sources", "change-feed-lost"),
     gaveUp: (kind) => page("/alerts", kind === "action" ? "actions" : "webhooks"),
     credential: () => page("/alerts", "action-credential"),
     alerts: () => page("/alerts", "alerts"),

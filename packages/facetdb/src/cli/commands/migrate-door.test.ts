@@ -150,6 +150,8 @@ function loopOf(source: SourceConfig, config: ProjectConfig, version: number): S
         beat: () => Promise.resolve(),
         backfillFinished: () => Promise.resolve(),
         backfillFailed: () => Promise.resolve(),
+        feedLost: () => Promise.resolve(),
+        feedChecked: () => Promise.resolve(),
       },
       spending: UNLIMITED,
     }),

@@ -32,6 +32,14 @@ import {
   type HeldModel,
   type RunRecorder,
 } from "../worker/index.ts";
+import {
+  type LostFeedRows,
+  lostRowMark,
+  lostRun,
+  readLostPass,
+  readSavedPlace,
+  savedPlaceText,
+} from "./lost-feed.ts";
 
 /** Jev charges $0.042 per million input tokens and nothing for output. */
 export const PRICE_PER_MILLION_INPUT_TOKENS = 0.042;
@@ -96,6 +104,14 @@ export type BackfillDeps = {
   readonly maxStateTokens?: number;
   /** Told when a run finishes or stops. */
   readonly alerts?: AlertSignals;
+  /**
+   * The store's door to the source's `lost:` row. With it, a whole-set run reads the row first;
+   * while it says records were left, the run starts from the top (`onFromTop`), and once it
+   * finishes removes the row if it is unchanged, which resolves Change feed lost
+   * (`AlertSignals.backfillFinished`). Absent (a dry run, which opens no store), no run reads,
+   * removes or resolves anything of a lost feed.
+   */
+  readonly lostFeed?: LostFeedRows;
   /**
    * The project's spending cap. Every added-question call is admitted and counted through it, as
    * the worker's are. Required: a backfill built without one would run uncapped.
@@ -185,6 +201,12 @@ export type BackfillOptions = {
    * pages) or before the first page, nothing is asked or queued and the cursor is left as it was.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Called before the estimate when a whole-set run sets its saved place aside and starts from the
+   * top, because the source's change feed was lost and left records unasked: the records it left
+   * may lie on the pages before the saved place, which a resumed run never reads again.
+   */
+  readonly onFromTop?: () => void;
 };
 
 export type PageProgress = {
@@ -409,7 +431,31 @@ export function createBackfill(deps: BackfillDeps): Backfill {
       options.onlyQuestions === undefined ? null : options.onlyQuestions.join(", ");
 
     const saved = await cursorStore.load(runKey);
-    const start = saved === undefined || saved.done ? null : saved.cursor;
+    const place =
+      saved === undefined || saved.done || saved.cursor === null
+        ? undefined
+        : readSavedPlace(saved.cursor);
+    // A lost change feed's row, read before the first page. While it says records were left, a
+    // whole-set run reads every page after the row was saved: the records left may lie on the pages
+    // before an earlier run's place (newest first), which a run resumed there never reads again;
+    // records answered at their state cost no call, only their page. A place saved by a run that
+    // itself started from the top under this same row is resumed (every page before it was read
+    // after the row); a place saved before the row, or under another row (a second loss since), is
+    // set aside and the run starts from the top. Each place the run saves keeps the row it runs
+    // under (`savedPlaceText`), and its finish may remove the row: it answers for what the pass
+    // left before this point.
+    const lostKey = lostRun(deps.project, deps.source);
+    const lostAtStart =
+      deps.lostFeed !== undefined && options.onlyQuestions === undefined
+        ? await cursorStore.load(lostKey)
+        : undefined;
+    const lostLeft = lostAtStart !== undefined && leftRecords(lostKey, lostAtStart);
+    const under = lostLeft ? lostRowMark(lostAtStart) : undefined;
+    const resumes = place !== undefined && (under === undefined || place.under === under);
+    const start = resumes ? place.cursor : null;
+    if (place !== undefined && !resumes) {
+      options.onFromTop?.();
+    }
 
     const surveyed = await survey(start, options.signal);
     const sample: BackfillSample = {
@@ -859,7 +905,10 @@ export function createBackfill(deps: BackfillDeps): Backfill {
         report.status = "paused";
         return report;
       }
-      await cursorStore.save(runKey, { cursor: page.next, done: page.next === null });
+      await cursorStore.save(runKey, {
+        cursor: page.next === null ? null : savedPlaceText({ cursor: page.next, under }),
+        done: page.next === null,
+      });
       report.cursor = page.next;
       options.onPage?.({
         records: page.rows.length,
@@ -879,10 +928,15 @@ export function createBackfill(deps: BackfillDeps): Backfill {
     } while (cursor !== null);
 
     report.status = "completed";
+    // The row read at the start, removed only if no pass replaced it while the run went (a loss
+    // found meanwhile may have left records the run had already passed).
+    const feedLostCleared =
+      lostLeft && deps.lostFeed !== undefined && (await deps.lostFeed.dropIf(lostKey, lostAtStart));
     await deps.alerts?.backfillFinished({
       answered: report.answered.length,
       queued: report.enqueued.length,
       question: askedLabel,
+      ...(feedLostCleared ? { feedLostCleared: true as const } : {}),
     });
     return report;
   }
@@ -949,6 +1003,18 @@ export function backfillRun(
   return onlyQuestions === undefined
     ? `${scope}all@v${version}`
     : `${scope}only@v${version}:${[...onlyQuestions].sort().join(",")}`;
+}
+
+/**
+ * Whether a lost feed's row says records were left. A row that cannot be read is taken as one that
+ * did: the run then reads from the top, which costs pages, never an answer missed.
+ */
+function leftRecords(run: string, row: BackfillProgress): boolean {
+  try {
+    return (readLostPass(run, row)?.left ?? 0) > 0;
+  } catch {
+    return true;
+  }
 }
 
 /** The questions a run asks; a name the set does not have is a caller's mistake, said plainly. */

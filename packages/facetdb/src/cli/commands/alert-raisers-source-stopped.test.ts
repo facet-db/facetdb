@@ -1,6 +1,7 @@
 import {
   type AlertStore,
   type BoundChannel,
+  changeFeedLostKey,
   createAlerts,
   EngineRefusal,
   eventKey,
@@ -383,8 +384,39 @@ describe("Source stopped resolved once the source's loop runs again", () => {
     await t.raisers.settled();
     expect(t.store.history.map((line) => line.phase)).toEqual(["raised", "resolved"]);
     expect(t.open("orders")).toBe(false);
+    // Not "runs again": it is no longer read at all.
+    expect(t.sent().at(-1)).toBe(
+      `information: orders is no longer in the config, so its Source stopped alert is closed. Project ${PROJECT}, source orders, all questions.`,
+    );
     // Its row, kept after the resolve, holds nothing for a source no longer read.
     expect(t.store.active.has(keyOf("source_stopped", "orders"))).toBe(false);
+  });
+
+  it("resolves the Change feed lost alert of a source taken out of the file or renamed, and leaves the others'", async () => {
+    const t = setup();
+    const alerts = createAlerts({ store: t.store, clock: t.clock, channels: [] });
+    const lost = { at: START, queued: 1, left: 4 };
+    for (const source of ["listings", "orders"]) {
+      await alerts.signals({ project: PROJECT, source, link: LINK }).feedLost({ source, ...lost });
+    }
+    const feedKey = (source: string) => changeFeedLostKey({ project: PROJECT, source });
+    t.raisers.loaded(config);
+    // `orders` renamed: the file no longer has a source by its old name.
+    const renamed = { ...sourceOf(config, "orders"), name: "orders_eu" };
+    t.raisers.loaded({ ...config, sources: [sourceOf(config, "listings"), renamed] });
+    await t.raisers.settled();
+
+    expect(t.store.active.has(feedKey("orders"))).toBe(false);
+    expect(t.store.active.has(feedKey("listings"))).toBe(true);
+    expect(t.store.history.map((line) => `${line.event.source} ${line.phase}`)).toEqual([
+      "listings raised",
+      "orders raised",
+      "orders resolved",
+    ]);
+    // Its records are still unasked: the words say only that the alert is closed.
+    expect(t.sent()).toEqual([
+      `information: orders is no longer in the config, so its Change feed lost alert is closed. Project ${PROJECT}, source orders, all questions.`,
+    ]);
   });
 
   it("@timing deletes the row a resolve kept at the first look once its 30 minutes are over", async () => {

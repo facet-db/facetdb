@@ -12,6 +12,19 @@ import type { BackfillProgress } from "./backfill.ts";
  * unfinished backfill (`done` is true, and the store's resume rows know the prefix).
  */
 
+/**
+ * The store's door to a source's lost-feed row for a backfill: the store's cursors, which can also
+ * remove the row a whole-set run read at its start once it finished.
+ */
+export type LostFeedRows = {
+  /**
+   * Deletes the row under `run` (that key alone, compared whole) only while it still holds
+   * `expected`, in one statement, and answers whether it did: a pass that saved a new row since
+   * keeps it.
+   */
+  dropIf(run: string, expected: BackfillProgress): Promise<boolean>;
+};
+
 /** How the run key of a lost feed's row begins. */
 export const LOST_RUN_PREFIX = "lost:";
 
@@ -74,4 +87,43 @@ export function readLostPass(
     );
   }
   return { at, queued, left };
+}
+
+/**
+ * What a lost feed's row is known by in a backfill's saved place: its own text as read (each pass
+ * writes its time and figures, so a second loss writes other text).
+ */
+export function lostRowMark(row: BackfillProgress): string {
+  return row.cursor ?? "";
+}
+
+/**
+ * Begins a saved place that a whole-set run wrote while reading from the top under a lost feed's
+ * row: the unit separator, which no engine's cursor (a number, a key, MongoDB's `_id` in JSON) and
+ * no text a plugin returns as its cursor begins with in practice. A place without it was saved with
+ * no row in force, or in an earlier version.
+ */
+const MARK = "\u001f";
+
+/** A whole-set run's place as saved: the scan's cursor, with the row it read under when there is one. */
+export type SavedPlace = {
+  readonly cursor: string;
+  /** `lostRowMark` of the row the run started under; undefined for a place saved under none. */
+  readonly under: string | undefined;
+};
+
+/** The text a place is saved as: the cursor alone, or the mark, the row's text, the mark, the cursor. */
+export function savedPlaceText(place: SavedPlace): string {
+  return place.under === undefined ? place.cursor : `${MARK}${place.under}${MARK}${place.cursor}`;
+}
+
+/** A saved place read back; a text without the mark is a cursor saved under no row. */
+export function readSavedPlace(text: string): SavedPlace {
+  if (!text.startsWith(MARK)) {
+    return { cursor: text, under: undefined };
+  }
+  const end = text.indexOf(MARK, MARK.length);
+  return end < 0
+    ? { cursor: text, under: undefined }
+    : { cursor: text.slice(end + MARK.length), under: text.slice(MARK.length, end) };
 }

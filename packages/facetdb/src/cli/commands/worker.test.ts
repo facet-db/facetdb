@@ -1,4 +1,11 @@
-import { DEFAULT_WORKER_LIMITS, monthOf, type SummaryReport } from "@facetdb/core";
+import {
+  changeFeedLostKey,
+  DEFAULT_WORKER_LIMITS,
+  lostPassProgress,
+  lostRun,
+  monthOf,
+  type SummaryReport,
+} from "@facetdb/core";
 import { FakeClock, FakeDatabase, FakeEngine, SILENT_VOICE } from "@facetdb/core/testing";
 import { createFakeProvider, type FakeProvider } from "@facetdb/model";
 import {
@@ -592,6 +599,29 @@ describe("facetdb worker", () => {
       for (const given of engine.openedWith) {
         expect(given.stopSignal?.()).toBe(stop.signal);
       }
+    });
+
+    it("hands the loop's connector its feedLost, and raises Change feed lost at the open from the row a lost feed's pass left", async () => {
+      const { engine, options } = mongoWorld();
+      const project = projectRef(PROJECT_DIR).id;
+      // The pass saved its row and the worker stopped before the alert was raised.
+      await store.cursors.save(
+        lostRun(project, "listings"),
+        lostPassProgress({ at: START - 60_000, queued: 2, left: 5 }),
+      );
+
+      expect((await run(["worker", "--once", "--no-http"], options)).code).toBe(0);
+
+      expect(engine.openedWith.some((given) => typeof given.feedLost === "function")).toBe(true);
+      const active = await store.alerts.getActive(
+        changeFeedLostKey({ project, source: "listings" }),
+      );
+      expect(active?.event).toMatchObject({
+        kind: "change_feed_lost",
+        source: "listings",
+        what: "The change feed of listings could not resume where it stopped.",
+      });
+      expect(active?.event.did).toContain("5 records were never answered.");
     });
 
     it("prints its keys as the user writes them in the answered lines, never its tags", async () => {

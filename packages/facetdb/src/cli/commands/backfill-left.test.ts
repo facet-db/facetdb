@@ -344,6 +344,8 @@ describe("the studio's backfill job of an added question", () => {
     beat: () => Promise.resolve(),
     backfillFinished: () => Promise.resolve(),
     backfillFailed: () => Promise.resolve(),
+    feedLost: () => Promise.resolve(),
+    feedChecked: () => Promise.resolve(),
   };
 
   async function finishedJob(): Promise<{ status: BackfillJobStatus; lines: string[] }> {
@@ -523,6 +525,8 @@ describe("a whole-set backfill's closing line: only what the connector queued", 
       beat: () => Promise.resolve(),
       backfillFinished: () => Promise.resolve(),
       backfillFailed: () => Promise.resolve(),
+      feedLost: () => Promise.resolve(),
+      feedChecked: () => Promise.resolve(),
     };
     const lines: string[] = [];
     const jobs = createBackfillJobs({

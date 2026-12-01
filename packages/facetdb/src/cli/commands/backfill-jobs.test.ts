@@ -10,7 +10,7 @@ import type {
   ScanPage,
   SpendingGate,
 } from "@facetdb/core";
-import { reviewsOf } from "@facetdb/core";
+import { lostPassProgress, lostRun, reviewsOf } from "@facetdb/core";
 import {
   FakeClock,
   FakeConnector,
@@ -239,6 +239,25 @@ class Cursors implements CursorStore {
     this.#stored.set(run, progress);
     return Promise.resolve();
   }
+
+  /** A row the test puts in place, not one a job saved. */
+  seed(run: string, progress: BackfillProgress): void {
+    this.#stored.set(run, progress);
+  }
+
+  /** The store's removal of a lost feed's row, only as it was read. */
+  dropIf(run: string, expected: BackfillProgress): Promise<boolean> {
+    const row = this.#stored.get(run);
+    const same = row !== undefined && row.cursor === expected.cursor && row.done === expected.done;
+    if (same) {
+      this.#stored.delete(run);
+    }
+    return Promise.resolve(same);
+  }
+
+  has(run: string): boolean {
+    return this.#stored.has(run);
+  }
 }
 
 async function flush(): Promise<void> {
@@ -331,6 +350,8 @@ function rig(
       alerts.push(`${name} failed ${JSON.stringify(summary)}`);
       return Promise.resolve();
     },
+    feedLost: () => Promise.resolve(),
+    feedChecked: () => Promise.resolve(),
   });
 
   const jobs = createBackfillJobs({
@@ -355,6 +376,7 @@ function rig(
     ...(table.maxInFlight === undefined ? {} : { maxInFlight: table.maxInFlight }),
     clock,
     cursors,
+    lostFeed: cursors,
     log: () => log,
     runs: (name) => ({ log: runs, source: `${PROJECT_ID}:${name}` }),
     reviews: (name) => reviewsOf(new FakeReviewQueue(), `${PROJECT_ID}:${name}`),
@@ -814,6 +836,24 @@ describe("a backfill job stopped", () => {
     await flush();
     expect(t.queue.enqueued).toEqual([]);
     expect(t.cursors.saves).toEqual([]);
+  });
+
+  it("sets a saved place aside and starts from the top when the source's change feed was lost, says so, and removes the row at its end", async () => {
+    const t = rig();
+    const lost = lostRun(PROJECT_ID, "listings");
+    t.cursors.seed(ALL_V1, { cursor: "11", done: false });
+    t.cursors.seed(lost, lostPassProgress({ at: START_MS, queued: 0, left: 3 }));
+
+    const waiting = await t.estimated();
+    // Every record is counted, not only those after the saved place.
+    expect(waiting.estimate?.records).toBe(30);
+    expect(t.lines).toContain(
+      "listings: The change feed was lost, so this backfill starts from the top, not from the saved place.",
+    );
+    await t.jobs.start("listings", waiting.token ?? "");
+    await t.reaches("finished");
+    expect(t.queue.enqueued).toEqual(range(30, 1));
+    expect(t.cursors.has(lost)).toBe(false);
   });
 
   it("on request while it runs: after the page in hand, its place saved, and the next job resumes after it", async () => {

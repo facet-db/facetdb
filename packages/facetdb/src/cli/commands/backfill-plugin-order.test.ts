@@ -368,6 +368,8 @@ describe("the worker's backfill job", () => {
       beat: () => Promise.resolve(),
       backfillFinished: () => Promise.resolve(),
       backfillFailed: () => Promise.resolve(),
+      feedLost: () => Promise.resolve(),
+      feedChecked: () => Promise.resolve(),
     };
     const lines: string[] = [];
     const runs = new FakeRunLog();

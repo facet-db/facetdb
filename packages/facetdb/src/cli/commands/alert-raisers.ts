@@ -4,9 +4,11 @@ import {
   type AlertStore,
   type Alerts,
   type Clock,
+  changeFeedLostKey,
   type DoctorCheck,
   EngineRefusal,
   eventKey,
+  leftConfigWords,
   type PassReport,
   type QuestionSet,
   RETRY_EVERY_MS,
@@ -54,7 +56,8 @@ import { questionSetOf } from "./database.ts";
  *    refusal's cause. A source that came back with nothing to write or read keeps its alert open
  *    (raised once, not raised again, since nothing fails) until its first write or read;
  *  - a source taken out of the file has its alert resolved when the file without it loads, and
- *    nothing raised for it after (its last pass, a stop).
+ *    nothing raised for it after (its last pass, a stop); so has its Change feed lost,
+ *    whose fix names it.
  * Under `--once` nothing here runs but the question-set raise: the run exits with a failed loop's
  * error, and could never resolve an alert it raised.
  *
@@ -771,9 +774,18 @@ export function createAlertRaisers(deps: AlertRaisersDeps): AlertRaisers {
         raisedStopped.delete(name);
         track(name, "its Source stopped alert could not be resolved", async () => {
           await Promise.all(before);
-          await alerts.resolve(stoppedKey(name));
+          // Not "runs again": it is no longer read at all.
+          await alerts.resolve(stoppedKey(name), { why: leftConfigWords(name, "source_stopped") });
           // Its row kept after the resolve holds nothing for a source no longer read.
           await alerts.dropKept(stoppedKey(name), { anyTime: true });
+        });
+        // Its fix names a source the file no longer has.
+        track(name, "its Change feed lost alert could not be resolved", async () => {
+          await Promise.all(before);
+          // Its records are not asked: the words say only that the alert is closed.
+          return alerts.resolve(changeFeedLostKey({ project, source: name }), {
+            why: leftConfigWords(name, "change_feed_lost"),
+          });
         });
       }
       inFile = names;

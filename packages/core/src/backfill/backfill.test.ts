@@ -998,6 +998,8 @@ describe("backfill alerts", () => {
           told.push(`failed ${failed} ${question}`);
           return Promise.resolve();
         },
+        feedLost: () => Promise.resolve(),
+        feedChecked: () => Promise.resolve(),
       },
     };
   }

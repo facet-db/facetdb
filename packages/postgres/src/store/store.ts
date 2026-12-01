@@ -4,6 +4,7 @@ import {
   type Clock,
   type CursorStore,
   type DecisionLog,
+  type LostFeedRows,
   nextVersion,
   type QuestionSet,
   type QuestionSetVersion,
@@ -108,7 +109,8 @@ export type SourceKind = "plugin" | "plugin-source" | "api";
 export type Store = {
   readonly usage: UsageStore;
   readonly alerts: AlertStore;
-  readonly cursors: CursorStore;
+  /** With the removal of a source's `lost:` row a finished whole-set backfill read. */
+  readonly cursors: CursorStore & LostFeedRows;
   readonly credentials: CredentialStore;
   readonly apiKeys: ApiKeyStore;
   /** The review queue of every source: the worker keeps it, the review screens read it. */

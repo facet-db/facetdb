@@ -381,6 +381,7 @@ describe("the kinds the code resolves", () => {
       "connector_lost_access",
       "action_credential_refused",
       "source_stopped",
+      "change_feed_lost",
     ]);
     const lost = eventKey(eventOf("connector_lost_access"));
     expect((await alerts.resolve(lost)).status).toBe("resolved");
@@ -432,6 +433,7 @@ describe("severities", () => {
       action_gave_up: "warning",
       action_credential_refused: "warning",
       source_stopped: "critical",
+      change_feed_lost: "warning",
     });
   });
 });

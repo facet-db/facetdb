@@ -205,6 +205,8 @@ function rig() {
     },
     backfillFinished: () => Promise.resolve(),
     backfillFailed: () => Promise.resolve(),
+    feedLost: () => Promise.resolve(),
+    feedChecked: () => Promise.resolve(),
   });
   const down = (name: string) => name === "orders" && state.ordersDown;
 

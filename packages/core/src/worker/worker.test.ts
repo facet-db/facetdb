@@ -1312,6 +1312,8 @@ describe("telling the alerts module", () => {
         beat: () => tell("beat"),
         backfillFinished: () => tell("backfill finished"),
         backfillFailed: () => tell("backfill failed"),
+        feedLost: () => tell("feed lost"),
+        feedChecked: () => tell("feed checked"),
       },
     };
   }

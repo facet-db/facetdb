@@ -238,6 +238,9 @@ export async function wireBackfill(wiring: BackfillWiring): Promise<BackfillDeps
     }),
     clock,
     cursorStore: store.cursors,
+    // A whole-set run from the top that finishes removes the `lost:` row it read at its start,
+    // unchanged, and resolves Change feed lost.
+    lostFeed: store.cursors,
     log: store.log(sourceId),
     questionSet,
     version: version.version,

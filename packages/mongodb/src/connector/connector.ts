@@ -7,9 +7,11 @@ import {
   type CursorStore,
   EngineRefusal,
   type EngineTarget,
+  type FeedLoss,
   lostPassProgress,
   lostRun,
   type OpenConnector,
+  type OpenOptions,
   parseCurrent,
   type ReadResult,
   type ReadRow,
@@ -134,6 +136,11 @@ export type MongoConnectorDeps = {
   readonly allowInsecure: boolean;
   /** Where the connector says what no return value can: a lost token, a document it cannot key. */
   readonly warn: (line: string) => void;
+  /**
+   * Told the figures of each completed lost-token pass, after its row is saved, and not awaited:
+   * the watch follows changes meanwhile.
+   */
+  readonly feedLost?: OpenOptions["feedLost"];
   /** Names this worker's claims; a fresh id when absent. */
   readonly workerId?: string;
   /** Opens the worker's connection: the mongodb driver by default, a test passes its own. */
@@ -712,7 +719,27 @@ export async function createMongoConnector(
     warn(
       `${target.source}: the pass over ${label} is done: of ${read} documents read, it queued ${queuedCount} it had answered whose state changed, and left ${left} it never answered for facetdb backfill --source ${target.source}; following changes`,
     );
+    tellFeedLost({ source: target.source, at, queued: queuedCount, left });
     return feed;
+  }
+
+  /**
+   * The pass's figures to `feedLost`, after its row is saved (a worker that stops in between raises
+   * it from the row at its next open). Not awaited, so an alert's store or channel never holds the
+   * watch; a callback that fails is said once, in fixed words, and the watch goes on.
+   */
+  function tellFeedLost(loss: FeedLoss): void {
+    const told = deps.feedLost;
+    if (told === undefined) {
+      return;
+    }
+    Promise.resolve()
+      .then(() => told(loss))
+      .catch(() => {
+        warn(
+          `${target.source}: the Change feed lost alert could not be raised; the line before this one says what the pass did`,
+        );
+      });
   }
 
   async function* watch(): AsyncGenerator<readonly RecordKey[], void, undefined> {

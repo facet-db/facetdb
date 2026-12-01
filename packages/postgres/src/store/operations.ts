@@ -9,6 +9,7 @@ import {
   type BackfillProgress,
   type CursorStore,
   type HeldMessage,
+  type LostFeedRows,
   type QuietSummaryState,
   type UsageStore,
 } from "@facetdb/core";
@@ -332,9 +333,23 @@ export function createAlertStore(client: SqlClient): AlertStore {
   };
 }
 
-/** `facetdb.cursors` as core's `CursorStore`: where a backfill run resumes after a restart. */
-export function createCursorStore(client: SqlClient): CursorStore {
+/**
+ * `facetdb.cursors` as core's `CursorStore`: where a backfill run resumes after a restart; and, for
+ * a whole-set backfill that finished, the removal of the source's `lost:` row it read.
+ */
+export function createCursorStore(client: SqlClient): CursorStore & LostFeedRows {
   return {
+    async dropIf(run, expected) {
+      // That one key, compared whole, and only as it was read: a pass that saved since keeps its row.
+      const rows = await client.query(
+        `delete from facetdb.cursors
+          where run = $1 and cursor is not distinct from $2 and done = $3
+          returning run`,
+        [run, expected.cursor, expected.done],
+      );
+      return rows.length > 0;
+    },
+
     async load(run) {
       const rows = await client.query("select cursor, done from facetdb.cursors where run = $1", [
         run,

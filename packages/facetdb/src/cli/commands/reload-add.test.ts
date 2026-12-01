@@ -197,6 +197,8 @@ function rig(initial: ProjectConfig = PROJECT) {
     },
     backfillFinished: () => Promise.resolve(),
     backfillFailed: () => Promise.resolve(),
+    feedLost: () => Promise.resolve(),
+    feedChecked: () => Promise.resolve(),
   });
 
   const fleet = createFleet({

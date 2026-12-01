@@ -85,6 +85,8 @@ function alertsTold(): { readonly signals: AlertSignals; readonly finished: numb
         return Promise.resolve();
       },
       backfillFailed: () => Promise.resolve(),
+      feedLost: () => Promise.resolve(),
+      feedChecked: () => Promise.resolve(),
     },
   };
 }

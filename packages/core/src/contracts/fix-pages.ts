@@ -171,6 +171,7 @@ export const FIX_CODES_BY_AREA = {
     "backfill-paused",
     "backfill-plugin",
     "backfill-stopped",
+    "change-feed-lost",
     "from-log-question",
     "pace",
   ],

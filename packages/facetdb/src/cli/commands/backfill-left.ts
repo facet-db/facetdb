@@ -22,6 +22,13 @@ export type LeftOver = {
 
 export const NOTHING_LEFT: LeftOver = { queued: 0, skipped: 0 };
 
+/**
+ * Said by `facetdb backfill` and the studio's job when a whole-set run sets an earlier run's saved
+ * place aside because the source's change feed was lost and left records unasked.
+ */
+export const FROM_TOP_AFTER_LOST_FEED =
+  "The change feed was lost, so this backfill starts from the top, not from the saved place.";
+
 export function leftOver(deferred: BackfillReport["deferred"]): LeftOver {
   let queued = 0;
   let skipped = 0;

@@ -333,6 +333,8 @@ async function rigOf(count: number, pageSize: number): Promise<Rig> {
       alerts.push(`failed: ${summary.failed}`);
       return Promise.resolve();
     },
+    feedLost: () => Promise.resolve(),
+    feedChecked: () => Promise.resolve(),
   };
   const first = await store.questionSets.record(ID, setOf(["not_priority"]));
 

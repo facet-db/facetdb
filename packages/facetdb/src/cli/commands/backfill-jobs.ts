@@ -8,6 +8,7 @@ import {
   createBackfill,
   DEFAULT_BACKFILL_PACE,
   type DecisionLog,
+  type LostFeedRows,
   type ModelProvider,
   type OpenConnector,
   type RunRecorder,
@@ -23,6 +24,7 @@ import type {
 import { costWords } from "./backfill-cost.ts";
 import {
   addedQuestionsEnd,
+  FROM_TOP_AFTER_LOST_FEED,
   type LeftOver,
   leftOver,
   NOTHING_LEFT,
@@ -104,6 +106,11 @@ export type BackfillJobsDeps = {
   readonly maxInFlight?: number;
   readonly clock: Clock;
   readonly cursors: CursorStore;
+  /**
+   * The store's door to a source's `lost:` row, which a whole set that ran from the top to its end
+   * removes, unchanged, resolving Change feed lost. Absent, a job leaves both alone.
+   */
+  readonly lostFeed?: LostFeedRows;
   /** The source's decision log, by the source's name. */
   readonly log: (name: string) => DecisionLog;
   /** The run log's rows of a source's backfill pages. */
@@ -484,6 +491,7 @@ export function createBackfillJobs(deps: BackfillJobsDeps): BackfillJobs {
         worker: deps.provider,
         clock,
         cursorStore: deps.cursors,
+        ...(deps.lostFeed === undefined ? {} : { lostFeed: deps.lostFeed }),
         log: deps.log(job.source),
         questionSet: loop.questionSet,
         version: loop.version,
@@ -503,6 +511,8 @@ export function createBackfillJobs(deps: BackfillJobsDeps): BackfillJobs {
         ...(deps.maxInFlight === undefined ? {} : { maxInFlight: deps.maxInFlight }),
         ...(job.questions === null ? {} : { onlyQuestions: job.questions }),
         signal: job.halt.signal,
+        // A lost change feed's left records may lie before an earlier run's saved place.
+        onFromTop: () => print(`${job.source}: ${FROM_TOP_AFTER_LOST_FEED}`),
         onEstimate: (estimate) => waitForStart(job, estimate),
         onPage: (page) => {
           job.counts = {

@@ -39,6 +39,7 @@ export type {
   EnginePlan,
   EngineTarget,
   EngineVoice,
+  FeedLoss,
   InspectedColumn,
   InspectOptions,
   InspectResult,

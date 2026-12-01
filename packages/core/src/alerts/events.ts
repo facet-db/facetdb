@@ -23,6 +23,9 @@ export const ALERT_KINDS = [
   "action_credential_refused",
   // A table or plugin source's loop stopped by itself; a later pass of it that works resolves it.
   "source_stopped",
+  // A change feed could not resume (MongoDB's change stream; SQL Server's Change Tracking); a
+  // whole-set backfill's finish for the source resolves it.
+  "change_feed_lost",
 ] as const;
 
 export type AlertKind = (typeof ALERT_KINDS)[number];
@@ -39,7 +42,9 @@ export type AlertSeverity = ChannelMessage["severity"];
  * as it is raised, and nothing later says it is back. `action_credential_refused` is resolved by
  * the outbox's next delivered try of that plugin on that source. `source_stopped` is resolved at
  * the worker's 5-minute look once a pass of the source begun after the alert has run: its loop runs
- * again.
+ * again. `change_feed_lost` is resolved by a whole-set backfill of the source that read from the
+ * top after the loss's row was saved and finished with that row unchanged, by a later pass that
+ * left nothing, or by the load of a config without the source (`change-feed-lost.ts`).
  */
 export const RESOLVABLE_ALERT_KINDS: readonly AlertKind[] = [
   "model_failing",
@@ -47,6 +52,7 @@ export const RESOLVABLE_ALERT_KINDS: readonly AlertKind[] = [
   "connector_lost_access",
   "action_credential_refused",
   "source_stopped",
+  "change_feed_lost",
 ];
 
 /**
@@ -73,6 +79,7 @@ export const ALERT_SEVERITY: Readonly<Record<AlertKind, AlertSeverity>> = {
   action_gave_up: "warning",
   action_credential_refused: "warning",
   source_stopped: "critical",
+  change_feed_lost: "warning",
 };
 
 /** No heartbeat for this long and the worker is not running. */
@@ -119,6 +126,7 @@ export const ALERT_TITLES: Readonly<Record<AlertKind, string>> = {
   action_gave_up: "Action gave up",
   action_credential_refused: "Action credential refused",
   source_stopped: "Source stopped",
+  change_feed_lost: "Change feed lost",
 };
 
 /** A source whose loop stopped by itself, as the worker's fleet holds it. */
@@ -348,12 +356,17 @@ export function sourceStoppedEvent(
 
 /**
  * What the resolved message says happened: a stopped source's own short line, never its old cause;
- * every other kind's raise again, marked resolved.
+ * a lost change feed's, what ended it; every other kind's raise again, marked resolved.
  */
 function resolvedWhat(event: AlertEvent): string {
-  return event.kind === "source_stopped"
-    ? `${event.source} runs again.`
-    : `Resolved: ${event.what}`;
+  switch (event.kind) {
+    case "source_stopped":
+      return `${event.source} runs again.`;
+    case "change_feed_lost":
+      return `Every record the lost change feed of ${event.source} left is now queued or answered.`;
+    default:
+      return `Resolved: ${event.what}`;
+  }
 }
 
 function placeOf(event: AlertEvent): string {
@@ -371,12 +384,23 @@ export function alertMessage(event: AlertEvent): ChannelMessage {
   };
 }
 
-/** The message a channel delivers, once, when the event is over. */
-export function resolvedMessage(event: AlertEvent): ChannelMessage {
+/**
+ * The message a channel delivers, once, when the event is over: `why`, when the resolve gives one
+ * (a source taken out of the config), in place of the kind's own words.
+ */
+export function resolvedMessage(event: AlertEvent, why?: string): ChannelMessage {
   return {
     kind: "system-alert",
     severity: "information",
-    text: `${resolvedWhat(event)} ${placeOf(event)}`,
+    text: `${why ?? resolvedWhat(event)} ${placeOf(event)}`,
     link: event.link,
   };
+}
+
+/**
+ * What the resolved message of a source's alert says when the source left the config: the problem
+ * is not mended, but no longer one FacetDB watches.
+ */
+export function leftConfigWords(source: string, kind: AlertKind): string {
+  return `${source} is no longer in the config, so its ${ALERT_TITLES[kind]} alert is closed.`;
 }
