@@ -31,6 +31,7 @@ export type {
 export { CUT_WORDS, driverWords } from "./driver-words.ts";
 export type {
   DatabaseEngine,
+  DatabaseLock,
   DoctorCheck,
   DoctorDeps,
   EngineDeps,

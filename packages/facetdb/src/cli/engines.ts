@@ -309,6 +309,40 @@ export function schemeOf(url: string): string | undefined {
   return scheme;
 }
 
+/**
+ * Loopback names and addresses as `URL` writes them (`localhost`, 127.0.0.0/8, `[::1]`), as the
+ * libSQL engine reads them (libsql/server.ts); a `*.localhost` name is not one.
+ */
+function isLoopback(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/**
+ * How a libSQL server on this machine is written, for an `http:` or `https:` connection string to a
+ * loopback host that names no engine: `http://localhost:9000` is `libsql://localhost:9000?tls=0`,
+ * `https://127.0.0.1:8443` is `libsql://127.0.0.1:8443`. Only the host and port are kept, never a
+ * user, a password, a path or a parameter. The port is always written (80 or 443 when the URL gives
+ * none, which `URL` drops): the libSQL client refuses `?tls=0` without one. Undefined otherwise.
+ */
+export function localLibsql(url: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return undefined;
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    !isLoopback(parsed.hostname)
+  ) {
+    return undefined;
+  }
+  const plain = parsed.protocol === "http:";
+  const port = parsed.port === "" ? (plain ? "80" : "443") : parsed.port;
+  return `libsql://${parsed.hostname}:${port}${plain ? "?tls=0" : ""}`;
+}
+
 /** The database a connection string's scheme names, from the static table; nothing is loaded. */
 export function databaseOf(url: string): KnownDatabase | undefined {
   const scheme = schemeOf(url);
@@ -404,12 +438,17 @@ export async function engineFor(
   if (entry !== undefined) {
     return entry.load();
   }
+  // A plain http: URL to this machine is most likely a local libSQL server.
+  const local =
+    database === undefined && entries.some((one) => one.key === "libsql")
+      ? localLibsql(url)
+      : undefined;
   throw new CliError(
     "unknown-scheme",
     database === undefined
       ? `the connection string names no database FacetDB connects to${scheme === undefined ? " (it has no scheme, such as postgres://)" : ` (its scheme is ${scheme}:)`}; the engines registered here read ${registered(entries)}`
       : `the connection string is ${database.name}'s (${scheme}:), and no ${database.name} engine is registered here; the engines registered here read ${registered(entries)}`,
-    `use a connection string one of those engines reads; the databases FacetDB connects to, and the scheme each one's string starts with, are at ${DATABASES_PAGE}`,
+    `${local === undefined ? "" : `a libSQL server on this machine is written ${local}; otherwise `}use a connection string one of those engines reads; the databases FacetDB connects to, and the scheme each one's string starts with, are at ${DATABASES_PAGE}`,
   );
 }
 

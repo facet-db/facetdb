@@ -1,7 +1,16 @@
 import type { EnginePlan, PlanLock, PlanLocks, PlanResult } from "@facetdb/core";
 import { FakeEngine } from "@facetdb/core/testing";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { env, facetdb, noul, type ProjectConfig, sourceCall } from "../../config/index.ts";
+import { createSqliteEngine } from "@facetdb/sqlite";
+import { type TemporaryDatabase, temporaryDatabase } from "@facetdb/sqlite/testing";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  env,
+  facetdb,
+  noul,
+  type ProjectConfig,
+  type QuestionDraft,
+  sourceCall,
+} from "../../config/index.ts";
 import { lazyEngine } from "../engines.ts";
 import { runInProcess } from "../program.ts";
 import {
@@ -359,6 +368,242 @@ describe("the words of a lock line", () => {
         "postgres",
       ),
     ).toEqual(["Locks: none."]);
+  });
+});
+
+/** The header over a SQLite file's steps: its own wait, and nothing kept when a step stops. */
+const FILE_HEADER =
+  "Locks (each step waits at most 5 s for the database's write lock, then migrate stops; a stopped step changes nothing):";
+/** The same, where the install first puts the file in WAL mode. */
+const FILE_HEADER_WAL =
+  "Locks (each step waits at most 5 s for the database's write lock, then migrate stops; a stopped step changes nothing, though an install may keep the file's switch to WAL):";
+/** The header over a libSQL server's steps: the server decides how long they wait. */
+const SERVER_HEADER =
+  "Locks (each step waits for the database's write lock as long as the server allows, then migrate stops; a stopped step changes nothing):";
+
+describe("a whole database's lock (SQLite and libSQL)", () => {
+  const plan = (step: "install" | "prune", locks: readonly PlanLock[]): EnginePlan => ({
+    statements: [{ database: "source", purpose: "columns", text: "select 1" }],
+    transactional: true,
+    removes: [],
+    keeps: [],
+    notes: [],
+    locks: { listed: locks.map((lock) => ({ ...lock, step })) },
+  });
+  const file: PlanLock = {
+    step: "install",
+    table: "the file ./app.db",
+    mode: "no writes",
+    rows: "none",
+    database: { waitMs: 5_000, readsGoOn: true },
+  };
+  const server: PlanLock = {
+    ...file,
+    table: "the libSQL database at listings-acme.turso.io",
+    database: { readsGoOn: true, roundTrips: 14 },
+  };
+  const rewrite = (rows: PlanLock["rows"], more: Partial<PlanLock> = {}): PlanLock => ({
+    step: "prune",
+    table: "listings",
+    mode: "no writes",
+    rows,
+    ...more,
+  });
+  const section = (prune: readonly PlanLock[] | undefined, install: readonly PlanLock[]) =>
+    lockSection(
+      { listed: [] },
+      [
+        {
+          source: "listings",
+          prune: prune === undefined ? undefined : plan("prune", prune),
+          install: plan("install", install),
+        },
+      ],
+      "sqlite",
+    );
+
+  it("a file: its own header, the writes that wait, then each table a prune rewrites", () => {
+    expect(section([file, rewrite(1_240, { ceiling: true })], [file])).toEqual([
+      FILE_HEADER,
+      "  prune of listings: writes to the file ./app.db wait until the script commits; reads go on",
+      "  prune of listings: rewrites listings: at most 1,240 rows",
+      "  install of listings: writes to the file ./app.db wait until the script commits; reads go on",
+    ]);
+  });
+
+  it("a file outside WAL mode: the prune's reads may wait too, and a stopped install may keep the switch to WAL", () => {
+    const prune: PlanLock = { ...file, database: { waitMs: 5_000, readsGoOn: false } };
+    const install: PlanLock = {
+      ...file,
+      database: { waitMs: 5_000, readsGoOn: true, stopKeeps: "the file's switch to WAL" },
+    };
+    expect(section([prune, rewrite("unknown")], [install])).toEqual([
+      FILE_HEADER_WAL,
+      "  prune of listings: writes to the file ./app.db wait until the script commits; reads may wait too",
+      "  prune of listings: rewrites listings: its size is not known",
+      "  install of listings: writes to the file ./app.db wait until the script commits; reads go on",
+    ]);
+  });
+
+  it("a libSQL server: no number for its wait, and the most round trips the lock is held for", () => {
+    expect(section(undefined, [server])).toEqual([
+      SERVER_HEADER,
+      "  install of listings: writes to the libSQL database at listings-acme.turso.io wait until the script commits (up to 14 round trips); reads go on",
+    ]);
+  });
+
+  it("the Postgres store's header stays above its own lines, the file's above the source's", () => {
+    const made: PlanLock = {
+      step: "store",
+      table: "facetdb.decisions",
+      mode: "no writes",
+      rows: 240,
+    };
+    expect(
+      lockSection(
+        { listed: [made] },
+        [{ source: "listings", prune: undefined, install: plan("install", [file]) }],
+        "sqlite",
+      ),
+    ).toEqual([
+      HEADER,
+      "  store step, facetdb.decisions: blocks writes until the store step ends; about 240 rows (Postgres's estimate)",
+      FILE_HEADER,
+      "  install of listings: writes to the file ./app.db wait until the script commits; reads go on",
+    ]);
+  });
+
+  it.each([
+    [{ rows: 0 }, "no rows"],
+    [{ rows: 1, ceiling: true }, "at most 1 row"],
+    [{ rows: 2_500_000, ceiling: true }, "at most 2.5M rows"],
+    [{ rows: 1_240 }, "about 1,240 rows"],
+    [{ rows: "unknown" }, "its size is not known"],
+    [
+      { rows: 1_240, ceiling: true, rewrites: 3 },
+      "rewrites listings 3 times: at most 1,240 rows each",
+    ],
+    [{ rows: "unknown", rewrites: 3 }, "rewrites listings 3 times: its size is not known"],
+  ] as const)("%o: %s", (more, words) => {
+    const line = section([file, rewrite(more.rows, more)], [])[2];
+    expect(line).toBe(
+      words.startsWith("rewrites")
+        ? `  prune of listings: ${words}`
+        : `  prune of listings: rewrites listings: ${words}`,
+    );
+  });
+});
+
+describe("migrate on a SQLite file prints the file's lock", () => {
+  let app: TemporaryDatabase;
+
+  beforeEach(() => {
+    app = temporaryDatabase();
+    const db = app.open();
+    db.exec("create table listings (id integer primary key, title text)");
+    db.close();
+  });
+
+  afterEach(() => {
+    app.remove();
+  });
+
+  /** The listings source on the test's file, asking `questions`. */
+  function onFile(questions: { readonly [name: string]: QuestionDraft }): ProjectConfig {
+    return facetdb({
+      model: "jev-1.14.0",
+      sources: [
+        { name: "listings", database: app.path, table: "listings", read: ["title"], questions },
+      ],
+    });
+  }
+
+  function onSqlite(argv: readonly string[], project: ProjectConfig, answers?: readonly string[]) {
+    return runInProcess(
+      [...argv, "--admin-url", app.path],
+      {
+        projectDir: "/work/listings-app",
+        env: { DATABASE_URL: STORE_URL, FACETDB_SECRET: TEST_SECRET },
+        loadConfig: () => Promise.resolve(project),
+        engines: [
+          ...postgresEngines(world.connect),
+          lazyEngine("sqlite", () => Promise.resolve(createSqliteEngine())),
+        ],
+        connect: world.connect,
+        ...(answers === undefined ? {} : { answers }),
+      },
+      COMMANDS,
+    );
+  }
+
+  const fileLine = (step: string, reads = "reads go on") =>
+    `  ${step} of listings: writes to the file ${app.path} wait until the script commits; ${reads}`;
+
+  it("in --dry-run and before the confirmation, under its own header; a prune's rewrites; a file outside WAL; a plan with nothing to run prints none", async () => {
+    const two = onFile({
+      is_scam: noul("Is this listing a scam?"),
+      is_spam: noul("Is this listing spam?"),
+    });
+    // A fresh store and a file not yet in WAL mode: the store's lines under Postgres's header,
+    // the file's under its own.
+    const dry = await onSqlite(["migrate", "--dry-run"], two);
+    expect(dry.code, dry.stderr).toBe(0);
+    expect(dry.stdout).toMatch(
+      new RegExp(
+        `\n${literally(HEADER)}\n {2}store step: creates \\d+ tables in facetdb\n${literally(FILE_HEADER_WAL)}\n${literally(fileLine("install"))}\nDry run: nothing was changed.\n$`,
+      ),
+    );
+    const done = await onSqlite(["migrate", "--yes"], two);
+    expect(done.code, done.stderr).toBe(0);
+    const db = app.open();
+    db.exec("insert into listings (id, title) values (1, 'bike'), (2, 'car'), (3, 'flat')");
+    db.close();
+
+    const one = onFile({ is_scam: noul("Is this listing a scam?") });
+    // Before the confirmation, refused: the list is the last thing printed. is_spam's two
+    // columns rewrite the table twice.
+    const pruning = await onSqlite(["migrate", "--prune"], one, ["no"]);
+    expect(pruning.code).toBe(1);
+    expect(pruning.stdout).toContain(
+      `\n${FILE_HEADER}\n${fileLine("prune")}\n  prune of listings: rewrites listings 2 times: at most 3 rows each\n${fileLine("install")}\n`,
+    );
+    expect(pruning.stdout).not.toContain(HEADER);
+    const json = await onSqlite(["migrate", "--prune", "--dry-run", "--json"], one);
+    expect(JSON.parse(json.stdout).sources[0].locks.prune).toEqual({
+      listed: [
+        {
+          step: "prune",
+          table: `the file ${app.path}`,
+          mode: "no writes",
+          rows: "none",
+          database: { waitMs: 5_000, readsGoOn: true },
+        },
+        {
+          step: "prune",
+          table: "listings",
+          mode: "no writes",
+          rows: 3,
+          ceiling: true,
+          rewrites: 2,
+        },
+      ],
+    });
+
+    // The application put the file back in rollback-journal mode: the prune switches nothing, so
+    // reads may wait too; the install switches it first, and a stop may keep that.
+    const back = app.open();
+    back.exec("pragma journal_mode = delete");
+    back.close();
+    const outside = await onSqlite(["migrate", "--prune", "--dry-run"], one);
+    expect(outside.code, outside.stderr).toBe(0);
+    expect(outside.stdout).toContain(
+      `\n${FILE_HEADER_WAL}\n${fileLine("prune", "reads may wait too")}\n  prune of listings: rewrites listings 2 times: at most 3 rows each\n${fileLine("install")}\nDry run`,
+    );
+
+    // Nothing to prune: the prune prints no line, and the install's line stays its own.
+    const nothing = await onSqlite(["migrate", "--prune", "--dry-run"], two);
+    expect(nothing.code, nothing.stderr).toBe(0);
+    expect(nothing.stdout).not.toContain("prune of listings");
   });
 });
 

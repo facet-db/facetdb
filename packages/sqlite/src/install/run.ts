@@ -221,6 +221,20 @@ export type RunClient = RunStatements & {
 };
 
 /**
+ * How many statements `runThrough` sends inside its transaction for `plan`, each a round trip while
+ * the write lock is held: the owner check (one read, two when the owners' table is there already),
+ * each statement after its guard, and the reads of an uninstall's last-run check. Kept beside
+ * `runThrough`, whose sends it counts; a guard that finds a row skips its statement, and the
+ * last-run check stops at the first table left, so for an uninstall it is the most it sends.
+ */
+export function sentInTransaction(plan: EnginePlan, ownersThere: boolean): number {
+  const body = plan.statements.slice(opening(plan));
+  const guards = body.filter((statement) => guardOf(statement) !== undefined).length;
+  const lastRun = plan.removes.filter((object) => object.scope === "run").length;
+  return 1 + (ownersThere ? 1 : 0) + body.length + guards + lastRun;
+}
+
+/**
  * `run` through a client instead of a file (libSQL's client, over the network): the same order, the
  * same guards, the same owner check inside the transaction, the same result. `where` names the
  * database in the words. A libSQL server's plan has no journal mode (the server owns it, so the

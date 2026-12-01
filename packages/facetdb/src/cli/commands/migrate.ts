@@ -1,5 +1,6 @@
 import type {
   DatabaseEngine,
+  DatabaseLock,
   EngineDeps,
   EngineObject,
   EnginePlan,
@@ -222,8 +223,66 @@ function createdLine(step: PlanStep, source: string | undefined, created: readon
 }
 
 /**
+ * A whole database's lock (SQLite and libSQL): `install of listings: writes to the file ./app.db
+ * wait until the script commits; reads go on`, with the most round trips it is held for on a
+ * server, and `reads may wait too` outside WAL mode.
+ */
+function databaseLine(lock: PlanLock, held: DatabaseLock, source: string | undefined): string {
+  const trips =
+    held.roundTrips === undefined
+      ? ""
+      : ` (up to ${held.roundTrips} ${held.roundTrips === 1 ? "round trip" : "round trips"})`;
+  const reads = held.readsGoOn ? "reads go on" : "reads may wait too";
+  return `  ${stepOf(lock.step, source)}: writes to ${lock.table} wait until the script commits${trips}; ${reads}`;
+}
+
+/**
+ * A table a step rewrites under its database lock: `rewrites listings: about 1,200 rows` (the
+ * database's count from its last analysis), `at most 1,200 rows` (a ceiling), `no rows`, or `its
+ * size is not known`; `rewrites listings 3 times: ... each` for three dropped columns.
+ */
+function rewriteLine(lock: PlanLock, source: string | undefined): string {
+  const times = lock.rewrites === undefined ? "" : ` ${lock.rewrites} times`;
+  const each = lock.rewrites === undefined ? "" : " each";
+  const rows =
+    lock.rows === 0
+      ? "no rows"
+      : typeof lock.rows === "number"
+        ? `${lock.ceiling === true ? "at most" : "about"} ${short(lock.rows)} ${lock.rows === 1 ? "row" : "rows"}${each}`
+        : "its size is not known";
+  return `  ${stepOf(lock.step, source)}: rewrites ${lock.table}${times}: ${rows}`;
+}
+
+/**
+ * The header over the steps that lock a whole database: how long each waits for the write lock (the
+ * file's wait, or the server's own, never given a number), that migrate then stops, and what such a
+ * stop keeps.
+ */
+function databaseHeader(locks: readonly PlanLock[]): string {
+  const waits = locks.map((lock) => lock.database?.waitMs);
+  const longest = Math.max(...waits.map((ms) => ms ?? Number.POSITIVE_INFINITY));
+  const wait = Number.isFinite(longest)
+    ? `waits at most ${longest / 1000} s for the database's write lock`
+    : "waits for the database's write lock as long as the server allows";
+  const keeper = locks.find((lock) => lock.database?.stopKeeps !== undefined);
+  const keeps =
+    keeper === undefined
+      ? ""
+      : `, though ${keeper.step === "install" ? "an install" : "a prune"} may keep ${keeper.database?.stopKeeps}`;
+  return `Locks (each step ${wait}, then migrate stops; a stopped step changes nothing${keeps}):`;
+}
+
+/** The lock on the whole database a step's list holds, if it holds one (SQLite, libSQL). */
+function wholeOf(locks: PlanLocks | undefined): PlanLock | undefined {
+  return locks === undefined || "unlisted" in locks
+    ? undefined
+    : locks.listed.find((lock) => lock.database !== undefined);
+}
+
+/**
  * One step's lines: its new tables folded into one line, then each table it locks; or, when its
- * list could not be made, why, in one line (its secrets hidden by `hide`).
+ * list could not be made, why, in one line (its secrets hidden by `hide`). A step that locks its
+ * whole database says so in one line, then each table it rewrites.
  */
 function stepLines(
   step: PlanStep,
@@ -234,6 +293,13 @@ function stepLines(
 ): readonly string[] {
   if ("unlisted" in locks) {
     return [`  ${stepOf(step, source)}: could not list this step's locks: ${hide(locks.unlisted)}`];
+  }
+  const whole = wholeOf(locks);
+  if (whole?.database !== undefined) {
+    return [
+      databaseLine(whole, whole.database, source),
+      ...locks.listed.filter((lock) => lock !== whole).map((lock) => rewriteLine(lock, source)),
+    ];
   }
   const created = locks.listed.filter((lock) => lock.rows === "empty");
   return [
@@ -274,7 +340,8 @@ function databaseOf(engine: string): string {
  * says what any lock does while it waits, with the scripts' own lock timeout. A plan whose engine
  * lists no locks yet prints no list: the whole section is left out when no step has one, and
  * otherwise the plan says so in one line, so its silence never reads as "no lock"; a list that
- * could not be made says why. Nothing listed at all: it says none.
+ * could not be made says why. Nothing listed at all: it says none. The steps that lock a whole
+ * database (SQLite, libSQL) wait and stop otherwise, so they follow under a header of their own.
  */
 export function lockSection(
   store: PlanLocks,
@@ -292,22 +359,35 @@ export function lockSection(
   if (storeSilent && plans.every(({ plan }) => plan.locks === undefined)) {
     return [];
   }
-  const lines = [
-    ...stepLines("store", undefined, store, "Postgres", hide),
-    ...plans.flatMap(({ source, step, plan }) =>
+  const linesOf = (chosen: typeof plans) =>
+    chosen.flatMap(({ source, step, plan }) =>
       plan.locks === undefined
         ? [
             `  ${stepOf(step, source)}: not listed (the ${engine} engine does not list its locks yet)`,
           ]
         : stepLines(step, source, plan.locks, databaseOf(engine), hide),
-    ),
+    );
+  const wholes = plans.flatMap(({ plan }) => {
+    const whole = wholeOf(plan.locks);
+    return whole === undefined ? [] : [whole];
+  });
+  const lines = [
+    ...stepLines("store", undefined, store, "Postgres", hide),
+    ...linesOf(plans.filter(({ plan }) => wholeOf(plan.locks) === undefined)),
   ];
-  return lines.length === 0
-    ? ["Locks: none."]
-    : [
-        `Locks (each waits at most ${LOCK_WAIT} for the table; new queries queue behind it meanwhile; then migrate stops and changes nothing):`,
-        ...lines,
-      ];
+  const databaseLines = linesOf(plans.filter(({ plan }) => wholeOf(plan.locks) !== undefined));
+  if (lines.length === 0 && databaseLines.length === 0) {
+    return ["Locks: none."];
+  }
+  return [
+    ...(lines.length === 0
+      ? []
+      : [
+          `Locks (each waits at most ${LOCK_WAIT} for the table; new queries queue behind it meanwhile; then migrate stops and changes nothing):`,
+          ...lines,
+        ]),
+    ...(databaseLines.length === 0 ? [] : [databaseHeader(wholes), ...databaseLines]),
+  ];
 }
 
 /**

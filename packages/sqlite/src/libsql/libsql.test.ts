@@ -1,4 +1,5 @@
 import {
+  type DoctorCheck,
   type EngineDeps,
   type EnginePlan,
   EngineRefusal,
@@ -10,17 +11,20 @@ import { FakeClock } from "@facetdb/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { nodeSqliteClient, type SqliteClient } from "../connector/index.ts";
 import { JOURNAL_MODE, NO_USERS, ONE_WORKER, WAL_KEPT, WAL_NOTE } from "../install/index.ts";
-import { type TemporaryDatabase, temporaryDatabase } from "../testing/index.ts";
+import { drain, FakeTime, type TemporaryDatabase, temporaryDatabase } from "../testing/index.ts";
 import {
   connectionOf,
   createLibsqlEngine,
+  DOCTOR_REQUEST_TIMEOUT_MS,
   LIBSQL_DOCTOR_CHECKS,
   type LibsqlConfig,
   type LibsqlDriver,
   type LibsqlResult,
   type LibsqlTransaction,
   libsqlClient,
+  libsqlOpener,
   REQUEST_TIMEOUT_MS,
+  type RequestTimer,
   refusedCredentials,
   SERVER_ACCESS,
   SERVER_JOURNAL,
@@ -340,7 +344,7 @@ describe("the engine through the client", () => {
     expect(engine.checks).toBe(LIBSQL_DOCTOR_CHECKS);
 
     const plan = planned(await engine.planInstall(target(), TURSO, deps));
-    expect(made.configs).toEqual([{ url: TURSO, authToken: TOKEN }]);
+    expect(made.configs).toEqual([{ url: TURSO, authToken: TOKEN, requestTimeoutMs: 30_000 }]);
     // Planning reads, it never writes: no transaction, no exec.
     expect(made.calls.every((one) => one.call === "open" || one.call === "all")).toBe(true);
     expect(plan.statements.map((one) => one.text)).not.toContain(JOURNAL_MODE.text);
@@ -451,7 +455,7 @@ describe("the engine through the client", () => {
     made.configs.splice(0);
     const a = await engine.open(target(), TURSO, { ...deps, workerId: "w1" });
     const b = await engine.open(offers, TURSO, { ...deps, workerId: "w1" });
-    expect(made.configs).toEqual([{ url: TURSO, authToken: TOKEN }]);
+    expect(made.configs).toEqual([{ url: TURSO, authToken: TOKEN, requestTimeoutMs: 30_000 }]);
     expect(await a.claim(1)).toEqual([]);
     const second = await engine.open(target(), TURSO, { ...deps, workerId: "w2" });
     const refused = await second.claim(1).then(
@@ -624,6 +628,107 @@ describe("doctor", () => {
       ["lock", "skip"],
     ]);
     expect(made.configs).toEqual([]);
+  });
+});
+
+/** A `fetch` the server never answers: it waits until its request is aborted. */
+const unanswered = (_request: Request, init?: RequestInit) =>
+  new Promise<Response>((_resolve, reject) => {
+    const signal = init?.signal;
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+
+/** `AbortSignal.timeout` on the fake clock, every duration asked for written down. */
+function fakeTimer(time: FakeTime, asked: number[]): RequestTimer {
+  return (ms) => {
+    asked.push(ms);
+    const controller = new AbortController();
+    void time
+      .sleep(ms)
+      .then(() =>
+        controller.abort(
+          new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+        ),
+      );
+    return controller.signal;
+  };
+}
+
+/** Lets the client's promise chains run until `ready` holds. */
+async function until(ready: () => boolean): Promise<void> {
+  for (let turn = 0; turn < 200 && !ready(); turn += 1) {
+    await drain();
+  }
+  expect(ready()).toBe(true);
+}
+
+describe("doctor's request timeout", () => {
+  it("opens doctor's client with 10 seconds a request, and the worker's, the plans' and the run's with 30", async () => {
+    expect(DOCTOR_REQUEST_TIMEOUT_MS).toBe(10_000);
+    expect(REQUEST_TIMEOUT_MS).toBe(30_000);
+    const made = recorder(LISTINGS);
+    const engine = createLibsqlEngine({ env: ENV, open: made.open });
+    await engine.doctor(target(), TURSO, deps);
+    expect(made.configs).toEqual([{ url: TURSO, authToken: TOKEN, requestTimeoutMs: 10_000 }]);
+    made.configs.splice(0);
+    const plan = planned(await engine.planInstall(target(), TURSO, deps));
+    expect((await engine.run(target(), plan, TURSO, deps)).stopped).toBeUndefined();
+    const worker = await engine.open(target(), TURSO, { ...deps, workerId: "w1" });
+    expect(await worker.claim(1)).toEqual([]);
+    await worker.close();
+    expect(made.configs.map((config) => config.requestTimeoutMs)).toEqual([30_000, 30_000, 30_000]);
+  });
+
+  it("@timing a doctor request the server never answers fails the server check at 10 seconds, its words without the URL or the token", async () => {
+    const time = new FakeTime(START);
+    const asked: number[] = [];
+    const engine = createLibsqlEngine({
+      env: ENV,
+      open: libsqlOpener(unanswered, fakeTimer(time, asked)),
+    });
+    let checks: readonly DoctorCheck[] | undefined;
+    const running = engine.doctor(target(), TURSO, deps).then((done) => {
+      checks = done;
+      return done;
+    });
+    await until(() => asked.length === 1);
+    expect(asked).toEqual([10_000]);
+    await time.advance(9_999);
+    expect(checks).toBeUndefined();
+    await time.advance(1);
+    const [server] = await running;
+    expect(server).toMatchObject({ name: "server", status: "fail", unreachable: true });
+    expect(server?.detail).toBe(
+      "the libSQL server at listings-acme.turso.io did not answer: The operation was aborted due to timeout",
+    );
+    const words = JSON.stringify(checks);
+    expect(words).not.toContain(TURSO);
+    expect(words).not.toContain(TOKEN);
+  });
+
+  it("@timing the client aborts a request at the time its config gives, the worker's 30 seconds when it gives none", async () => {
+    for (const [config, ms] of [
+      [{ url: TURSO, authToken: TOKEN, requestTimeoutMs: REQUEST_TIMEOUT_MS }, 30_000],
+      [{ url: TURSO, authToken: TOKEN }, 30_000],
+      [{ url: TURSO, authToken: TOKEN, requestTimeoutMs: DOCTOR_REQUEST_TIMEOUT_MS }, 10_000],
+    ] as const) {
+      const time = new FakeTime(START);
+      const asked: number[] = [];
+      const client = libsqlOpener(unanswered, fakeTimer(time, asked))(config);
+      let failed: unknown;
+      const reading = client.all("select 1").catch((error: unknown) => {
+        failed = error;
+      });
+      await until(() => asked.length === 1);
+      expect(asked).toEqual([ms]);
+      await time.advance(ms - 1);
+      expect(failed).toBeUndefined();
+      await time.advance(1);
+      await reading;
+      expect(failed).toBeInstanceOf(Error);
+      expect(String(failed)).not.toContain(TOKEN);
+      expect(String(failed)).not.toContain(TURSO);
+    }
   });
 });
 

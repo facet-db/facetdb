@@ -3,14 +3,17 @@
 // its doctor. Imported as @facetdb/sqlite/libsql, so the driver loads only for a libSQL source,
 // never for a SQLite file.
 export {
+  DOCTOR_REQUEST_TIMEOUT_MS,
   type LibsqlConfig,
   type LibsqlDriver,
   type LibsqlResult,
   type LibsqlTransaction,
   libsqlClient,
+  libsqlOpener,
   type OpenLibsql,
   openLibsql,
   REQUEST_TIMEOUT_MS,
+  type RequestTimer,
   timedFetch,
 } from "./client.ts";
 export { LIBSQL_DOCTOR_CHECKS, refusedCredentials } from "./doctor.ts";

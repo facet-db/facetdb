@@ -8,7 +8,7 @@ import {
   sqliteCheck,
 } from "../engine/index.ts";
 import { textOf } from "../install/index.ts";
-import type { OpenLibsql } from "./client.ts";
+import { DOCTOR_REQUEST_TIMEOUT_MS, type OpenLibsql } from "./client.ts";
 import {
   connectionOf,
   type Environment,
@@ -131,7 +131,12 @@ export async function libsqlDoctor(
   ];
   let client: SqliteClient;
   try {
-    client = open({ url: server.url, ...(token === undefined ? {} : { authToken: token.value }) });
+    // Doctor's client gives a request 10 seconds, the worker's 30.
+    client = open({
+      url: server.url,
+      ...(token === undefined ? {} : { authToken: token.value }),
+      requestTimeoutMs: DOCTOR_REQUEST_TIMEOUT_MS,
+    });
   } catch (error) {
     return unanswered(error);
   }

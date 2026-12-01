@@ -12,6 +12,8 @@ export {
   textOf,
 } from "./catalog.ts";
 export { keyOf, NO_USERS, ONE_WORKER, planInstall, WAL_NOTE } from "./install.ts";
+// What migrate says a plan locks.
+export { planLocks, withLocks } from "./locks.ts";
 // FacetDB's columns a table rebuild copied without their marks.
 export {
   absentColumns,
@@ -33,6 +35,7 @@ export {
   render,
   run,
   runThrough,
+  sentInTransaction,
 } from "./run.ts";
 export {
   beforeTransaction,

@@ -20,8 +20,9 @@ import {
   render,
   runThrough,
   type SqliteQuery,
+  withLocks,
 } from "../install/index.ts";
-import { type LibsqlConfig, type OpenLibsql, openLibsql } from "./client.ts";
+import { type LibsqlConfig, type OpenLibsql, openLibsql, REQUEST_TIMEOUT_MS } from "./client.ts";
 import { LIBSQL_DOCTOR_CHECKS, libsqlDoctor } from "./doctor.ts";
 import { forServer } from "./plan.ts";
 import {
@@ -41,7 +42,10 @@ import {
  *   before it connects; the token comes from the environment it is made with, never the config.
  * - The plans are SQLite's, read through the client, with the journal mode left out (the server
  * owns
- *   it, libsql/plan.ts); `run` is the same order through the client, inside `begin immediate`.
+ *   it, libsql/plan.ts); `run` is the same order through the client, inside `begin immediate`. The
+ *   install and prune plans say what they lock: the database's writes, named by its
+ *   host, for the statements the run sends, each a round trip.
+ * - Doctor's client gives a request 10 seconds, every other client 30.
  * - One worker, as on SQLite: the lock is the SQLite connector's, a row of
  *   `facetdb_table_owners` taken in a transaction by the first poll and by every claim that takes a
  *   job, which on a server holds for workers on other machines too while their clocks agree (the
@@ -70,10 +74,12 @@ export type LibsqlEngineOptions = {
   readonly repeat?: Repeat;
 };
 
+/** What the worker, migrate and the plans open a server with: 30 seconds a request. */
 function configOf(connection: LibsqlConnection): LibsqlConfig {
   return {
     url: connection.server.url,
     ...(connection.token === undefined ? {} : { authToken: connection.token.value }),
+    requestTimeoutMs: REQUEST_TIMEOUT_MS,
   };
 }
 
@@ -94,22 +100,28 @@ export function createLibsqlEngine(options: LibsqlEngineOptions): DatabaseEngine
     (key) => key,
   );
 
-  /** Plans through a client of its own, closed whatever happens. */
+  /**
+   * Plans through a client of its own, closed whatever happens. A plan migrate runs (`step`) lists
+   * what it locks: the database's writes, for as many statements as the run sends, the server named
+   * by its host only.
+   */
   async function planning(
     target: EngineTarget,
     url: string,
     allowInsecure: boolean,
     plan: (query: SqliteQuery, where: string) => Promise<PlanResult>,
+    step?: "install" | "prune",
   ): Promise<PlanResult> {
     const connection = connectionOf(target, url, env, allowInsecure);
     if (isRefusal(connection)) {
       return { ok: false, refusal: connection };
     }
     const client = open(configOf(connection));
+    const query: SqliteQuery = (sql, params) => client.all(sql, params);
+    const where = labelOf(connection.server);
     try {
-      return forServer(
-        await plan((sql, params) => client.all(sql, params), labelOf(connection.server)),
-      );
+      const result = forServer(await plan(query, where));
+      return step === undefined ? result : await withLocks(result, step, where, query, true);
     } finally {
       await client.close();
     }
@@ -125,7 +137,13 @@ export function createLibsqlEngine(options: LibsqlEngineOptions): DatabaseEngine
       target.schema === undefined ? target.table : `${target.schema}.${target.table}`,
 
     planInstall: (target, url, installOptions) =>
-      planning(target, url, installOptions.allowInsecure, (query) => planInstall(target, query)),
+      planning(
+        target,
+        url,
+        installOptions.allowInsecure,
+        (query) => planInstall(target, query),
+        "install",
+      ),
 
     planUninstall: (target, url, uninstallOptions) =>
       planning(target, url, uninstallOptions.allowInsecure, async (query, where) => {
@@ -141,7 +159,7 @@ export function createLibsqlEngine(options: LibsqlEngineOptions): DatabaseEngine
       }),
 
     planPrune: (target, url, deps) =>
-      planning(target, url, deps.allowInsecure, (query) => planPrune(target, query)),
+      planning(target, url, deps.allowInsecure, (query) => planPrune(target, query), "prune"),
 
     render,
 

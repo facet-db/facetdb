@@ -33,10 +33,19 @@ import { createLibsqlEngine, openLibsql, SERVER_JOURNAL } from "./index.ts";
  * same client), and uninstall leaving nothing. The server has one database and no scratch ones:
  * every test drops the fixture's tables and FacetDB's own before it starts, and the suite drops
  * them again at the end.
+ *
+ * Point LIBSQL_URL at a database of its own, kept for this suite: it drops every table named in
+ * LEFT_BEHIND and FacetDB's, whoever made them. With LIBSQL_AUTH_TOKEN set (a Turso database) every
+ * client and engine here sends it; a local sqld needs none.
  */
 
 // The package's one server: unset, the file fails as it loads, never skips.
 const url = serverUrl("LIBSQL_URL");
+/** The server's token, when it asks for one (Turso); read, never set. */
+const token = process.env["LIBSQL_AUTH_TOKEN"];
+const auth = token === undefined || token === "" ? {} : { authToken: token };
+/** A client of the server under test, with its token when there is one. */
+const client = () => openLibsql({ url, ...auth });
 
 const START = Date.parse("2026-11-04T09:00:00.000Z");
 /** The source's connection-string variable; the loopback test server needs no token. */
@@ -84,7 +93,10 @@ function planned(result: PlanResult): EnginePlan {
 }
 
 describe("the libSQL engine on sqld", () => {
-  const env = { [VARIABLE]: url };
+  const env = {
+    [VARIABLE]: url,
+    ...(auth.authToken === undefined ? {} : { LIBSQL_AUTH_TOKEN: auth.authToken }),
+  };
   const engine = createLibsqlEngine({ env });
   const clock = new FakeClock(START);
   const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
@@ -99,7 +111,7 @@ describe("the libSQL engine on sqld", () => {
   }
 
   beforeAll(() => {
-    app = openLibsql({ url });
+    app = client();
   });
 
   afterAll(async () => {
@@ -184,6 +196,78 @@ describe("the libSQL engine on sqld", () => {
         ["marks", "ok"],
         ["lock", "ok"],
       ]);
+    });
+
+    it("says what migrate locks: the database at its host, reads going on under the server's WAL, the round trips made, and a prune's rewrites at most the span of the rowids", async () => {
+      await wipe();
+      await app.exec(LISTINGS);
+      const database = `the libSQL database at ${new URL(url).host}`;
+      const wide = {
+        ...listings,
+        questionSet: {
+          ...listings.questionSet,
+          questions: [
+            ...listings.questionSet.questions,
+            {
+              type: "noul" as const,
+              name: "is_spam",
+              instructions: "Is this listing spam?",
+              stakes: "low" as const,
+            },
+          ],
+        },
+      };
+      const first = await install(wide);
+      // A first install: the owner check reads one table that is not there yet, then the script.
+      expect(first.locks).toEqual({
+        listed: [
+          {
+            step: "install",
+            table: database,
+            mode: "no writes",
+            rows: "none",
+            database: { readsGoOn: true, roundTrips: 1 + first.statements.length },
+          },
+        ],
+      });
+      // Rows 1 to 4, the third deleted: the span says at most 4, where a count would read 3.
+      await app.exec(
+        "insert into listings (id, title) values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+      );
+      await app.exec("delete from listings where id = 3");
+      const prune = planned(await engine.planPrune(listings, url, deps));
+      const whole = {
+        step: "prune",
+        table: database,
+        mode: "no writes",
+        rows: "none",
+        database: { readsGoOn: true, roundTrips: 2 + prune.statements.length },
+      };
+      // is_spam's two columns: the table is rewritten twice.
+      expect(prune.locks).toEqual({
+        listed: [
+          whole,
+          {
+            step: "prune",
+            table: "listings",
+            mode: "no writes",
+            rows: 4,
+            ceiling: true,
+            rewrites: 2,
+          },
+        ],
+      });
+      // A rowid past 2^53, which the client cannot read as a number: not known, and no throw.
+      await app.exec(`insert into listings (id, title) values (${2n ** 62n}, 'far')`);
+      const far = planned(await engine.planPrune(listings, url, deps));
+      expect(far.locks).toEqual({
+        listed: [
+          whole,
+          { step: "prune", table: "listings", mode: "no writes", rows: "unknown", rewrites: 2 },
+        ],
+      });
+      await app.exec(`delete from listings where id = ${2n ** 62n}`);
+      expect((await engine.run(listings, prune, url, deps)).stopped).toBeUndefined();
     });
 
     it("after an ORM rebuild on the server: migrate names the case and the recovery, doctor fails marks, uninstall keeps the copies, and the recovery as printed runs", async () => {
@@ -383,7 +467,7 @@ describe("the libSQL engine on sqld", () => {
           clock: fixtureClock,
           repeat: beats.repeat,
           workerId,
-          open: () => openLibsql({ url }),
+          open: client,
           label: "the libSQL database under test",
         });
       return { beats, first: await open("w1"), second: await open("w2") };
@@ -560,10 +644,7 @@ describe("the libSQL engine on sqld", () => {
       await app.exec("create table tickets (id text primary key, subject text, body text)");
       const fixtureClock = new FakeClock(START);
       // The worker and the peer that starts after it share one client, as the engine's connectors do.
-      const open = sharedClients(
-        () => openLibsql({ url }),
-        () => url,
-      );
+      const open = sharedClients(client, () => url);
       const make = (workerId: string) =>
         createSqliteConnector(tickets, url, {
           clock: fixtureClock,

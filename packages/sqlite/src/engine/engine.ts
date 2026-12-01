@@ -26,6 +26,7 @@ import {
   run,
   type SqliteQuery,
   sqliteQuery,
+  withLocks,
 } from "../install/index.ts";
 import { DOCTOR_CHECKS, doctorChecks } from "./doctor.ts";
 import { pathRefusal, sqlitePath } from "./path.ts";
@@ -36,6 +37,9 @@ import { pathRefusal, sqlitePath } from "./path.ts";
  * install's, read through a read-only handle (a writable one would create a missing file while
  * planning), and its run is the install's, on the file. The CLI picks it for `sqlite:` and `file:`
  * connection strings and bare paths ending in `.db`, `.sqlite` or `.sqlite3` (cli/engines.ts).
+ *
+ * The install and prune plans say what they lock (install/locks.ts): the file's writes, until the
+ * script commits, and each table a prune rewrites with its rows.
  *
  * SQLite has no users: the file's path and its permissions are the credential, nothing travels over
  * a network, and `checkUrl` refuses only a string that names no file.
@@ -73,11 +77,14 @@ function noFile(path: string): PlanResult {
   };
 }
 
-/** Plans through a read-only handle on the file, closed whatever happens. */
+/**
+ * Plans through a read-only handle on the file, closed whatever happens. The callback is handed the
+ * file's path as the given string names it, which is no secret.
+ */
 async function planning(
   target: EngineTarget,
   url: string,
-  plan: (query: SqliteQuery) => Promise<PlanResult>,
+  plan: (query: SqliteQuery, path: string) => Promise<PlanResult>,
 ): Promise<PlanResult> {
   const path = sqlitePath(url);
   if (path === undefined) {
@@ -88,7 +95,7 @@ async function planning(
   }
   const db = new DatabaseSync(path, { readOnly: true, timeout: BUSY_TIMEOUT_MS });
   try {
-    return await plan(sqliteQuery(db));
+    return await plan(sqliteQuery(db), path);
   } finally {
     db.close();
   }
@@ -128,7 +135,11 @@ export function createSqliteEngine(options: SqliteEngineOptions = {}): DatabaseE
     label: (target) =>
       target.schema === undefined ? target.table : `${target.schema}.${target.table}`,
 
-    planInstall: (target, url) => planning(target, url, (query) => planInstall(target, query)),
+    // What migrate runs says what it locks: the file's writes, until the script commits.
+    planInstall: (target, url) =>
+      planning(target, url, async (query, path) =>
+        withLocks(await planInstall(target, query), "install", `the file ${path}`, query, false),
+      ),
 
     planUninstall: (target, url, uninstallOptions) =>
       planning(target, url, async (query) => {
@@ -143,7 +154,10 @@ export function createSqliteEngine(options: SqliteEngineOptions = {}): DatabaseE
         });
       }),
 
-    planPrune: (target, url) => planning(target, url, (query) => planPrune(target, query)),
+    planPrune: (target, url) =>
+      planning(target, url, async (query, path) =>
+        withLocks(await planPrune(target, query), "prune", `the file ${path}`, query, false),
+      ),
 
     render,
 

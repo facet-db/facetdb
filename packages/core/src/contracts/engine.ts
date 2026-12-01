@@ -255,6 +255,33 @@ export type PlanLock = {
    * database has no estimate yet (a table never analysed).
    */
   readonly rows: number | "none" | "empty" | "unknown";
+  /**
+   * Present where the lock is the whole database's, not one table's (SQLite and libSQL: the script
+   * runs in one `begin immediate`, which holds the database's one write lock until it commits).
+   * `table` then names the database as the engine words it (`the file ./app.db`, `the libSQL
+   * database at <host>`), `mode` is `no writes` and `rows` is `none`; the step's other entries are
+   * the tables it rewrites (each dropped column rewrites its table once).
+   */
+  readonly database?: DatabaseLock;
+  /** Under a database lock: how many times the step rewrites this table (one per dropped column). */
+  readonly rewrites?: number;
+  /** `rows` is a ceiling, not an estimate (SQLite: the span of the table's rowids). */
+  readonly ceiling?: true;
+};
+
+/** What a lock on a whole database holds and how it is waited for. */
+export type DatabaseLock = {
+  /** How long the step waits for the write lock before migrate stops; absent where the server decides. */
+  readonly waitMs?: number;
+  /** Whether reads go on while the lock is held (WAL); false where they may wait too. */
+  readonly readsGoOn: boolean;
+  /**
+   * The most round trips the step makes while it holds the lock (libSQL: each statement an HTTP
+   * request, the run's own checks among them); absent on a file.
+   */
+  readonly roundTrips?: number;
+  /** What a step stopped while it waits may keep changed, in words; absent for nothing. */
+  readonly stopKeeps?: string;
 };
 
 /**
@@ -288,8 +315,8 @@ export type EnginePlan = {
    * order the run first locks it, with the step the plan is (`install`, `prune`); an empty list
    * when the plan locks nothing, `unlisted` with the reason when the list could not be made. Read
    * from the statements the plan holds, never written beside them. Absent for an engine that does
-   * not list its locks yet: the CLI then prints no list for the plan (MySQL and MariaDB, SQL
-   * Server, SQLite and libSQL, MongoDB, the polling engines).
+   * not list its locks yet: the CLI then prints no list for the plan (MySQL and MariaDB, 252; SQL
+   * Server, 258; MongoDB, 267; the polling engines, 281).
    */
   readonly locks?: PlanLocks;
   /**

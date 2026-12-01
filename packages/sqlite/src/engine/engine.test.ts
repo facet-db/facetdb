@@ -125,7 +125,12 @@ describe("plans and runs", () => {
     const db = file.open({ readOnly: true });
     const direct = await planInstall(target(), sqliteQuery(db));
     db.close();
-    expect(plan).toEqual(planOf(direct));
+    // The same plan, with what migrate is told it locks.
+    const { locks, ...drafted } = plan;
+    expect(drafted).toEqual(planOf(direct));
+    expect(locks).toMatchObject({
+      listed: [{ table: `the file ${file.path}`, database: { readsGoOn: true } }],
+    });
     expect(engine.render(plan)).toContain("pragma journal_mode = wal;\n\nbegin immediate;");
 
     expect((await engine.run(target(), plan, url, deps)).stopped).toBeUndefined();

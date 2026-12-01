@@ -50,8 +50,16 @@ export type LibsqlDriver = LibsqlExecutes & {
   close(): void;
 };
 
-/** What a libSQL server is opened with: its URL and, from the environment, its auth token. */
-export type LibsqlConfig = { readonly url: string; readonly authToken?: string };
+/**
+ * What a libSQL server is opened with: its URL, from the environment its auth token, and how long
+ * one request may take before it is aborted (`REQUEST_TIMEOUT_MS` when absent; doctor's
+ * `DOCTOR_REQUEST_TIMEOUT_MS`).
+ */
+export type LibsqlConfig = {
+  readonly url: string;
+  readonly authToken?: string;
+  readonly requestTimeoutMs?: number;
+};
 
 /** Opens a libSQL server's client; the engine opens through it, a test passes its own. */
 export type OpenLibsql = (config: LibsqlConfig) => SqliteClient;
@@ -156,26 +164,52 @@ export function libsqlClient(driver: LibsqlDriver, config: LibsqlConfig): Sqlite
  */
 export const REQUEST_TIMEOUT_MS = 30_000;
 
+/**
+ * Doctor's own: a server that does not answer fails its check within 10 seconds, the request itself
+ * aborted, so no connection lives on past the CLI's 10-second bound on each step.
+ */
+export const DOCTOR_REQUEST_TIMEOUT_MS = 10_000;
+
+/** A signal that aborts after `ms`: `AbortSignal.timeout`, or a test's fake clock. */
+export type RequestTimer = (ms: number) => AbortSignal;
+
+/** The platform's timer. */
+const platformTimer: RequestTimer = (ms) => AbortSignal.timeout(ms);
+
+/** The `fetch` the client speaks HTTP through. */
+type Fetch = (request: Request, init?: RequestInit) => Promise<Response>;
+
 /** `fetch` with every request aborted after `ms`; hrana calls it with a `Request` and no init. */
 export function timedFetch(
-  fetch: (request: Request, init?: RequestInit) => Promise<Response>,
+  fetch: Fetch,
   ms: number,
+  timer: RequestTimer = platformTimer,
 ): (request: Request) => Promise<Response> {
-  return (request) => fetch(request, { signal: AbortSignal.timeout(ms) });
+  return (request) => fetch(request, { signal: timer(ms) });
 }
 
-/** Opens a libSQL server over HTTP (`libsql:` is HTTPS unless `?tls=0`, as @libsql/client reads it). */
-export const openLibsql: OpenLibsql = (config) => {
-  let driver: LibsqlDriver;
-  try {
-    driver = createClient({
-      url: config.url,
-      intMode: "number",
-      fetch: timedFetch((request, init) => globalThis.fetch(request, init), REQUEST_TIMEOUT_MS),
-      ...(config.authToken === undefined ? {} : { authToken: config.authToken }),
-    });
-  } catch (error) {
-    throw scrubbed(error, secretsOf(config));
-  }
-  return libsqlClient(driver, config);
-};
+/**
+ * Opens a libSQL server over HTTP (`libsql:` is HTTPS unless `?tls=0`, as @libsql/client reads it)
+ * through `fetch`, each request aborted by `timer` after the config's request timeout.
+ */
+export function libsqlOpener(fetch: Fetch, timer: RequestTimer = platformTimer): OpenLibsql {
+  return (config) => {
+    let driver: LibsqlDriver;
+    try {
+      driver = createClient({
+        url: config.url,
+        intMode: "number",
+        fetch: timedFetch(fetch, config.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, timer),
+        ...(config.authToken === undefined ? {} : { authToken: config.authToken }),
+      });
+    } catch (error) {
+      throw scrubbed(error, secretsOf(config));
+    }
+    return libsqlClient(driver, config);
+  };
+}
+
+/** The platform's `fetch` and timer. */
+export const openLibsql: OpenLibsql = libsqlOpener((request, init) =>
+  globalThis.fetch(request, init),
+);
