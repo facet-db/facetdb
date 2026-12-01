@@ -14,6 +14,7 @@ import {
   CONTRACT_QUESTIONS,
   FakeClock,
   runConnectorContract,
+  SILENT_VOICE,
   type StoredProbabilities,
 } from "@facetdb/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
@@ -142,6 +143,7 @@ class World {
       ...(open === undefined ? {} : { open }),
       installer: { install: () => this.install(), uninstall: () => this.uninstall() },
       ...(scanPageSize === undefined ? {} : { scanPageSize }),
+      ...SILENT_VOICE,
     });
     this.#connectors.push(connector);
     return connector;

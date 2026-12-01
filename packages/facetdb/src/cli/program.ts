@@ -1,5 +1,11 @@
 import type { PGlite } from "@electric-sql/pglite";
-import type { BackfillDeps, Clock, DatabaseEngine, ModelProvider } from "@facetdb/core";
+import type {
+  BackfillDeps,
+  Clock,
+  DatabaseEngine,
+  EngineVoice,
+  ModelProvider,
+} from "@facetdb/core";
 import type { LogSnapshot, SqlConnect, Store } from "@facetdb/postgres";
 import type { Peer, StudioFiles, WebhookFetch } from "@facetdb/server";
 import { Command, CommanderError } from "commander";
@@ -270,6 +276,11 @@ export type CliDeps = {
       readonly plugins?: PluginHost;
       /** Where a plugin source's backfill says a row its plugin returned that the store does not take. */
       readonly note?: (line: string) => void;
+      /**
+       * Where a table source's engine says what no return value can (`OpenOptions`): the backfill
+       * command's own lines, for the source.
+       */
+      readonly voice: EngineVoice;
     },
   ) => Promise<BackfillSetup>;
   /**

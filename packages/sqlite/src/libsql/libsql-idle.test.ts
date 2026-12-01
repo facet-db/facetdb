@@ -4,18 +4,23 @@ import {
   type DatabaseEngine,
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_WORKER_LIMITS,
-  type EngineDeps,
   type EnginePlan,
   EngineRefusal,
   type EngineTarget,
   type ModelProvider,
   type OpenConnector,
+  type OpenOptions,
   type PlanResult,
   type RecordKey,
   reviewsOf,
   type SpendingGate,
 } from "@facetdb/core";
-import { FakeDecisionLog, FakeReviewQueue, freshHeldModel } from "@facetdb/core/testing";
+import {
+  FakeDecisionLog,
+  FakeReviewQueue,
+  freshHeldModel,
+  SILENT_VOICE,
+} from "@facetdb/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CLAIM_LEASE_MS,
@@ -251,8 +256,8 @@ function serverAt(time: FakeTime): Server {
   return server;
 }
 
-function deps(time: FakeTime): EngineDeps {
-  return { clock: time, allowInsecure: false, storeShared: false };
+function deps(time: FakeTime): OpenOptions {
+  return { clock: time, allowInsecure: false, storeShared: false, ...SILENT_VOICE };
 }
 
 function planned(result: PlanResult): EnginePlan {

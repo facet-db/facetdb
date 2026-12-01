@@ -21,6 +21,7 @@ import {
 import { OS_REVIEWER_PREFIX, outboxQueue, queueAction } from "@facetdb/server";
 import type { ProjectConfig, SourceConfig } from "../../config/index.ts";
 import { actionSteps } from "../../plugin/index.ts";
+import { commandVoice } from "../engine-warnings.ts";
 import { keyWords, openConnector, tableKeyText } from "../engines.ts";
 import {
   CliError,
@@ -509,6 +510,8 @@ export const projectDoor: ReviewDoor = {
           allowInsecure,
           storeShared: storeSharedFor(deps.env, source),
           workerId,
+          // What the engine says of the source is a line of this command's.
+          ...commandVoice(context.print, source.name, { config: input.config, env: deps.env }),
         });
         connectors.push(connector);
         reading.set(view.id, connector);
@@ -751,7 +754,13 @@ async function openStore(input: ReviewInput, asksPassword: boolean) {
         keyText:
           table === undefined
             ? undefined
-            : await tableKeyText(table.engine, table.target, table.url, allowInsecure),
+            : await tableKeyText(
+                table.engine,
+                table.target,
+                table.url,
+                allowInsecure,
+                commandVoice(context.print, source.name, { config, env: deps.env }),
+              ),
       });
     }
     return { store, client, project, reviewer, sources: views, tables };

@@ -132,16 +132,14 @@ export function postgresEngines(connect: SqlConnect): readonly EngineEntry[] {
 
 /**
  * The same engines with the polling one beside them, over the Postgres dialect and the test's
- * driver, as main.ts registers it for `connector: "polling"`; its warnings go to `warn`.
+ * driver, as main.ts registers it for `connector: "polling"`; its warnings go where the command's
+ * `open` says.
  */
-export function pollingEngines(
-  connect: SqlConnect,
-  warn: (message: string) => void = () => undefined,
-): readonly EngineEntry[] {
+export function pollingEngines(connect: SqlConnect): readonly EngineEntry[] {
   return [
     ...postgresEngines(connect),
     lazyEngine("polling", () =>
-      Promise.resolve(pollingEngine(postgresDialect, connect, { warn, cursors: undefined })),
+      Promise.resolve(pollingEngine(postgresDialect, connect, { cursors: undefined })),
     ),
   ];
 }

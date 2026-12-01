@@ -4,12 +4,12 @@ import {
   type CurrentDecision,
   type DatabaseEngine,
   type DecisionWriter,
-  type EngineDeps,
   type EnginePlan,
   type EngineTarget,
   followReview,
   type HumanEntry,
   type OpenConnector,
+  type OpenOptions,
   type Question,
   type QuestionSet,
   type RecordDecision,
@@ -18,6 +18,7 @@ import {
   reviewsOf,
   writeAnswer,
 } from "@facetdb/core";
+import { SILENT_VOICE } from "@facetdb/core/testing";
 import { pollingEngine, type SqlDialect } from "@facetdb/sql-polling";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPostgresEngine } from "../engine/index.ts";
@@ -99,7 +100,12 @@ const realClock: Clock = {
   now: () => Date.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
-const deps: EngineDeps = { clock: realClock, allowInsecure: false, storeShared: true };
+const deps: OpenOptions = {
+  clock: realClock,
+  allowInsecure: false,
+  storeShared: true,
+  ...SILENT_VOICE,
+};
 
 /** The Postgres dialect without its login rule (see the header): columns, marks and reads only. */
 const { login: _bareWorkerLogin, ...noLogin } = postgresDialect;
@@ -267,7 +273,7 @@ beforeAll(async () => {
     pgHost: undefined,
     roleSuffix: scratch.roleSuffix,
   });
-  polling = pollingEngine(pollingDialect, recording, { warn: () => undefined, cursors: undefined });
+  polling = pollingEngine(pollingDialect, recording, { cursors: undefined });
   for (const statement of [
     // The keys' types FacetDB copies into a side table, beside the plain ones.
     "create table public.inline_listings (id bigint primary key, title text)",

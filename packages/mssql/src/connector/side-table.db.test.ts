@@ -6,7 +6,12 @@ import type {
   RecordKey,
   StateValue,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock, runConnectorContract } from "@facetdb/core/testing";
+import {
+  CONTRACT_QUESTIONS,
+  FakeClock,
+  runConnectorContract,
+  SILENT_VOICE,
+} from "@facetdb/core/testing";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { createMssqlEngine } from "../engine/index.ts";
 import { createInstaller, JOBS_TABLE, WORKER_USER } from "../install/index.ts";
@@ -191,6 +196,7 @@ class World {
       workerId,
       connect: connectMssqlPool,
       maxConnections: 4,
+      ...SILENT_VOICE,
       installer: { install: () => this.install(), uninstall: () => this.uninstall() },
       ...(scanPageSize === undefined ? {} : { scanPageSize }),
     });

@@ -1,5 +1,5 @@
 import type { EngineTarget } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import {
   BUSY_TIMEOUT_MS,
   createSqliteConnector,
@@ -85,6 +85,7 @@ async function world(): Promise<EngineWorld & { lockHolder(): unknown }> {
       repeat: beats.repeat,
       workerId,
       open: share,
+      ...SILENT_VOICE,
     });
     open.push(connector);
     return connector;

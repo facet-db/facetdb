@@ -1,5 +1,5 @@
 import type { BackfillProgress, Clock, EngineTarget, OpenOptions } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createMssqlEngine } from "../engine/index.ts";
 import { MARK_QUERY } from "../install/index.ts";
@@ -142,6 +142,7 @@ function pool(
     clock,
     random: () => 0,
     database: "listings",
+    warn: SILENT_VOICE.warn,
     ...options,
   });
 }
@@ -265,6 +266,32 @@ describe("opening a connection retries a temporary error on the clock", () => {
     await client.close();
   });
 
+  it("@timing says once, as its first wait begins, why it waits, and again only for a later outage once a connection opened", async () => {
+    const said: string[] = [];
+    const server = fakeServer([notAvailable(), notAvailable(), "open", notAvailable(), "open"]);
+    const clock = new FakeClock(START);
+    const client = pool(server, clock, {
+      maxConnections: 1,
+      warn: (line) => {
+        said.push(line);
+      },
+    });
+    expect(await client.query("select 1 as one")).toEqual([{ on: 1 }]);
+    // Two waits, one line: unavailableWords, the connector's own words for 40613.
+    expect(clock.sleeps).toEqual([6_250, 12_500]);
+    expect(said).toEqual([
+      "the database listings is not available yet (Azure SQL reconfiguring, or a serverless database resuming; SQL Server error 40613)",
+    ]);
+    // The connection the server ends, and the next outage is said once more.
+    const [first] = server.connections;
+    if (first === undefined) throw new Error("no connection opened");
+    first.broken = true;
+    expect(await client.query("select 2")).toEqual([{ on: 2 }]);
+    expect(said).toHaveLength(2);
+    expect(said[1]).toBe(said[0]);
+    await client.close();
+  });
+
   it("@timing gives up at two minutes on the clock, and a 4060 then names its three causes", async () => {
     const server = fakeServer(Array.from({ length: 50 }, cannotOpen));
     const clock = new FakeClock(START);
@@ -356,7 +383,12 @@ describe("opening a connection retries a temporary error on the clock", () => {
         new Promise<MssqlSession>((_, reject) => {
           fail = reject;
         }),
-      { maxConnections: 1, clock: new FakeClock(START), database: "listings" },
+      {
+        maxConnections: 1,
+        clock: new FakeClock(START),
+        database: "listings",
+        warn: SILENT_VOICE.warn,
+      },
     );
     const pending = client.query("select 1").catch((error: unknown) => error);
     await settle();
@@ -389,7 +421,7 @@ describe("opening a connection retries a temporary error on the clock", () => {
         new Promise<MssqlSession>((resolve) => {
           release = () => resolve(inner.open());
         }),
-      { maxConnections: 1, clock, database: "listings" },
+      { maxConnections: 1, clock, database: "listings", warn: SILENT_VOICE.warn },
     );
     const late = held.query("select 1").catch((error: unknown) => error);
     await settle();
@@ -549,6 +581,7 @@ describe("the watch and the Change Tracking lock session meet a temporary error"
     const connector = await createMssqlConnector(LISTINGS, WORKER, {
       clock,
       connect: (url) => client.connect(url),
+      ...SILENT_VOICE,
     });
     const watch = connector.watch()[Symbol.asyncIterator]();
     // Three busy ticks, then the key: the watch went on.
@@ -577,6 +610,7 @@ describe("the watch and the Change Tracking lock session meet a temporary error"
     const connector = await createMssqlConnector(LISTINGS, WORKER, {
       clock: new FakeClock(START),
       connect: (url) => client.connect(url),
+      ...SILENT_VOICE,
     });
     await expect(connector.watch()[Symbol.asyncIterator]().next()).rejects.toThrow(
       "Invalid object name",
@@ -586,7 +620,7 @@ describe("the watch and the Change Tracking lock session meet a temporary error"
 });
 
 describe("the stop and the clock reach the pool", () => {
-  it("passes the worker's clock and its stop from open to both pools", async () => {
+  it("passes the worker's clock, its stop and its warn from open to both pools", async () => {
     const seen: MssqlPoolOptions[] = [];
     const catalog = answer(installedWorld(LISTINGS, freshWorld(SQL_SERVER)));
     const client = recordingClient({
@@ -600,11 +634,18 @@ describe("the stop and the clock reach the pool", () => {
     });
     const clock = new FakeClock(START);
     const stopSignal = () => new AbortController().signal;
-    const options: OpenOptions = { clock, allowInsecure: false, storeShared: false, stopSignal };
+    const options: OpenOptions = {
+      clock,
+      allowInsecure: false,
+      storeShared: false,
+      stopSignal,
+      warn: () => undefined,
+      note: () => undefined,
+    };
     await (await engine.open(TRACKED, WORKER, options)).close();
-    expect(seen.map((one) => [one.maxConnections, one.clock, one.stopSignal])).toEqual([
-      [10, clock, stopSignal],
-      [1, clock, stopSignal],
+    expect(seen.map((one) => [one.maxConnections, one.clock, one.stopSignal, one.warn])).toEqual([
+      [10, clock, stopSignal, options.warn],
+      [1, clock, stopSignal, options.warn],
     ]);
   });
 });

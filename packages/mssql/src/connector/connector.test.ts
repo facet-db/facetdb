@@ -5,7 +5,7 @@ import {
   type RecordKey,
   stateHash,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import type { CatalogColumn } from "../install/index.ts";
 import type { MssqlRow } from "../sql/index.ts";
@@ -103,6 +103,7 @@ class Made {
         return this.client.connect(url);
       },
       maxConnections: 6,
+      ...SILENT_VOICE,
       ...(scanPageSize === undefined ? {} : { scanPageSize }),
     });
   }

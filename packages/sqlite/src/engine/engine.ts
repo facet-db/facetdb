@@ -186,6 +186,8 @@ export function createSqliteEngine(options: SqliteEngineOptions = {}): DatabaseE
       return createSqliteConnector(target, path, {
         clock: openOptions.clock,
         open: share,
+        // A lock it could not renew, as a line of the opener's log.
+        warn: openOptions.warn,
         ...(options.repeat === undefined ? {} : { repeat: options.repeat }),
         ...(openOptions.workerId === undefined ? {} : { workerId: openOptions.workerId }),
       });

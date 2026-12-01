@@ -1,5 +1,5 @@
 import { createBackfill, type StateValue } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { createFakeProvider, type FakeProvider } from "@facetdb/model";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env, facetdb, noul, type ProjectConfig, sourceCall } from "../../config/index.ts";
@@ -164,7 +164,13 @@ function run(
       // As the composition root wires it (main.ts, whose own dry-run branch the last case runs):
       // the plugin's scan over the store's queue of the source, no store at all for a dry run.
       backfill: async (loaded, chosen, mode) => {
-        modes.push({ ...mode, plugins: mode.plugins !== undefined, note: mode.note !== undefined });
+        // The engine's voice is engine-warnings.test.ts's to prove.
+        const { voice: _voice, ...asked } = mode;
+        modes.push({
+          ...asked,
+          plugins: mode.plugins !== undefined,
+          note: mode.note !== undefined,
+        });
         const host = mode.plugins;
         if (host === undefined) {
           throw new Error("a plugin source's backfill needs its plugin host");
@@ -329,6 +335,7 @@ describe("facetdb backfill on a plugin source", () => {
       dryRun: true,
       plugins: await hostOf(config),
       note: (line) => notes.push(line),
+      voice: SILENT_VOICE,
     });
     try {
       const report = await createBackfill(setup.deps).run({ onEstimate: () => false });
@@ -344,7 +351,7 @@ describe("facetdb backfill on a plugin source", () => {
       await setup.close();
     }
     expect(notes).toEqual([]);
-    await expect(door(config, issues, { dryRun: true })).rejects.toThrow(
+    await expect(door(config, issues, { dryRun: true, voice: SILENT_VOICE })).rejects.toThrow(
       "a plugin source's backfill needs its plugin host",
     );
   });

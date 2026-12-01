@@ -4,6 +4,7 @@ import {
   choiceConfidence,
   createPreviewService,
   type Decision,
+  type EngineVoice,
   type ModelProvider,
   PREVIEW_DEFAULT_LIMIT,
   PreviewModelError,
@@ -15,6 +16,7 @@ import {
   type RecordStatus,
   type SpendingGate,
 } from "@facetdb/core";
+import { commandVoice } from "../engine-warnings.ts";
 import { keyWords, openConnector, tableKeyText } from "../engines.ts";
 import {
   type CliDeps,
@@ -192,6 +194,8 @@ async function previewRows(
     readonly allowInsecure: boolean;
     readonly provider: ModelProvider;
     readonly print: (text: string) => void;
+    /** What the engine says of the source, as this command's lines. */
+    readonly voice: EngineVoice;
   },
 ) {
   const { source } = target;
@@ -205,6 +209,7 @@ async function previewRows(
     allowInsecure: options.allowInsecure,
     storeShared: storeSharedFor(deps.env, source),
     workerId: `preview-${randomUUID()}`,
+    ...options.voice,
   });
   try {
     return await createPreviewService({
@@ -253,6 +258,8 @@ export const previewCommand = defineCommand<PreviewOptions>("preview", {
       return { ok: true, dryRun: true, source: source.name, table: name, rows: limit };
     }
 
+    // What the engine says of the source is a line of this command's (stderr under --json).
+    const voice = commandVoice(print, source.name, { config, env: deps.env });
     // A key as the user writes it: MongoDB's `65f1…` for `oid:65f1…`, `1` for `n:1`, `1001` for the
     // string "1001" where the marker records string `_id`s.
     const keyText =
@@ -263,6 +270,7 @@ export const previewCommand = defineCommand<PreviewOptions>("preview", {
             table.own,
             table.reached.url,
             options.allowInsecure === true,
+            voice,
           );
     const shown = (key: RecordKey) => keyWords(keyText, key);
     // Made on the first request only, so a table with no rows needs no model.
@@ -281,6 +289,7 @@ export const previewCommand = defineCommand<PreviewOptions>("preview", {
         allowInsecure: options.allowInsecure === true,
         provider: lazyProvider,
         print,
+        voice,
       });
     } catch (error) {
       if (error instanceof PreviewModelError) {

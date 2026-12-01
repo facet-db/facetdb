@@ -1,5 +1,10 @@
-import { type DoctorCheck, type EngineDeps, EngineRefusal, type EngineTarget } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import {
+  type DoctorCheck,
+  EngineRefusal,
+  type EngineTarget,
+  type OpenOptions,
+} from "@facetdb/core";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { MSSQL_CAPABILITIES } from "../connector/index.ts";
 import { tableNames } from "../install/index.ts";
@@ -40,8 +45,8 @@ type Session = {
   readonly failing?: string;
 };
 
-function deps(clock = new FakeClock(START)): EngineDeps {
-  return { clock, allowInsecure: false, storeShared: false };
+function deps(clock = new FakeClock(START)): OpenOptions {
+  return { clock, allowInsecure: false, storeShared: false, ...SILENT_VOICE };
 }
 
 /** The recording client over `world`'s catalog, answering doctor's own session reads too. */

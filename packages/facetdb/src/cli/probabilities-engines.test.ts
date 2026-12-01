@@ -6,7 +6,7 @@ import type {
   QuestionSet,
   RecordDecision,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { createMongoConnector, optionOfField, probabilityField } from "@facetdb/mongodb";
 import { FakeWorkerMongo } from "@facetdb/mongodb/testing";
 import { createSqliteEngine } from "@facetdb/sqlite";
@@ -84,7 +84,12 @@ async function onSqlite(names: readonly string[], decision: RecordDecision): Pro
   app.exec("create table listings (id text primary key, title text)");
   app.prepare("insert into listings values ('r1', 'a listing')").run();
   const engine = createSqliteEngine();
-  const deps = { clock: new FakeClock(START), allowInsecure: false, storeShared: false };
+  const deps = {
+    clock: new FakeClock(START),
+    allowInsecure: false,
+    storeShared: false,
+    ...SILENT_VOICE,
+  };
   const planned = await engine.planInstall(target(names), file.path, deps);
   if (!planned.ok) {
     throw new Error(planned.refusal.message);

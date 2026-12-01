@@ -12,6 +12,7 @@ import {
   runWorkerProcess,
   type WorkerOptions,
 } from "./worker.ts";
+import { workerLog } from "./worker-log.ts";
 
 /**
  * `facetdb studio` ("opens the local dashboard, including the review screen, on your machine"): the
@@ -48,7 +49,9 @@ export const studioCommand = defineCommand<StudioOptions>("studio", {
     ALLOW_INSECURE_OPTION,
   ],
   run: async (context) => {
-    const { options, deps, print } = context;
+    const { options, deps } = context;
+    // The worker's log from the first line, JSON lines under --json.
+    const { print } = workerLog(context);
     // The worker's own start: the plugins the config names are loaded and checked, as it does.
     const { config, plugins } = await loadWorkerConfig(deps, options.config);
     requireModel(config, deps.env, plugins);

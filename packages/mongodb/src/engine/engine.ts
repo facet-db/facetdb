@@ -89,8 +89,6 @@ export type MongoEngineOptions = {
    * says nothing of it: tools and tests that have no store.
    */
   readonly storeCursor?: ReadStoreCursor;
-  /** Where a connector's warnings go (a lost resume token, a document it cannot key): stderr by default. */
-  readonly warn?: (line: string) => void;
 };
 
 const NO_CURSORS: OpenCursors = () =>
@@ -123,23 +121,19 @@ export function createMongoEngine(options: MongoEngineOptions = {}): DatabaseEng
   const connect = options.connect ?? connectAdmin;
   const worker = options.worker ?? connectWorker;
   const openCursors = options.cursors ?? NO_CURSORS;
-  const warn =
-    options.warn ??
-    ((line: string) => {
-      process.stderr.write(`warning: ${line}\n`);
-    });
   return {
     name: ENGINE_NAME,
     schemes: ["mongodb", "mongodb+srv"],
     capabilities: MONGO_CAPABILITIES,
     keyText: MONGO_KEY_TEXT,
-    // The type the collection's marker records, read under the worker login.
+    // The type the collection's marker records, read under the worker login; a type it does not
+    // know is said through the caller's `warn`, as a line of its log.
     keyTextOf: async (target, url, deps) =>
       mongoKeyText(
         await readRecordedKeyType(target, url, {
           allowInsecure: deps.allowInsecure,
           connect: worker,
-          warn,
+          warn: deps.warn,
         }),
       ),
     checks: DOCTOR_CHECKS,
@@ -170,7 +164,8 @@ export function createMongoEngine(options: MongoEngineOptions = {}): DatabaseEng
         clock: openOptions.clock,
         cursors: store.cursors,
         allowInsecure: openOptions.allowInsecure,
-        warn,
+        // A lost stream's pass, a document it cannot key: lines of the opener's log.
+        warn: openOptions.warn,
         connect: worker,
         ...(openOptions.workerId === undefined ? {} : { workerId: openOptions.workerId }),
         ...(openOptions.maxConnections === undefined

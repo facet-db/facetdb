@@ -491,22 +491,42 @@ export type RunOptions = EngineDeps & {
   readonly workerPassword?: string;
 };
 
-export type OpenOptions = EngineDeps & {
-  /** Names this worker's claims; two workers never share one. A fresh id when absent. */
-  readonly workerId?: string;
+/**
+ * Where an engine says what no return value can: the polling engine's hourly scan, a lost change
+ * feed's pass, a document MongoDB cannot key, a lock SQLite could not renew. Each call is one
+ * message in the engine's own words; the caller of `open` (or `keyTextOf`) prints it as a line of
+ * its log, for its source, through its hide (the worker's log and `--json`, a command's own lines),
+ * so no engine writes to the process's stderr or console. Required, so no caller forgets one and no
+ * warning vanishes. Called any time while the connector lives, `close` included; it never throws
+ * back.
+ */
+export type EngineVoice = {
+  /** A warning: something the operator should act on or know is wrong. */
+  readonly warn: (message: string) => void;
   /**
-   * The most connections the connector opens at once; the worker asks for its in-flight limit plus
-   * two, so no lane waits for a connection.
+   * A line that is no warning (SQL Server's Change Tracking: whether this worker polls or only
+   * claims, and when that changes): a plain line of the caller's log.
    */
-  readonly maxConnections?: number;
-  /**
-   * The process's stop: a wait of the connector's own, such as a reconnect's backoff while the
-   * database is temporarily unavailable, ends at once when it aborts, failing the call that waited,
-   * so a worker told to stop never sits out a retry. Asked for only when such a wait begins;
-   * without it a wait ends with `close` or its own bound.
-   */
-  readonly stopSignal?: () => AbortSignal;
+  readonly note: (message: string) => void;
 };
+
+export type OpenOptions = EngineDeps &
+  EngineVoice & {
+    /** Names this worker's claims; two workers never share one. A fresh id when absent. */
+    readonly workerId?: string;
+    /**
+     * The most connections the connector opens at once; the worker asks for its in-flight limit plus
+     * two, so no lane waits for a connection.
+     */
+    readonly maxConnections?: number;
+    /**
+     * The process's stop: a wait of the connector's own, such as a reconnect's backoff while the
+     * database is temporarily unavailable, ends at once when it aborts, failing the call that
+     * waited, so a worker told to stop never sits out a retry. Asked for only when such a wait
+     * begins; without it a wait ends with `close` or its own bound.
+     */
+    readonly stopSignal?: () => AbortSignal;
+  };
 
 /** How many rows an inspection samples from the chosen table. */
 export const INSPECT_SAMPLE_ROWS = 5;
@@ -628,7 +648,7 @@ export type DatabaseEngine = {
   keyTextOf?(
     target: EngineTarget,
     url: string,
-    deps: Pick<EngineDeps, "allowInsecure">,
+    deps: Pick<EngineDeps, "allowInsecure"> & Pick<EngineVoice, "warn">,
   ): Promise<KeyText>;
   /** The checks `doctor` runs, in order, and what each looks at: `doctor --dry-run` lists them. */
   readonly checks: readonly { readonly name: string; readonly looksAt: string }[];

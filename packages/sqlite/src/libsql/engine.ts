@@ -195,6 +195,8 @@ export function createLibsqlEngine(options: LibsqlEngineOptions): DatabaseEngine
         open: share,
         label: labelOf(connection.server),
         pollMs: LIBSQL_POLL_MS,
+        // A lock it could not renew, as a line of the opener's log.
+        warn: openOptions.warn,
         ...(options.repeat === undefined ? {} : { repeat: options.repeat }),
         ...(openOptions.workerId === undefined ? {} : { workerId: openOptions.workerId }),
       });

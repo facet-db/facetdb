@@ -1,13 +1,13 @@
 import {
-  type EngineDeps,
   type EngineTarget,
   type OpenConnector,
+  type OpenOptions,
   type QuestionSet,
   type RecordDecision,
   type RecordKey,
   stateHash,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import type { PollingRow } from "../dialect/index.ts";
 import { pollingEngine, StoreMarkError } from "../engine/index.ts";
@@ -779,7 +779,6 @@ function engineTarget(): EngineTarget {
 /** The polling engine over `db` with the store's cursors in `store`, as the composition root makes it. */
 function engineOver(db: Database, store: MemoryCursors, column: Column = "updated_at") {
   return pollingEngine(plainDialect, recordingConnect(withCatalog(db, column)), {
-    warn: () => undefined,
     cursors: store.open,
   });
 }
@@ -805,10 +804,11 @@ class OnePollClock extends FakeClock {
 }
 
 describe("the polling engine hands its connectors the store's cursors", () => {
-  const deps = (clock: FakeClock): EngineDeps => ({
+  const deps = (clock: FakeClock): OpenOptions => ({
     clock,
     allowInsecure: false,
     storeShared: false,
+    ...SILENT_VOICE,
   });
 
   /** One poll of an engine's connector, its watch's first step. */

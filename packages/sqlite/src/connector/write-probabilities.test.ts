@@ -6,10 +6,10 @@ import {
   createReviewService,
   type DatabaseEngine,
   type Decision,
-  type EngineDeps,
   type EngineTarget,
   type NoulQuestion,
   type OpenConnector,
+  type OpenOptions,
   type QuestionSet,
   type RecordDecision,
   reapplyThresholds,
@@ -17,7 +17,7 @@ import {
   restoreFromLog,
   reviewEntryOf,
 } from "@facetdb/core";
-import { FakeClock, FakeDecisionLog, FakeReviewQueue } from "@facetdb/core/testing";
+import { FakeClock, FakeDecisionLog, FakeReviewQueue, SILENT_VOICE } from "@facetdb/core/testing";
 import { createClient } from "@libsql/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSqliteEngine } from "../engine/index.ts";
@@ -81,7 +81,12 @@ const AWKWARD = [
 const keyedBy = (names: readonly string[], numbers: readonly number[]) =>
   Object.fromEntries(names.map((name, index) => [name, numbers[index] ?? 0]));
 
-const deps: EngineDeps = { clock: new FakeClock(START), allowInsecure: false, storeShared: false };
+const deps: OpenOptions = {
+  clock: new FakeClock(START),
+  allowInsecure: false,
+  storeShared: false,
+  ...SILENT_VOICE,
+};
 
 /** One of the package's two engines, over a temporary file. */
 type Flavor = {
@@ -699,6 +704,7 @@ describe("write-probabilities: one statement, bound, inside the hash-guarded tra
     const connector = await createSqliteConnector(made.target(set), made.file.path, {
       clock: made.clock,
       open: recording,
+      ...SILENT_VOICE,
     });
     try {
       const hash = (await connector.read(["r1"])).rows[0]?.hash ?? "";

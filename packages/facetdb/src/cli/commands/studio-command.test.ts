@@ -358,7 +358,8 @@ describe("facetdb worker and the studio", () => {
     const unused = `note: --studio-dir ${BUILD_DIR} is unused under --no-http, which serves nothing\n`;
     expect(result.stderr).toBe(unused);
 
-    // On stderr under --json as well, where stdout is the result alone.
+    // On stderr under --json as well, where stdout is the result alone: a line of the worker's JSON
+    // log there, as every one of its lines.
     const piped = await run(
       ["worker", "--once", "--no-http", "--json", "--studio-dir", BUILD_DIR],
       {
@@ -366,7 +367,9 @@ describe("facetdb worker and the studio", () => {
       },
     );
     expect(piped.code).toBe(0);
-    expect(piped.stderr).toContain(unused);
+    expect(piped.stderr).toContain(
+      `${JSON.stringify({ event: "log", message: unused.slice(0, -1) })}\n`,
+    );
     expect(JSON.parse(piped.stdout)).toMatchObject({ ok: true, http: null });
   });
 

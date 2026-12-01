@@ -4,8 +4,6 @@ import {
   createMssqlConnector,
   MSSQL_CAPABILITIES,
   type MssqlPoolConnect,
-  noteOnStderr,
-  warnOnStderr,
 } from "../connector/index.ts";
 import { createInstaller, DEFAULT_SCHEMA } from "../install/index.ts";
 import { connectMssql, MSSQL_SCHEMES, type MssqlConnect, workerUrlRefusal } from "../sql/index.ts";
@@ -45,10 +43,6 @@ export type MssqlEngineOptions = {
    * not read: tools and tests that never follow changes need no store.
    */
   readonly cursors?: OpenCursors;
-  /** Where a connector's warnings go (a lost Change Tracking version): stderr by default. */
-  readonly warn?: (line: string) => void;
-  /** Where a connector says, once, whether it polls Change Tracking or claims only: stderr by default. */
-  readonly note?: (line: string) => void;
 };
 
 const NO_CURSORS: OpenCursors = () =>
@@ -86,8 +80,6 @@ export function createMssqlEngine(options: MssqlEngineOptions = {}): DatabaseEng
   const connect = options.connect ?? connectMssql;
   const pool = options.pool ?? connectMssqlPool;
   const openCursors = options.cursors ?? NO_CURSORS;
-  const warn = options.warn ?? warnOnStderr;
-  const note = options.note ?? noteOnStderr;
   return {
     name: ENGINE_NAME,
     schemes: MSSQL_SCHEMES,
@@ -111,6 +103,9 @@ export function createMssqlEngine(options: MssqlEngineOptions = {}): DatabaseEng
           : { maxConnections: openOptions.maxConnections }),
         // The worker's stop ends a reconnect's backoff at once.
         ...(openOptions.stopSignal === undefined ? {} : { stopSignal: openOptions.stopSignal }),
+        // Its warnings and the poller's lines, as lines of the opener's log.
+        warn: openOptions.warn,
+        note: openOptions.note,
       };
       if (target.capture !== "change-tracking") {
         return createMssqlConnector(target, url, shared);
@@ -119,8 +114,6 @@ export function createMssqlEngine(options: MssqlEngineOptions = {}): DatabaseEng
       const connector = await createMssqlConnector(target, url, {
         ...shared,
         cursors: store.cursors,
-        warn,
-        note,
       });
       return {
         ...connector,

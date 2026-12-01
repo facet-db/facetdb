@@ -6,7 +6,7 @@ import {
   type EngineTarget,
   stateHash,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import {
   createInstaller,
@@ -726,6 +726,7 @@ describe("the poll watch runs with capture: change-tracking", () => {
     const plain = await createMssqlConnector(LISTINGS, WORKER, {
       clock: db.clock,
       connect: (url) => db.client.connect(url),
+      ...SILENT_VOICE,
     });
     expect(plain.tracked).toBeUndefined();
   });
@@ -751,6 +752,7 @@ describe("the poll watch runs with capture: change-tracking", () => {
       const connector = await createMssqlConnector(LISTINGS, WORKER, {
         clock: db.clock,
         connect: (url) => db.client.connect(url),
+        ...SILENT_VOICE,
       });
       const { rows } = await connector.read(["1"]);
       const hash = rows[0]?.hash ?? "";
@@ -774,6 +776,7 @@ describe("the poll watch runs with capture: change-tracking", () => {
     const connector = await createMssqlConnector(TRACKED, WORKER, {
       clock: db.clock,
       connect: (url) => db.client.connect(url),
+      ...SILENT_VOICE,
     });
     await expect(connector.watch()[Symbol.asyncIterator]().next()).rejects.toThrow(
       "this SQL Server connector was made without the store's cursors",
@@ -786,6 +789,7 @@ describe("the poll watch runs with capture: change-tracking", () => {
       createMssqlConnector({ ...TRACKED, storage: "side-table" }, WORKER, {
         clock: db.clock,
         connect: (url) => db.client.connect(url),
+        ...SILENT_VOICE,
       }),
     ).rejects.toBeInstanceOf(EngineRefusal);
   });

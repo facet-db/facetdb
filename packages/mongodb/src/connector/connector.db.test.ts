@@ -882,7 +882,7 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the connector on MONGODB_URL", () =>
   it("doctor passes under the worker login, and fails a connection string that logs in as nobody", async () => {
     const made = await world();
     await made.install();
-    const engine = createMongoEngine({ warn: (line) => made.warnings.push(line) });
+    const engine = createMongoEngine();
     const checks = await engine.doctor(made.target, made.urls.worker, deps(made.clock));
     expect(checks.filter((check) => check.status === "fail")).toEqual([]);
     expect(checks.filter((check) => check.status !== "warn").map((check) => check.name)).toEqual([

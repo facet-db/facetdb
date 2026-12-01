@@ -16,6 +16,7 @@ import {
   PluginHostError,
   PluginSourceFailed,
 } from "../../plugin/index.ts";
+import { commandVoice } from "../engine-warnings.ts";
 import { openConnector, requireUsableUrl } from "../engines.ts";
 import { type CliDeps, CliError, defineCommand, EXIT_SETUP, EXIT_USAGE } from "../program.ts";
 import { requireUsableStoreUrl, storeSharedFor, storeSourceId, storeUrlOf } from "../store-door.ts";
@@ -216,6 +217,8 @@ async function writeBackFromLog(
             allowInsecure,
             storeShared: storeSharedFor(deps.env, source),
             workerId,
+            // The engine's warnings are this command's lines.
+            ...commandVoice(print, source.name, { config, env: deps.env }),
           });
     const reviews = reviewsOf(store.reviews, sourceId);
     const report = await restoreFromLog(
@@ -385,6 +388,8 @@ export const backfillCommand = defineCommand<BackfillOptions>("backfill", {
       ...(options.allowInsecure === true ? { allowInsecure: true } : {}),
       ...(plugins === undefined ? {} : { plugins }),
       ...(picked.kind === "plugin" ? { note: print } : {}),
+      // A table's engine speaks in this command's lines.
+      voice: commandVoice(print, source.name, { config, env: deps.env }),
     });
     try {
       const backfill = createBackfill(setup.deps);

@@ -1,6 +1,6 @@
-import type { DoctorCheck, EngineDeps, EngineTarget } from "@facetdb/core";
+import type { DoctorCheck, EngineTarget, OpenOptions } from "@facetdb/core";
 import { EngineRefusal } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { MYSQL_CAPABILITIES } from "../connector/index.ts";
 import { createMysqlInstaller } from "../install/index.ts";
@@ -91,8 +91,8 @@ function doctorDriver(database: ScriptedDatabase, server: Server = {}, clock?: F
   return recordingDriver(answer);
 }
 
-function deps(clock = new FakeClock(START)): EngineDeps {
-  return { ...ENGINE_DEPS, clock };
+function deps(clock = new FakeClock(START)): OpenOptions {
+  return { ...ENGINE_DEPS, clock, ...SILENT_VOICE };
 }
 
 const brief = (checks: readonly DoctorCheck[]) => checks.map((check) => [check.name, check.status]);

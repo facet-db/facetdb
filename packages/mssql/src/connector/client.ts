@@ -36,6 +36,12 @@ export type MssqlPoolOptions = {
   readonly stopSignal?: () => AbortSignal;
   /** The jitter's random source, a number in [0, 1); `Math.random` when absent. */
   readonly random?: () => number;
+  /**
+   * Where the pool says, once, that it has begun waiting out a temporary error: `unavailableWords`
+   * as one line, through the opener's `OpenOptions.warn`, when the first wait of a run of failed
+   * opens begins; said again only after a connection has opened.
+   */
+  readonly warn: (line: string) => void;
 };
 
 /** Opens a pool for the worker login's connection string: the composition root passes this, or a fake. */
@@ -175,6 +181,8 @@ export function createMssqlPool(
   const waiting: Waiter[] = [];
   let size = 0;
   let closed = false;
+  /** Whether this run of failed opens has been said: once, until a connection opens. */
+  let waitSaid = false;
   const isClosed = () => closed;
   /** Aborted by `close`: a backoff's wait ends at once. */
   const closing = new AbortController();
@@ -205,6 +213,7 @@ export function createMssqlPool(
       try {
         const session = await openOnce();
         if (!closed) {
+          waitSaid = false;
           return session;
         }
         // Closed while it opened: let it go rather than leak it.
@@ -228,6 +237,11 @@ export function createMssqlPool(
       }
       const curve = backoffDelayMs(RECONNECT_CURVE, attempt, random);
       const wait = Math.min(left, number === 40501 ? Math.max(BUSY_RETRY_MS, curve) : curve);
+      // The first wait of the run says why the worker is quiet, once.
+      if (!waitSaid) {
+        waitSaid = true;
+        options.warn(unavailableWords(number, database));
+      }
       const stop = options.stopSignal?.();
       const signal = stop === undefined ? closing.signal : AbortSignal.any([closing.signal, stop]);
       await clock.sleep(wait, signal);

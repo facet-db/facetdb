@@ -21,7 +21,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type { Clock, OpenConnector } from "@facetdb/core";
+import type { Clock, EngineVoice, OpenConnector } from "@facetdb/core";
 import {
   connectPostgres,
   createPostgresDialect,
@@ -478,18 +478,16 @@ export function processDeps(
       ),
       // `connector: "polling"` on a Postgres host that forbids triggers: the polling engine over
       // the Postgres dialect, or over the CockroachDB one when the server's version() says
-      // CockroachDB (both speak the Postgres wire; doctor says which it found). The hourly-scan
-      // warning of a table with no column to poll by goes to stderr, beside the worker's own lines.
-      // A connector's `enqueue` leaves the source's queued mark in the store's cursors and a
-      // running worker's poll reads it, as on CockroachDB and Oracle below.
+      // CockroachDB (both speak the Postgres wire; doctor says which it found). A connector's
+      // `enqueue` leaves the source's queued mark in the store's cursors and a running worker's
+      // poll reads it, as on CockroachDB and Oracle below. No engine here is given a warn; each
+      // caller of `open` passes its own log's (the hourly-scan warning of a table with no column to
+      // poll by among them).
       lazyEngine("polling", async () => {
         const { postgresWireEngine } = await import("@facetdb/sql-polling");
         return postgresWireEngine({
           postgres: createPostgresDialect({ pgHost: env["PGHOST"] }),
           connect,
-          warn: (message) => {
-            process.stderr.write(`warning: ${message}\n`);
-          },
           cursors: storeCursors,
         });
       }),
@@ -511,22 +509,17 @@ export function processDeps(
       // jobs table every second. tedious loads @azure/identity and MSAL, so only a source of these
       // schemes pays for them. A source with capture: "change-tracking" keeps the version it has
       // read up to in the store's cursors, opened as MongoDB's are: only once its `watch` (or
-      // doctor's version check) needs them, closed with the connector. A lost version's warning
-      // goes to stderr, beside the worker's own lines.
+      // doctor's version check) needs them, closed with the connector.
       lazyEngine("mssql", async () => {
         const { createMssqlEngine } = await import("@facetdb/mssql");
         return createMssqlEngine({
           cursors: storeCursors,
-          warn: (message) => {
-            process.stderr.write(`warning: ${message}\n`);
-          },
         });
       }),
       // MongoDB 4.4 and later and Atlas (mongodb:, mongodb+srv:) through the mongodb driver: change
       // streams on a replica set, the resume token kept in the store's cursors, which this root
       // owns: a connector opens the store only once its `watch` runs, through the same pools (the
-      // worker's store pool is borrowed), and closes it with itself. A lost token's warning goes to
-      // stderr, beside the worker's own lines.
+      // worker's store pool is borrowed), and closes it with itself.
       lazyEngine("mongodb", async () => {
         const { createMongoEngine } = await import("@facetdb/mongodb");
         return createMongoEngine({
@@ -534,9 +527,6 @@ export function processDeps(
           // Doctor's read of what a lost stream's pass left: one row, read only.
           storeCursor: (run, { allowInsecure }) =>
             readStoreCursor(connect, env, allowInsecure, run),
-          warn: (message) => {
-            process.stderr.write(`warning: ${message}\n`);
-          },
         });
       }),
       // libSQL servers, Turso and sqld (libsql:, and https: or http: with turso.io or libsql in the
@@ -549,31 +539,19 @@ export function processDeps(
       }),
       // Oracle Database (oracle:) through oracledb in thin mode: the polling engine over the Oracle
       // dialect, a subpath of @facetdb/sql-polling so oracledb loads only for a source of this
-      // scheme. The hourly-scan warning goes to stderr, beside the worker's own lines; the queued
-      // mark lives in the store's cursors.
+      // scheme; the queued mark lives in the store's cursors.
       lazyEngine("oracle", async () => {
         const { createOracleEngine } = await import("@facetdb/sql-polling/oracle");
-        return createOracleEngine({
-          warn: (message) => {
-            process.stderr.write(`warning: ${message}\n`);
-          },
-          cursors: storeCursors,
-        });
+        return createOracleEngine({ cursors: storeCursors });
       }),
       // CockroachDB (cockroachdb:) through the Postgres wire with the polling dialect of
       // @facetdb/sql-polling: postgres.js with TLS from the URL's sslmode, polling every
-      // 10 seconds by a last-changed column; its hourly-scan warning goes to stderr, and the queued
-      // mark lives in the store's cursors.
+      // 10 seconds by a last-changed column; the queued mark lives in the store's cursors.
       lazyEngine("cockroachdb", async () => {
         const { cockroachDialect, connectCockroach, pollingEngine } = await import(
           "@facetdb/sql-polling"
         );
-        return pollingEngine(cockroachDialect, connectCockroach, {
-          warn: (message) => {
-            process.stderr.write(`warning: ${message}\n`);
-          },
-          cursors: storeCursors,
-        });
+        return pollingEngine(cockroachDialect, connectCockroach, { cursors: storeCursors });
       }),
     ],
     connect,
@@ -641,7 +619,7 @@ export function processDeps(
       // over the store's queue of the source under the backfill's own worker id.
       const open = (opened: OpenStore | undefined): Promise<OpenConnector> => {
         if (source.source === undefined) {
-          return sourceConnector(deps, config, source, mode.allowInsecure === true);
+          return sourceConnector(deps, config, source, mode.allowInsecure === true, mode.voice);
         }
         const host = mode.plugins;
         if (host === undefined) {
@@ -759,6 +737,7 @@ async function sourceConnector(
   config: ProjectConfig,
   source: SourceConfig,
   allowInsecure: boolean,
+  voice: EngineVoice,
 ): Promise<OpenConnector> {
   const url = sourceUrlOf(source, "the worker login's connection string");
   return openConnector(
@@ -774,6 +753,8 @@ async function sourceConnector(
       allowInsecure,
       storeShared: storeSharedFor(deps.env, source),
       workerId: `backfill-${randomUUID()}`,
+      // The engine's warnings are the backfill command's lines.
+      ...voice,
     },
   );
 }

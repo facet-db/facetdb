@@ -3,6 +3,7 @@ import type { Answer, DatabaseEngine, ModelProvider, OpenConnector } from "@face
 import { createFakeProvider } from "@facetdb/model";
 import { type ProjectConfig, pluginProviderOf, type SourceConfig } from "../../config/index.ts";
 import { embeddedParts } from "../embedded.ts";
+import { configHide } from "../engine-warnings.ts";
 import { stoppedError } from "../engines.ts";
 import { CliError, defineCommand, EXIT_USAGE } from "../program.ts";
 import { STORE_VARIABLE } from "../store-door.ts";
@@ -17,6 +18,7 @@ import {
   type WorkerOptions,
   workerStudio,
 } from "./worker.ts";
+import { workerLog } from "./worker-log.ts";
 
 /**
  * `facetdb dev`: the worker on an embedded Postgres (PGlite) kept under `.facetdb/dev/`, answered
@@ -176,7 +178,10 @@ export const devCommand = defineCommand<DevOptions>("dev", {
     },
   ],
   run: async (context) => {
-    const { options, deps, print } = context;
+    const { options, deps } = context;
+    // The worker's log from the first line, JSON lines under --json.
+    const log = workerLog(context);
+    const { print } = log;
     // Dev's one address, set before the file loads: facetdb.config.ts reads it as
     // process.env.DATABASE_URL, the loader names the variable by it, the setup's step five finds it
     // set, and the file Apply writes reads it back. Said always, and whether a value the shell had
@@ -206,7 +211,7 @@ export const devCommand = defineCommand<DevOptions>("dev", {
     const dir = join(deps.projectDir, DEV_DIR);
     // The same studio the worker serves: --studio-dir's build, else the install's own; looked for
     // before a dry run too, which then says whether it would be served.
-    const studio = await workerStudio(deps, options, print);
+    const studio = await workerStudio(deps, options, print, options.json ? print : undefined);
     if (options.dryRun) {
       print(
         `Would ${options.reset === true ? `delete and recreate ${DEV_DIR}/` : `open ${DEV_DIR}/`}, ${seed === undefined ? "" : `run the ${statementWords(seed.statements.length)} of ${seed.path} into it, `}install ${config.sources.map((source) => source.name).join(", ")} there and run the worker${studio === undefined ? "" : `, serving the studio from ${studio.dir}`}. Dry run: nothing was started.`,
@@ -230,9 +235,12 @@ export const devCommand = defineCommand<DevOptions>("dev", {
     } else {
       print(`Asking the model server at ${options.modelUrl}.`);
       if (options.unsure !== undefined) {
-        deps.io.stderr(
-          `note: --unsure ${options.unsure} is unused with --model-url, whose server gives the answers\n`,
-        );
+        const unused = `note: --unsure ${options.unsure} is unused with --model-url, whose server gives the answers`;
+        if (options.json) {
+          print(unused);
+        } else {
+          deps.io.stderr(`${unused}\n`);
+        }
       }
     }
     const embedded = await deps.embedded.open(dir);
@@ -289,6 +297,8 @@ export const devCommand = defineCommand<DevOptions>("dev", {
             const connector = await engine.open(target, DEV_WORKER_URL, {
               ...engineDeps,
               workerId: "dev-seed",
+              // The engine's words are lines of dev's log, for the source.
+              ...log.voice(source.name, configHide({ config: devConfig, env: deps.env })),
             });
             try {
               const queued = await enqueueAll(connector);

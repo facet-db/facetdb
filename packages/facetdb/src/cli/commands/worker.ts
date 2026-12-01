@@ -11,6 +11,7 @@ import {
   createWorker,
   createWorkerWatch,
   DEFAULT_WORKER_LIMITS,
+  type EngineVoice,
   type HeldModel,
   holdModel,
   type KeyText,
@@ -164,6 +165,7 @@ import {
   UNAVAILABLE_SETUP_DOOR,
 } from "./setup-door.ts";
 import { cutProjectJson, restoreSourceCut } from "./url-settings-cut.ts";
+import { workerLog } from "./worker-log.ts";
 
 /**
  * `facetdb worker`: one process that answers every source of the config. Per table source it runs
@@ -294,7 +296,7 @@ export type WorkerParts = {
    */
   readonly openTable: (
     source: SourceConfig,
-    options: { readonly workerId: string; readonly maxConnections: number },
+    options: EngineVoice & { readonly workerId: string; readonly maxConnections: number },
     config: ProjectConfig,
   ) => Promise<OpenConnector>;
   /**
@@ -317,9 +319,13 @@ export type WorkerParts = {
    * How a table source's keys are written in the log lines: its engine's key text for its table, so
    * MongoDB's `n:1` prints `answered 1`, and a collection whose marker records string `_id`s prints
    * `answered 1001` as explain reads it. Read once, after the table opened. Absent, or undefined
-   * for a source, keys print as they are.
+   * for a source, keys print as they are. A key type the engine does not know is said through
+   * `voice`, as a line of the worker's log.
    */
-  readonly keyTextOf?: (source: SourceConfig) => Promise<KeyText | undefined>;
+  readonly keyTextOf?: (
+    source: SourceConfig,
+    voice: Pick<EngineVoice, "warn">,
+  ) => Promise<KeyText | undefined>;
   /**
    * A table source as the dashboard's Home and Sources endpoints show it: its engine's words, its
    * login's reach and its doctor. Nothing connects until the doctor runs. `config` is the project
@@ -441,7 +447,10 @@ export async function runWorkers(
   context: CommandContext<WorkerOptions>,
   parts: WorkerParts,
 ): Promise<WorkerSummary> {
-  const { options, deps, print } = context;
+  const { options, deps } = context;
+  // Under --json every line is a JSON line, an engine's warning an event of its own.
+  const log = workerLog(context);
+  const { print } = log;
   const { config, project, store } = parts;
   const { clock } = deps;
   // The budget per database: the store's pool (opened by the process's caller with the same
@@ -686,9 +695,11 @@ export async function runWorkers(
     // source and project the loop is opened with, so Home checks the question set in force; before
     // the connector opens, since nothing connects for them and a refusal leaves nothing to close.
     const table = await parts.tableFacts(source, from);
+    // The engine's warnings are lines of this log, naming the source, through the hide.
+    const voice = log.voice(source.name, hide);
     const connector = await parts.openTable(
       source,
-      { workerId, maxConnections: connections },
+      { workerId, maxConnections: connections, ...voice },
       from,
     );
     // Its log and versions are kept in the store under the source's name, registered as a
@@ -702,7 +713,7 @@ export async function runWorkers(
         heldModel,
         worker: workerFor(source, questionSet, version, heldModel, connector, outage),
         connector,
-        keyText: await parts.keyTextOf?.(source),
+        keyText: await parts.keyTextOf?.(source, voice),
         table,
         outage,
         close: () => connector.close(),
@@ -958,7 +969,12 @@ export async function runWorkers(
           loop.source.source === undefined
             ? parts.openTable(
                 loop.source,
-                { workerId: backfillId, maxConnections: connections },
+                // The studio's backfill speaks in the worker's log too, under its source.
+                {
+                  workerId: backfillId,
+                  maxConnections: connections,
+                  ...log.voice(loop.source.name, hide),
+                },
                 // The loop's own question set: the file's model may have moved on since it opened.
                 { ...fleet.config(), model: loop.questionSet.model },
               )
@@ -1934,13 +1950,13 @@ export async function workerStudio(
   deps: CliDeps,
   options: { readonly http: boolean; readonly studioDir?: string | undefined },
   print: (text: string) => void,
+  /** Where the unused flag is said: stderr, or the worker's JSON log under --json. */
+  aside: (text: string) => void = (text) => deps.io.stderr(`${text}\n`),
 ): Promise<ServedStudio | undefined> {
   const { studioDir } = options;
   if (!options.http) {
     if (studioDir !== undefined) {
-      deps.io.stderr(
-        `note: --studio-dir ${studioDir} is unused under --no-http, which serves nothing\n`,
-      );
+      aside(`note: --studio-dir ${studioDir} is unused under --no-http, which serves nothing`);
     }
     return undefined;
   }
@@ -1994,10 +2010,9 @@ export async function runWorkerProcess(
     readonly open: (
       source: SourceConfig,
       from: ProjectConfig,
-      workerId: string,
-      maxConnections: number,
+      open: EngineVoice & { readonly workerId: string; readonly maxConnections: number },
     ) => Promise<OpenConnector>;
-    readonly keyText: () => Promise<KeyText | undefined>;
+    readonly keyText: (voice: Pick<EngineVoice, "warn">) => Promise<KeyText | undefined>;
     /** Its facts and doctor for the source and question set of `from`. */
     readonly facts: (opened: SourceConfig, from: ProjectConfig) => TableFacts;
   };
@@ -2025,7 +2040,7 @@ export async function runWorkerProcess(
     const made: TableEntry = {
       madeOf: madeOf(source),
       // The type its database records for its keys, read once the table opened.
-      keyText: () => tableKeyText(engine, target, url, allowInsecure),
+      keyText: (voice) => tableKeyText(engine, target, url, allowInsecure, voice),
       facts: (opened, from) =>
         tableFacts({
           engine,
@@ -2036,19 +2051,19 @@ export async function runWorkerProcess(
         }),
       // The connection is the one checked above: a reload restarts a source only when its
       // table, database and install are unchanged (config-reload.ts), so only the question set moves.
-      open: (opened, from, workerId, maxConnections) =>
+      open: (opened, from, open) =>
         openConnector(
           engine,
           engineTarget(from, { source: opened, ...splitTable(table) }, project),
           url,
-          // The stop ends a connector's own waits (a reconnect's backoff) at once.
+          // The stop ends a connector's own waits (a reconnect's backoff) at once; the engine's
+          // warnings are lines of the worker's log.
           {
             clock: deps.clock,
             allowInsecure,
             storeShared,
-            workerId,
-            maxConnections,
             stopSignal: deps.stopSignal,
+            ...open,
           },
         ),
     };
@@ -2074,8 +2089,11 @@ export async function runWorkerProcess(
       allowInsecure,
       connect: borrowed,
       // A reviewer account whose stored hash cannot be read cannot sign in: say so where the
-      // operator looks (the hash itself is never in the line).
-      warn: (message) => deps.io.stderr(`warning: ${message}\n`),
+      // operator looks (the hash itself is never in the line): stderr, a JSON line under --json.
+      warn: (message) =>
+        options.json
+          ? workerLog(context).print(`warning: ${message}`)
+          : deps.io.stderr(`warning: ${message}\n`),
     });
     try {
       // A plugin's provider is built over the plugin host the start hosted.
@@ -2085,8 +2103,7 @@ export async function runWorkerProcess(
         project,
         store,
         storeClient,
-        openTable: async (source, open, from) =>
-          (await tableOf(source)).open(source, from, open.workerId, open.maxConnections),
+        openTable: async (source, open, from) => (await tableOf(source)).open(source, from, open),
         // Apply writes the file this worker loaded, and the worker reloads it.
         configFile: {
           path: options.config,
@@ -2094,7 +2111,7 @@ export async function runWorkerProcess(
           files: deps.configFiles,
         },
         databases: registeredDatabases(deps),
-        keyTextOf: async (source) => (await tableOf(source)).keyText(),
+        keyTextOf: async (source, voice) => (await tableOf(source)).keyText(voice),
         tableFacts: async (source, from) => (await tableOf(source)).facts(source, from),
         forgetTable: (source) => {
           tables.delete(source.name);
@@ -2133,13 +2150,15 @@ export const workerCommand = defineCommand<WorkerOptions>("worker", {
     "Runs the worker until stopped: answers every source, beats the heartbeat, delivers webhooks and serves the check API and the studio; run it next to the database, in the same region, because every record costs a few round trips to it. Each worker also watches the others of its project and raises Worker not running once for one that stops beating for 2 minutes, so a lone worker's death shows on Home only: an alert for it needs a second worker (or FacetDB Cloud)",
   options: [...OPTIONS, CONNECTIONS_OPTION, HOST_OPTION, ALLOW_INSECURE_OPTION],
   run: async (context) => {
-    const { options, deps, print } = context;
+    const { options, deps } = context;
+    // One log from the first line, JSON lines under --json.
+    const { print } = workerLog(context);
     // Every plugin the config names is loaded and its settings checked here, a dry run included.
     const { config, plugins } = await loadWorkerConfig(deps, options.config);
     requireModel(config, deps.env, plugins);
     parsePort(options.port);
     parseHost(options.host);
-    const studio = await workerStudio(deps, options, print);
+    const studio = await workerStudio(deps, options, print, options.json ? print : undefined);
     if (options.dryRun) {
       const served =
         studio === undefined

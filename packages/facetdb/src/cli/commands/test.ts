@@ -21,6 +21,7 @@ import {
 import { createBackoff, createInFlightLimiter, createResilientProvider } from "@facetdb/model";
 import { bindChannels, deliveryFailureLine } from "../../plugin/index.ts";
 import { projectSpending } from "../backfill-wiring.ts";
+import { commandVoice } from "../engine-warnings.ts";
 import { keyWords, openConnector, requireUsableUrl, tableKeyText } from "../engines.ts";
 import { CliError, defineCommand, EXIT_USAGE, percent } from "../program.ts";
 import { requireUsableStoreUrl, storeSharedFor, storeSourceId, storeUrlOf } from "../store-door.ts";
@@ -299,7 +300,9 @@ export const testCommand = defineCommand<TestOptions>("test", {
       // The rows carry every field either set reads: the current version's decide what still
       // stands, the draft's are what the model is shown.
       const read = [...new Set([...draft.read, ...current.read])];
-      const keyText = await tableKeyText(engine, table.own, url, allowInsecure);
+      // What the engine says of the source is a line of this command's.
+      const voice = commandVoice(print, source.name, { config, env: deps.env });
+      const keyText = await tableKeyText(engine, table.own, url, allowInsecure, voice);
       const shown = (key: RecordKey) => keyWords(keyText, key);
       const connector = await openConnector(
         engine,
@@ -310,6 +313,7 @@ export const testCommand = defineCommand<TestOptions>("test", {
           allowInsecure,
           storeShared: storeSharedFor(deps.env, source),
           workerId: `test-${randomUUID()}`,
+          ...voice,
         },
       );
       try {

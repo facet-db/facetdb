@@ -1,5 +1,5 @@
 // Through the package's own `./testing` export, as the CLI's tests import the fake.
-import { FakeClock, FakeDatabase, FakeEngine } from "@facetdb/core/testing";
+import { FakeClock, FakeDatabase, FakeEngine, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import {
   type DoctorCheck,
@@ -21,7 +21,12 @@ const ADMIN_URL = "fake://admin@db.example.com/app?tls=true";
 const WORKER_URL = "fake://facetdb_worker@db.example.com/app?tls=true";
 const PASSWORD = "a-long-random-password";
 /** A Postgres source whose database is also the store: its plans hold the store's part too. */
-const shared = { clock: new FakeClock(0), allowInsecure: false, storeShared: true };
+const shared = {
+  clock: new FakeClock(0),
+  allowInsecure: false,
+  storeShared: true,
+  ...SILENT_VOICE,
+};
 /** Any other source: its plans hold the source's part only. */
 const separate = { ...shared, storeShared: false };
 

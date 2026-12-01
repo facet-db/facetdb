@@ -38,6 +38,7 @@ export type {
   EngineObject,
   EnginePlan,
   EngineTarget,
+  EngineVoice,
   InspectedColumn,
   InspectOptions,
   InspectResult,

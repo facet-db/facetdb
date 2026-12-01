@@ -2,11 +2,11 @@ import type {
   BackfillProgress,
   CursorStore,
   DoctorCheck,
-  EngineDeps,
   EngineTarget,
+  OpenOptions,
   QuestionSet,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock } from "@facetdb/core/testing";
+import { CONTRACT_QUESTIONS, FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { Timestamp } from "mongodb";
 import { describe, expect, it } from "vitest";
 import { MONGO_CAPABILITIES, tokenRun } from "../connector/index.ts";
@@ -39,7 +39,12 @@ const target: EngineTarget = {
   urlVariable: "TICKETS_URL",
 };
 
-const deps: EngineDeps = { clock: new FakeClock(START), allowInsecure: false, storeShared: false };
+const deps: OpenOptions = {
+  clock: new FakeClock(START),
+  allowInsecure: false,
+  storeShared: false,
+  ...SILENT_VOICE,
+};
 
 const RIGHTS = [
   { resource: { db: "app", collection: "tickets" }, actions: ["find", "update", "changeStream"] },
@@ -175,7 +180,7 @@ describe("the MongoDB engine", () => {
         },
       });
     };
-    const engine = createMongoEngine({ worker: fake.connect, cursors, warn: () => undefined });
+    const engine = createMongoEngine({ worker: fake.connect, cursors });
     const quiet = await engine.open(target, URL, deps);
     await quiet.scan(null);
     await quiet.close();

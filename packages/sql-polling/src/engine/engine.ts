@@ -57,12 +57,11 @@ export type OpenedCursors = {
 /** Opens the store's cursors, under the same `--allow-insecure` the source was opened with. */
 export type OpenCursors = (options: { readonly allowInsecure: boolean }) => Promise<OpenedCursors>;
 
+/**
+ * What the engine is made with. No `warn`: the hourly-scan warning goes to the `warn` of whoever
+ * opens a connector (`OpenOptions`), a line of that caller's log.
+ */
 export type PollingEngineOptions = {
-  /**
-   * Where the connector's warning goes when a table has no column to poll by; the composition root
-   * passes its logger.
-   */
-  readonly warn: (message: string) => void;
   /**
    * The store's cursors, where a connector's `enqueue` leaves its source's queued mark and a
    * running worker's `watch` reads it each poll: a required key, so every caller decides. The
@@ -446,7 +445,8 @@ export function pollingEngine(
                   },
                 }),
             clock: openOptions.clock,
-            warn: options.warn,
+            // The hourly-scan warning, as a line of the log of whoever opened it.
+            warn: openOptions.warn,
           },
         );
         if (store === undefined) {

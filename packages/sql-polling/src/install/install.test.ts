@@ -1,7 +1,7 @@
 import type {
-  EngineDeps,
   EnginePlan,
   EngineTarget,
+  OpenOptions,
   PlanResult,
   QuestionSet,
   Refusal,
@@ -131,10 +131,18 @@ function changes(client: RecordingClient): readonly string[] {
 function engineOn(client: RecordingClient, warnings: string[] = []) {
   const connect = recordingConnect(client);
   const clock = new FakeClock(10_000_000);
-  const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
+  // The engine warns through `open`'s warn, never one of its own.
+  const deps: OpenOptions = {
+    clock,
+    allowInsecure: false,
+    storeShared: false,
+    warn: (message) => {
+      warnings.push(message);
+    },
+    note: () => undefined,
+  };
   return {
     engine: pollingEngine(plainDialect, connect, {
-      warn: (message) => warnings.push(message),
       cursors: undefined,
     }),
     connect,

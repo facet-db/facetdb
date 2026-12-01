@@ -2,16 +2,16 @@ import { readFile, writeFile } from "node:fs/promises";
 import {
   type DatabaseEngine,
   type Decision,
-  type EngineDeps,
   type EnginePlan,
   type EngineTarget,
+  type OpenOptions,
   OWNED_MARK,
   type QuestionSet,
   type RecordDecision,
   STATE_HASH_COLUMN,
   stateHash,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createPollingConnector } from "../connector/index.ts";
 import type {
@@ -204,12 +204,16 @@ function scripted(dialect: SqlDialect, scene: Scene | undefined): SqlDialect {
 /** The engine over the scripted dialect, on a recording client: nothing reaches a server. */
 function engineFor(dialect: SqlDialect, scene: Scene | undefined): DatabaseEngine {
   return pollingEngine(scripted(dialect, scene), recordingConnect(recordingClient()), {
-    warn: () => undefined,
     cursors: undefined,
   });
 }
 
-const DEPS: EngineDeps = { clock: new FakeClock(), allowInsecure: true, storeShared: false };
+const DEPS: OpenOptions = {
+  clock: new FakeClock(),
+  allowInsecure: true,
+  storeShared: false,
+  ...SILENT_VOICE,
+};
 
 const adminUrl = (dialect: SqlDialect) => `${dialect.schemes[0] ?? "sql"}://admin@localhost/app`;
 

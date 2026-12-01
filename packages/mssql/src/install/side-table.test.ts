@@ -8,7 +8,7 @@ import type {
   RecordDecision,
   Refusal,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createMssqlConnector, MSSQL_CAPABILITIES } from "../connector/index.ts";
 import {
@@ -567,6 +567,7 @@ describe("the connector in side-table mode", () => {
       clock: new FakeClock(Date.parse("2026-11-04T09:00:00.000Z")),
       workerId: "w1",
       connect: (url) => client.connect(url),
+      ...SILENT_VOICE,
     });
     return { client, connector };
   }

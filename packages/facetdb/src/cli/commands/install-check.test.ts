@@ -277,10 +277,7 @@ describe("CockroachDB's grants line as the rights read", () => {
         return undefined;
       });
     };
-    const engine = pollingEngine(cockroachDialect, connect, {
-      warn: () => undefined,
-      cursors: undefined,
-    });
+    const engine = pollingEngine(cockroachDialect, connect, { cursors: undefined });
     return engine.doctor(
       {
         project: { id: "proj_listings", name: "Listings" },

@@ -8,6 +8,7 @@ import {
   type EnginePlan,
   EngineRefusal,
   type EngineTarget,
+  type EngineVoice,
   type InspectOptions,
   type InspectResult,
   type InstallOptions,
@@ -17,6 +18,7 @@ import {
   type PlanResult,
   type PlanStatement,
   type ReadRow,
+  type RecordKey,
   type Refusal,
   type RunOptions,
   type RunResult,
@@ -80,6 +82,27 @@ export type FakeEngineOptions = {
    * engine has none. An insecure URL is refused before it, as `open` refuses one.
    */
   readonly estimateRows?: (target: EngineTarget) => number | null;
+  /**
+   * What the engine says through the caller's `warn`, at each moment named: as `open` hands out a
+   * connector, as its `watch` starts, at each `claim`, at its `close`, and as `keyTextOf` reads a
+   * table's key type. Nothing when absent.
+   */
+  readonly warns?: Partial<Record<FakeMoment, readonly string[]>>;
+  /** What it says through the caller's `note`, at the same moments (SQL Server's poller lines). */
+  readonly notes?: Partial<Record<Exclude<FakeMoment, "keyText">, readonly string[]>>;
+};
+
+/** Where a fake engine speaks (`FakeEngineOptions.warns`). */
+export type FakeMoment = "open" | "watch" | "claim" | "close" | "keyText";
+
+/**
+ * The `warn` and `note` of a test that does not listen to what an engine says: every `open` takes
+ * both, and a test about something else hands it these. A test about a warning passes its own
+ * recorder instead.
+ */
+export const SILENT_VOICE: EngineVoice = {
+  warn: () => undefined,
+  note: () => undefined,
 };
 
 /** One `run` as the fake saw it. */
@@ -155,8 +178,28 @@ function plaintextRefusal(
 /** A connector `open` handed out; `closed` says whether whoever opened it let go of it. */
 export class FakeOpenConnector extends FakeConnector implements OpenConnector {
   closed = false;
+  readonly #speak: (moment: Exclude<FakeMoment, "open" | "keyText">) => void;
+
+  constructor(
+    database: FakeDatabase,
+    speak: (moment: Exclude<FakeMoment, "open" | "keyText">) => void = () => undefined,
+  ) {
+    super(database);
+    this.#speak = speak;
+  }
+
+  override async *watch(): AsyncGenerator<readonly RecordKey[], void, undefined> {
+    this.#speak("watch");
+    yield* super.watch();
+  }
+
+  override claim(limit: number): Promise<readonly RecordKey[]> {
+    this.#speak("claim");
+    return super.claim(limit);
+  }
 
   close(): Promise<void> {
+    this.#speak("close");
     this.closed = true;
     return Promise.resolve();
   }
@@ -190,12 +233,16 @@ export class FakeEngine implements DatabaseEngine {
   readonly opened: FakeOpenConnector[] = [];
   /** The options each `open` was given, in order (the stop a connector's waits end on). */
   readonly openedWith: OpenOptions[] = [];
+  /** Each moment its connectors reached, in order, after saying what `warns` and `notes` hold there. */
+  readonly reached: FakeMoment[] = [];
   readonly #label: (target: EngineTarget, url: string) => string;
   readonly #plans: FakePlans;
   readonly #runNotes: ((target: EngineTarget, plan: EnginePlan) => readonly string[]) | undefined;
   readonly #lastOfRun: (target: EngineTarget) => boolean;
   readonly #doctor: (target: EngineTarget, deps: DoctorDeps) => readonly DoctorCheck[];
   readonly #database: FakeDatabase | undefined;
+  readonly #warns: NonNullable<FakeEngineOptions["warns"]>;
+  readonly #notes: NonNullable<FakeEngineOptions["notes"]>;
   #stop: (FakeStop & { readonly at: number }) | undefined;
 
   constructor(options: FakeEngineOptions = {}) {
@@ -212,6 +259,8 @@ export class FakeEngine implements DatabaseEngine {
     this.#lastOfRun = options.lastOfRun ?? (() => true);
     this.#doctor = options.doctor ?? (() => []);
     this.#database = options.database;
+    this.#warns = options.warns ?? {};
+    this.#notes = options.notes ?? {};
     if (options.keyText !== undefined) {
       this.keyText = options.keyText;
     }
@@ -220,9 +269,14 @@ export class FakeEngine implements DatabaseEngine {
       // Like a real engine's, it refuses a plaintext URL to another host before reading anything.
       this.keyTextOf = (target, url, deps) => {
         const refused = this.checkUrl(target, url, deps);
-        return refused === undefined
-          ? Promise.resolve(keyTextOf(target, url))
-          : Promise.reject(new EngineRefusal(refused));
+        if (refused !== undefined) {
+          return Promise.reject(new EngineRefusal(refused));
+        }
+        for (const message of this.#warns.keyText ?? []) {
+          deps.warn(message);
+        }
+        this.reached.push("keyText");
+        return Promise.resolve(keyTextOf(target, url));
       };
     }
     if (options.login !== undefined) {
@@ -376,7 +430,17 @@ export class FakeEngine implements DatabaseEngine {
     if (this.#database === undefined) {
       throw new Error(`the fake engine "${this.name}" has no database to open: pass one`);
     }
-    const connector = new FakeOpenConnector(this.#database);
+    const speak = (moment: FakeMoment) => {
+      for (const message of this.#warns[moment] ?? []) {
+        options.warn(message);
+      }
+      for (const message of (moment === "keyText" ? undefined : this.#notes[moment]) ?? []) {
+        options.note(message);
+      }
+      this.reached.push(moment);
+    };
+    speak("open");
+    const connector = new FakeOpenConnector(this.#database, speak);
     this.opened.push(connector);
     this.openedWith.push(options);
     return connector;

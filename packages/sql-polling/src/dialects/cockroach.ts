@@ -571,7 +571,6 @@ export type PostgresWireOptions = {
   readonly postgres: SqlDialect;
   /** The Postgres driver both dialects run on: CockroachDB speaks the Postgres wire. */
   readonly connect: PollingConnect;
-  readonly warn: (message: string) => void;
   /** The store's cursors, for the queued mark: the polling engine's own, on either dialect. */
   readonly cursors: OpenCursors | undefined;
 };
@@ -596,12 +595,9 @@ const SCHEME = /^([a-z][a-z0-9+.-]*):/i;
  * rule.
  */
 export function postgresWireEngine(options: PostgresWireOptions): DatabaseEngine {
-  const { postgres: postgresDialect, connect, warn, cursors } = options;
-  const onPostgres = pollingEngine(postgresDialect, connect, { warn, cursors });
-  const onCockroach = pollingEngine(cockroachOnPostgresWire(postgresDialect), connect, {
-    warn,
-    cursors,
-  });
+  const { postgres: postgresDialect, connect, cursors } = options;
+  const onPostgres = pollingEngine(postgresDialect, connect, { cursors });
+  const onCockroach = pollingEngine(cockroachOnPostgresWire(postgresDialect), connect, { cursors });
   const asked = new Map<string, Promise<Found>>();
 
   async function ask(url: string): Promise<Found> {

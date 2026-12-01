@@ -1,5 +1,5 @@
 import { DEFAULT_WORKER_LIMITS, monthOf, type SummaryReport } from "@facetdb/core";
-import { FakeClock, FakeDatabase, FakeEngine } from "@facetdb/core/testing";
+import { FakeClock, FakeDatabase, FakeEngine, SILENT_VOICE } from "@facetdb/core/testing";
 import { createFakeProvider, type FakeProvider } from "@facetdb/model";
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
@@ -460,7 +460,7 @@ describe("facetdb worker", () => {
             projectRef(PROJECT_DIR),
           ),
           REMOTE_PLAIN,
-          { clock, allowInsecure: false, storeShared: false, workerId: "w" },
+          { clock, allowInsecure: false, storeShared: false, workerId: "w", ...SILENT_VOICE },
         ),
       ).rejects.toThrow(/LISTINGS_URL reaches db.example.com without TLS/);
     });

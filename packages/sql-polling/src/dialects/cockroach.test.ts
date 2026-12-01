@@ -1,5 +1,5 @@
-import type { EngineDeps, EngineTarget, QuestionSet } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import type { EngineTarget, OpenOptions, QuestionSet } from "@facetdb/core";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import type { PollingClient, PollingRow, SqlDialect } from "../dialect/index.ts";
 import { pollingEngine } from "../engine/index.ts";
@@ -50,7 +50,12 @@ const target: EngineTarget = {
   urlVariable: "LISTINGS_URL",
 };
 
-const deps: EngineDeps = { clock: new FakeClock(), allowInsecure: false, storeShared: false };
+const deps: OpenOptions = {
+  clock: new FakeClock(),
+  allowInsecure: false,
+  storeShared: false,
+  ...SILENT_VOICE,
+};
 
 describe("the CockroachDB dialect's TLS rule", () => {
   const verdict = (url: string, allowInsecure = false) =>
@@ -93,7 +98,6 @@ describe("the CockroachDB dialect's TLS rule", () => {
     const client = recordingClient();
     const connect = recordingConnect(client);
     const engine = pollingEngine(cockroachDialect, connect, {
-      warn: () => undefined,
       cursors: undefined,
     });
     const clear = "cockroachdb://facetdb_worker:pw@db.example.com:26257/app";
@@ -245,7 +249,6 @@ describe("the CockroachDB plans", () => {
 
   it("claims the table first, then adds each column in one group with its mark, with no lock and no header, and says the grants are the table's", async () => {
     const engine = pollingEngine(cockroachDialect, recordingConnect(recordingClient(catalog(""))), {
-      warn: () => undefined,
       cursors: undefined,
     });
     const result = await engine.planInstall(target, "cockroachdb://root@127.0.0.1:26257/app", {
@@ -360,7 +363,6 @@ describe("two projects on one CockroachDB table (with no lock to hold it)", () =
       close: () => Promise.resolve(),
     };
     const engine = pollingEngine(cockroachDialect, () => client, {
-      warn: () => undefined,
       cursors: undefined,
     });
     return { engine, sent };
@@ -453,7 +455,6 @@ describe('a postgres:// source with connector: "polling"', () => {
       engine: postgresWireEngine({
         postgres: postgresStandIn,
         connect,
-        warn: () => undefined,
         cursors: undefined,
       }),
     };
@@ -549,7 +550,6 @@ describe('a postgres:// source with connector: "polling"', () => {
     const engine = postgresWireEngine({
       postgres: postgresStandIn,
       connect,
-      warn: () => undefined,
       cursors: undefined,
     });
     const url = "postgres://root:s3cret@127.0.0.1:26257/app";

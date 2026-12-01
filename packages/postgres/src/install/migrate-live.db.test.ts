@@ -6,6 +6,7 @@ import type {
   QuestionSet,
   RecordDecision,
 } from "@facetdb/core";
+import { SILENT_VOICE } from "@facetdb/core/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPostgresEngine } from "../engine/index.ts";
 import { connectPostgres, type SqlClient } from "../sql/index.ts";
@@ -97,7 +98,7 @@ async function opened(questionSet: QuestionSet, workerId: string): Promise<OpenC
   const connector = await engine.open(
     target(questionSet),
     scratch.as(scratch.workerRole, PASSWORD),
-    { ...deps, workerId },
+    { ...deps, workerId, ...SILENT_VOICE },
   );
   connectors.push(connector);
   return connector;

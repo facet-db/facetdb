@@ -1,5 +1,5 @@
 import { EngineRefusal, type EngineTarget, type QuestionSet } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createPollingConnector } from "../connector/index.ts";
 import { pollingEngine } from "../engine/index.ts";
@@ -114,7 +114,6 @@ describe("the TLS rule of an oracle:// connection string", () => {
   it("refuses a plaintext remote URL in the engine's words before anything connects", async () => {
     const client = recordingClient();
     const engine = pollingEngine(oracleDialect, recordingConnect(client), {
-      warn: () => undefined,
       cursors: undefined,
     });
     const url = "oracle://facetdb_worker:pw@db.example.com:1521/ORCLPDB1";
@@ -264,10 +263,14 @@ describe("Oracle's own rules", () => {
       };
       const client = recordingClient(oracleCatalog(type));
       const engine = pollingEngine(oracleDialect, recordingConnect(client), {
-        warn: () => undefined,
         cursors: undefined,
       });
-      const deps = { clock: new FakeClock(), allowInsecure: false, storeShared: false };
+      const deps = {
+        clock: new FakeClock(),
+        allowInsecure: false,
+        storeShared: false,
+        ...SILENT_VOICE,
+      };
       const planned = await engine.planInstall(
         target(),
         "oracle://system:pw@127.0.0.1:1521/FREEPDB1",
@@ -376,7 +379,6 @@ describe("Oracle's own rules", () => {
   it("refuses a table named without its schema, which the worker could not find", async () => {
     const client = recordingClient();
     const engine = pollingEngine(oracleDialect, recordingConnect(client), {
-      warn: () => undefined,
       cursors: undefined,
     });
     const { schema: _named, ...unqualified } = target({ table: "LISTINGS" });
@@ -394,7 +396,6 @@ describe("Oracle's own rules", () => {
 
   it("names the table as the config writes it, schema and case alike", () => {
     const engine = pollingEngine(oracleDialect, recordingConnect(recordingClient()), {
-      warn: () => undefined,
       cursors: undefined,
     });
     // The service in the URL's path is no schema: the label ignores it.

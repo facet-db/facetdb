@@ -1,12 +1,12 @@
 import type {
-  EngineDeps,
   EngineTarget,
   KeyText,
   OpenConnector,
+  OpenOptions,
   QuestionSet,
   RecordDecision,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock } from "@facetdb/core/testing";
+import { CONTRACT_QUESTIONS, FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { type Db, MongoClient } from "mongodb";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { connectAdmin, planInstall, runPlan, WORKER_USER } from "../install/index.ts";
@@ -50,8 +50,8 @@ function target(collection: string): EngineTarget {
 
 describe.skipIf(skipUnless("MONGODB_URL"))("the _id type in the marker, on MongoDB", () => {
   const clock = new FakeClock(Date.parse("2026-11-05T09:00:00.000Z"));
-  const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
-  const engine = createMongoEngine({ warn: () => undefined });
+  const deps: OpenOptions = { clock, allowInsecure: false, storeShared: false, ...SILENT_VOICE };
+  const engine = createMongoEngine();
   const name = `facetdb_t124_${process.pid}`;
   const urls = { admin: "", worker: "" };
   let root: MongoClient;
@@ -118,7 +118,10 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the _id type in the marker, on Mongo
     if (engine.keyTextOf === undefined) {
       throw new Error("the MongoDB engine has no keyTextOf");
     }
-    return engine.keyTextOf(target(collection), urls.worker, { allowInsecure: false });
+    return engine.keyTextOf(target(collection), urls.worker, {
+      allowInsecure: false,
+      warn: SILENT_VOICE.warn,
+    });
   }
 
   /** The worker's half: every document read and answered under its state hash. */

@@ -133,9 +133,10 @@ export type SqliteConnectorDeps = {
   readonly repeat?: Repeat;
   /**
    * Where the connector says what nobody is waiting on: a heartbeat that could not renew the lock,
-   * once per run of failed beats. A line to stderr by default; a test passes its own.
+   * once per run of failed beats: a line of the opener's log (`OpenOptions.warn`), never the
+   * process's stderr.
    */
-  readonly warn?: (line: string) => void;
+  readonly warn: (line: string) => void;
   /**
    * `facetdb migrate` and `facetdb uninstall` for `Connector.install` and `uninstall`; without it
    * both reject: the CLI installs through the engine's plans, shown before they run.
@@ -312,9 +313,8 @@ export async function createSqliteConnector(
   path: string,
   deps: SqliteConnectorDeps,
 ): Promise<SqliteConnector> {
-  const { clock, installer } = deps;
+  const { clock, installer, warn } = deps;
   const repeat = deps.repeat ?? repeatEvery;
-  const warn = deps.warn ?? ((line: string) => process.stderr.write(`${line}\n`));
   const workerId = deps.workerId ?? `worker-${randomUUID()}`;
   const pollMs = deps.pollMs ?? POLL_MS;
   const pageSize = deps.scanPageSize ?? SCAN_PAGE_SIZE;

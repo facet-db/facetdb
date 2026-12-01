@@ -10,6 +10,7 @@ import {
   reapplyThresholds,
   type ThresholdOverride,
 } from "@facetdb/core";
+import { SILENT_VOICE } from "@facetdb/core/testing";
 import { createFakeProvider, type FakeProvider } from "@facetdb/model";
 import { createStore, queueKeyPrefix, type Store, sourceIdOf } from "@facetdb/postgres";
 import { createPgliteWorld, type PgliteWorld, TEST_SECRET } from "@facetdb/postgres/testing";
@@ -271,7 +272,13 @@ async function withConnector<Result>(
     await engineFor(postgresEngines(world.connect), url),
     engineTarget(config, { source, ...splitTable(source.table ?? "") }, projectRef(PROJECT_DIR)),
     url,
-    { clock: wallClock, allowInsecure: false, storeShared: true, workerId: "e2e-review" },
+    {
+      clock: wallClock,
+      allowInsecure: false,
+      storeShared: true,
+      workerId: "e2e-review",
+      ...SILENT_VOICE,
+    },
   );
   try {
     return await work(connector);

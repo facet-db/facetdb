@@ -39,13 +39,7 @@ import {
   quoteString,
   temporaryError,
 } from "../sql/index.ts";
-import {
-  createTrackedCapture,
-  NO_CURSORS,
-  noteOnStderr,
-  type TrackedCapture,
-  warnOnStderr,
-} from "./change-tracking.ts";
+import { createTrackedCapture, NO_CURSORS, type TrackedCapture } from "./change-tracking.ts";
 import {
   connectMssqlPool,
   DEFAULT_MAX_CONNECTIONS,
@@ -160,10 +154,13 @@ export type MssqlConnectorDeps = {
    * read up to. Without them such a connector serves everything but `watch`.
    */
   readonly cursors?: CursorStore;
-  /** Where a lost version's warning goes: stderr by default. */
-  readonly warn?: (line: string) => void;
-  /** Where the line saying whether this worker polls Change Tracking goes: stderr by default. */
-  readonly note?: (line: string) => void;
+  /**
+   * Where a warning goes (a lost Change Tracking version): the log of whoever opened the connector
+   * (`OpenOptions.warn`), never the process's stderr.
+   */
+  readonly warn: (line: string) => void;
+  /** Where the line saying whether this worker polls Change Tracking goes (`OpenOptions.note`). */
+  readonly note: (line: string) => void;
   /** The process's stop (`OpenOptions.stopSignal`): it ends a reconnect's wait at once. */
   readonly stopSignal?: () => AbortSignal;
   /** The reconnect backoff's jitter source; `Math.random` when absent. */
@@ -381,6 +378,8 @@ export async function createMssqlConnector(
     clock,
     ...(deps.stopSignal === undefined ? {} : { stopSignal: deps.stopSignal }),
     ...(deps.random === undefined ? {} : { random: deps.random }),
+    // A wait's first line, through the opener's warn: each pool says its own once.
+    warn: deps.warn,
   };
   const pool: MssqlClient = (deps.connect ?? connectMssqlPool)(url, {
     ...poolOptions,
@@ -486,14 +485,14 @@ export async function createMssqlConnector(
       ? createTrackedCapture({
           pool,
           lockSession,
-          note: deps.note ?? noteOnStderr,
+          note: deps.note,
           target,
           names,
           key: facts.key,
           rowColumns,
           parseRow,
           cursors: deps.cursors ?? NO_CURSORS,
-          warn: deps.warn ?? warnOnStderr,
+          warn: deps.warn,
           clock,
         })
       : undefined;

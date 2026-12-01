@@ -58,7 +58,7 @@ function planOf(result: PlanResult): EnginePlan {
 
 /** The engine over a fake server: the plan for `app.listings`, and its run. */
 function engineOn(server: FakeMongo) {
-  const engine = createMongoEngine({ connect: server.connect, warn: () => undefined });
+  const engine = createMongoEngine({ connect: server.connect });
   return {
     plan: async () => planOf(await engine.planInstall(target, ADMIN, options)),
     run: async (plan: EnginePlan) => {
@@ -240,7 +240,7 @@ describe("the install records the _id type in the marker", () => {
         .slice(before)
         .some((read) => read.startsWith("aggregate ")),
     ).toBe(false);
-    const engine = createMongoEngine({ connect: server.connect, warn: () => undefined });
+    const engine = createMongoEngine({ connect: server.connect });
     expect((await engine.planPrune(target, ADMIN, options)).ok).toBe(true);
     const uninstall = { ...options, purge: false, alsoUninstalling: [] };
     expect((await engine.planUninstall(target, ADMIN, uninstall)).ok).toBe(true);
@@ -358,14 +358,17 @@ describe("the engine's keyTextOf: the marker's type under the worker login", () 
 
   const warnings: string[] = [];
   const keyTextOn = (fake: FakeWorkerMongo, url = WORKER) => {
-    const engine = createMongoEngine({
-      worker: fake.connect,
-      warn: (line) => warnings.push(line),
-    });
+    const engine = createMongoEngine({ worker: fake.connect });
     if (engine.keyTextOf === undefined) {
       throw new Error("the MongoDB engine has no keyTextOf");
     }
-    return engine.keyTextOf(target, url, { allowInsecure: false });
+    // A key type it does not know is said through the caller's warn.
+    return engine.keyTextOf(target, url, {
+      allowInsecure: false,
+      warn: (line) => {
+        warnings.push(line);
+      },
+    });
   };
 
   it("takes and prints 1001 bare on a collection whose marker records strings", async () => {

@@ -1,12 +1,12 @@
 import type {
-  EngineDeps,
   EngineTarget,
   KeyText,
   OpenConnector,
+  OpenOptions,
   QuestionSet,
   RecordDecision,
 } from "@facetdb/core";
-import { CONTRACT_QUESTIONS, FakeClock } from "@facetdb/core/testing";
+import { CONTRACT_QUESTIONS, FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { type Db, MongoClient, ObjectId } from "mongodb";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMongoEngine, MONGO_KEY_TEXT } from "../engine/index.ts";
@@ -55,8 +55,8 @@ function target(collection: string): EngineTarget {
 
 describe.skipIf(skipUnless("MONGODB_URL"))("MongoDB keys as the user writes them", () => {
   const clock = new FakeClock(Date.parse("2026-11-04T09:00:00.000Z"));
-  const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
-  const engine = createMongoEngine({ warn: () => undefined });
+  const deps: OpenOptions = { clock, allowInsecure: false, storeShared: false, ...SILENT_VOICE };
+  const engine = createMongoEngine();
   const name = `facetdb_t087_${process.pid}`;
   const urls = { admin: "", worker: "" };
   let root: MongoClient;

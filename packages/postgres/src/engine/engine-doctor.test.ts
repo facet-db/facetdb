@@ -1,13 +1,13 @@
 import type {
   Clock,
-  EngineDeps,
   EnginePlan,
   EngineTarget,
+  OpenOptions,
   PlanResult,
   QuestionSet,
 } from "@facetdb/core";
 import { EngineRefusal } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { SqlConnect } from "../sql/index.ts";
 import {
@@ -38,7 +38,7 @@ const ADMIN = "postgres://admin@localhost/app";
 const WORKER_URL = "postgres://facetdb_worker:a-long-random-password@localhost/app";
 const START = 10_000_000;
 const clock = new FakeClock(START);
-const shared: EngineDeps = { clock, allowInsecure: false, storeShared: true };
+const shared: OpenOptions = { clock, allowInsecure: false, storeShared: true, ...SILENT_VOICE };
 
 let world: PgliteWorld;
 

@@ -13,6 +13,7 @@ import {
   CONTRACT_QUESTIONS,
   FakeClock,
   runConnectorContract,
+  SILENT_VOICE,
 } from "@facetdb/core/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPollingConnector } from "../connector/index.ts";
@@ -54,7 +55,12 @@ const LOWER_SET: QuestionSet = {
 
 const UPPER_SET: QuestionSet = { ...LOWER_SET, read: ["TITLE", "DESCRIPTION"] };
 
-const deps = { clock: new FakeClock(), allowInsecure: false, storeShared: false } as const;
+const deps = {
+  clock: new FakeClock(),
+  allowInsecure: false,
+  storeShared: false,
+  ...SILENT_VOICE,
+} as const;
 
 function target(table: string, questionSet: QuestionSet): EngineTarget {
   return {
@@ -97,11 +103,9 @@ describe.skipIf(skipUnless("ORACLE_URL"))("Oracle as a polling dialect", { timeo
       close: () => Promise.resolve(),
     };
   };
+  // What the worker's opens hear (`open`'s warn, never the engine's own).
   const warnings: string[] = [];
   const engine: DatabaseEngine = pollingEngine(oracleDialect, connect, {
-    warn: (message) => {
-      warnings.push(message);
-    },
     cursors: undefined,
   });
   const opened: OpenConnector[] = [];
@@ -177,7 +181,12 @@ describe.skipIf(skipUnless("ORACLE_URL"))("Oracle as a polling dialect", { timeo
   }
 
   async function open(table: string, questionSet: QuestionSet) {
-    const connector = await engine.open(target(table, questionSet), workerUrl, deps);
+    const connector = await engine.open(target(table, questionSet), workerUrl, {
+      ...deps,
+      warn: (message) => {
+        warnings.push(message);
+      },
+    });
     opened.push(connector);
     return connector;
   }

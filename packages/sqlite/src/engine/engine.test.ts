@@ -1,13 +1,13 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
-  type EngineDeps,
   EngineRefusal,
   type EngineTarget,
+  type OpenOptions,
   type PlanResult,
   type QuestionSet,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { planInstall, sqliteQuery } from "../install/index.ts";
 import { type TemporaryDatabase, temporaryDatabase } from "../testing/index.ts";
@@ -62,7 +62,7 @@ function fileWith(...tables: readonly string[]): TemporaryDatabase {
 }
 
 const clock = new FakeClock(START);
-const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
+const deps: OpenOptions = { clock, allowInsecure: false, storeShared: false, ...SILENT_VOICE };
 
 function planOf(result: PlanResult) {
   if (!result.ok) {

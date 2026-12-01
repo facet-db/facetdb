@@ -194,7 +194,9 @@ function run(
       // The same split the composition root makes: a dry run is wired without any store
       // (`world.log` and `world.cursors` stand for the store and are not handed to it).
       backfill: (_config, _source, mode) => {
-        world.modes.push(mode);
+        // The engine's voice is engine-warnings.test.ts's to prove.
+        const { voice: _voice, ...asked } = mode;
+        world.modes.push(asked);
         return Promise.resolve({
           deps: mode.dryRun
             ? wireBackfillDryRun({

@@ -7,7 +7,7 @@ import {
   type RecordDecision,
   stateHash,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import type { PollingRow } from "../dialect/index.ts";
 import { pollingEngine } from "../engine/index.ts";
@@ -265,12 +265,16 @@ describe("a polling source in side-table mode with storeProbabilities", () => {
     questionSet: questionSetOf(TEAM),
     urlVariable: "TICKETS_URL",
   };
-  const deps = { clock: new FakeClock(), allowInsecure: false, storeShared: false } as const;
+  const deps = {
+    clock: new FakeClock(),
+    allowInsecure: false,
+    storeShared: false,
+    ...SILENT_VOICE,
+  } as const;
 
   it("is refused at migrate, at the worker URL's check and at open, before anything is written anywhere", async () => {
     const client = recordingClient();
     const engine = pollingEngine(plainDialect, recordingConnect(client), {
-      warn: () => undefined,
       cursors: undefined,
     });
     const plan = await engine.planInstall(sideTable, "plain://admin@localhost/app", {

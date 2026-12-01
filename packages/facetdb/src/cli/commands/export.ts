@@ -14,6 +14,7 @@ import {
   type QuestionSet,
   resolveThresholds,
 } from "@facetdb/core";
+import { commandVoice } from "../engine-warnings.ts";
 import { keyTextFor, keyWords } from "../engines.ts";
 import { CliError, defineCommand, EXIT_USAGE, type StoreLogSnapshot } from "../program.ts";
 import { requireUsableStoreUrl, storeSourceId } from "../store-door.ts";
@@ -343,7 +344,17 @@ export const exportCommand = defineCommand<ExportOptions>("export", {
         projectRef(deps.projectDir),
       );
       try {
-        keyText = await keyTextFor(deps.engines, source, target, allowInsecure);
+        // A key type the engine does not know is said on stderr, beside the notes above.
+        keyText = await keyTextFor(
+          deps.engines,
+          source,
+          target,
+          allowInsecure,
+          commandVoice((text) => deps.io.stderr(`${text}\n`), source.name, {
+            config,
+            env: deps.env,
+          }),
+        );
       } catch (error) {
         // A refusal's words are FacetDB's own; a driver's error is not echoed, since it may carry
         // the connection string.

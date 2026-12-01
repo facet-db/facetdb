@@ -5,12 +5,14 @@ import {
   type DatabaseEngine,
   type EngineDeps,
   type EngineTarget,
+  type EngineVoice,
   type ExplainedEntry,
   explainHistory,
   type LogEntry,
   type Question,
 } from "@facetdb/core";
 import type { ProjectConfig, SourceConfig } from "../../config/index.ts";
+import { commandVoice } from "../engine-warnings.ts";
 import { keyWords, openConnector, requireUsableUrl, tableKeyText } from "../engines.ts";
 import { CliError, defineCommand, EXIT_USAGE, type OpenStore } from "../program.ts";
 import { requireUsableStoreUrl, storeSharedFor, storeSourceId } from "../store-door.ts";
@@ -146,7 +148,7 @@ async function readCurrent(
   table: TableRead | undefined,
   source: SourceConfig,
   key: string,
-  deps: Pick<EngineDeps, "clock" | "allowInsecure" | "storeShared">,
+  deps: Pick<EngineDeps, "clock" | "allowInsecure" | "storeShared"> & EngineVoice,
   sourceId: string,
 ): Promise<CurrentState> {
   const workerId = `explain-${randomUUID()}`;
@@ -226,13 +228,15 @@ export const explainCommand = defineCommand<ExplainOptions>("explain", {
     const project = projectRef(deps.projectDir);
     const table =
       source.table === undefined ? undefined : await tableRead(deps, config, source, allowInsecure);
+    // What the engine says of the source is a line of this command's (stderr under --json).
+    const voice = commandVoice(print, source.name, { config, env: deps.env });
     // The key as the store and the connector hold it, read from the key as the user wrote it; and
     // the form every line prints it in (MongoDB: `1` for `n:1`, the hex for `oid:<hex>`; `1001` for
     // the string "1001" where the collection's marker records string `_id`s).
     const keyText =
       table === undefined
         ? undefined
-        : await tableKeyText(table.engine, table.target, table.url, allowInsecure);
+        : await tableKeyText(table.engine, table.target, table.url, allowInsecure, voice);
     const key = keyText === undefined ? typed : keyText.fromText(typed);
     const shown = keyWords(keyText, key);
     const store = await deps.store({ allowInsecure });
@@ -247,7 +251,12 @@ export const explainCommand = defineCommand<ExplainOptions>("explain", {
           table,
           source,
           key,
-          { clock: deps.clock, allowInsecure, storeShared: storeSharedFor(deps.env, source) },
+          {
+            clock: deps.clock,
+            allowInsecure,
+            storeShared: storeSharedFor(deps.env, source),
+            ...voice,
+          },
           sourceId,
         );
       }

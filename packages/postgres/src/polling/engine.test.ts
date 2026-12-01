@@ -1,9 +1,9 @@
 import { readFile } from "node:fs/promises";
 import {
-  type EngineDeps,
   type EnginePlan,
   EngineRefusal,
   type EngineTarget,
+  type OpenOptions,
   type PlanResult,
   type QuestionSet,
   type RecordDecision,
@@ -52,7 +52,17 @@ const PASSWORD = "a-long-random-password";
 const LOGIN_CREATED =
   "the worker login facetdb_worker does not exist yet: the install creates it with the password in LISTINGS_URL";
 const clock = new FakeClock(10_000_000);
-const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
+/** What the engine warned of (the hourly scan), through `open`'s warn. */
+const warnings: string[] = [];
+const deps: OpenOptions = {
+  clock,
+  allowInsecure: false,
+  storeShared: false,
+  warn: (message) => {
+    warnings.push(message);
+  },
+  note: () => undefined,
+};
 
 let world: PgliteWorld;
 
@@ -69,11 +79,8 @@ afterAll(async () => {
   await world.close();
 });
 
-const warnings: string[] = [];
-
 /** The admin's engine: PGlite's one superuser connection. */
 const admin = pollingEngine(postgresDialect, (url, options) => world.connect(url, options), {
-  warn: (message) => warnings.push(message),
   cursors: undefined,
 });
 
@@ -121,7 +128,6 @@ function as(role: string): SqlConnect {
 }
 
 const worker = pollingEngine(postgresDialect, as("facetdb_worker"), {
-  warn: (message) => warnings.push(message),
   cursors: storeCursors,
 });
 

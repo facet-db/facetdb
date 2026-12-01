@@ -2,6 +2,7 @@ import {
   type DatabaseEngine,
   EngineRefusal,
   type EngineTarget,
+  type EngineVoice,
   type KeyText,
   type OpenConnector,
   type OpenOptions,
@@ -456,17 +457,19 @@ export async function engineFor(
  * How one table's keys are written on the terminal: the key type its engine records for it, read
  * from its database with the worker login (`keyTextOf`: a MongoDB collection keyed by strings takes
  * and prints `1001`), else the engine's `keyText`, else undefined where a key is its own text (the
- * SQL engines, the polling engine).
+ * SQL engines, the polling engine). A key type the engine does not know is said through `voice`,
+ * the caller's line for the source.
  */
 export async function tableKeyText(
   engine: DatabaseEngine,
   target: EngineTarget,
   url: string,
   allowInsecure: boolean,
+  voice: Pick<EngineVoice, "warn">,
 ): Promise<KeyText | undefined> {
   return engine.keyTextOf === undefined
     ? engine.keyText
-    : await engine.keyTextOf(target, url, { allowInsecure });
+    : await engine.keyTextOf(target, url, { allowInsecure, warn: voice.warn });
 }
 
 /**
@@ -481,13 +484,14 @@ export async function keyTextFor(
   source: Pick<SourceConfig, "table" | "database" | "connector">,
   target: EngineTarget,
   allowInsecure: boolean,
+  voice: Pick<EngineVoice, "warn">,
 ): Promise<KeyText | undefined> {
   const url = source.database;
   if (source.table === undefined || url === undefined || source.connector === "polling") {
     return undefined;
   }
   return readsUrl(entries, url)
-    ? tableKeyText(await engineFor(entries, url), target, url, allowInsecure)
+    ? tableKeyText(await engineFor(entries, url), target, url, allowInsecure, voice)
     : undefined;
 }
 

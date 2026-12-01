@@ -158,16 +158,6 @@ function noCursors(): Error {
   );
 }
 
-/** Where a line of the worker's goes when the composition root names no place: stderr, as it is. */
-export function noteOnStderr(line: string): void {
-  process.stderr.write(`${line}\n`);
-}
-
-/** Where a warning goes when the composition root names no place: the process's stderr. */
-export function warnOnStderr(line: string): void {
-  process.stderr.write(`warning: ${line}\n`);
-}
-
 export type TrackedCaptureDeps = {
   readonly pool: MssqlClient;
   /**

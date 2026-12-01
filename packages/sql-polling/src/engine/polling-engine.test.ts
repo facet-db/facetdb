@@ -1,13 +1,13 @@
 import {
   type DoctorCheck,
-  type EngineDeps,
   type EnginePlan,
   EngineRefusal,
   type EngineTarget,
+  type OpenOptions,
   type PlanResult,
   type QuestionSet,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import type { PollingConnect, PollingRow, SqlDialect } from "../dialect/index.ts";
 import {
@@ -53,7 +53,22 @@ const OWNED = [
 const ADMIN = "plain://admin:s3cret-admin@localhost/app";
 const WORKER_URL = "plain://facetdb_worker:a-long-random-password@localhost/app";
 const PASSWORD = "a-long-random-password";
-const deps: EngineDeps = { clock: new FakeClock(), allowInsecure: false, storeShared: false };
+const deps: OpenOptions = {
+  clock: new FakeClock(),
+  allowInsecure: false,
+  storeShared: false,
+  ...SILENT_VOICE,
+};
+
+/** `deps` whose warnings land in `warnings` (`open`'s, never the engine's own). */
+function heard(warnings: string[]): OpenOptions {
+  return {
+    ...deps,
+    warn: (message) => {
+      warnings.push(message);
+    },
+  };
+}
 
 function target(overrides: Partial<EngineTarget> = {}): EngineTarget {
   return {
@@ -145,11 +160,10 @@ function world(
   });
 }
 
-function engineOn(client: RecordingClient, warnings: string[] = []) {
+function engineOn(client: RecordingClient) {
   const connect = recordingConnect(client);
   return {
     engine: pollingEngine(plainDialect, connect, {
-      warn: (message) => warnings.push(message),
       cursors: undefined,
     }),
     connect,
@@ -338,7 +352,6 @@ describe("the polling engine's run", () => {
     });
     const client = world({ columns: APP }, { at: 0, error: timeout });
     const engine = pollingEngine(locking, recordingConnect(client), {
-      warn: () => undefined,
       cursors: undefined,
     });
     const plan = planned(
@@ -422,8 +435,11 @@ describe("the polling engine's open, checkUrl and doctor", () => {
   it("opens a connector that polls by the NOT NULL updated_at, and never by a nullable one", async () => {
     const warnings: string[] = [];
     const client = world({ ...installed(), columns: [...APP, ...OWNED.map((name) => ({ name }))] });
-    const { engine, connect } = engineOn(client, warnings);
-    const connector = await engine.open(target(), WORKER_URL, { ...deps, maxConnections: 7 });
+    const { engine, connect } = engineOn(client);
+    const connector = await engine.open(target(), WORKER_URL, {
+      ...heard(warnings),
+      maxConnections: 7,
+    });
     expect(connect.opened).toEqual([{ url: WORKER_URL, max: 7 }]);
     const iterator = connector.watch()[Symbol.asyncIterator]();
     client.answer(
@@ -446,7 +462,7 @@ describe("the polling engine's open, checkUrl and doctor", () => {
         ...OWNED.map((name) => ({ name })),
       ],
     });
-    const hourly = await engineOn(nullable, warnings).engine.open(target(), WORKER_URL, deps);
+    const hourly = await engineOn(nullable).engine.open(target(), WORKER_URL, heard(warnings));
     const scan = hourly.watch()[Symbol.asyncIterator]();
     await hourly.close();
     await scan.next();
@@ -566,7 +582,7 @@ describe("the polling engine's open, checkUrl and doctor", () => {
       const catalog = recordingConnect(world(installed()));
       const connect: PollingConnect = (url, options) =>
         options?.lend === false ? pooler.connect(url, options) : catalog(url, options);
-      const engine = pollingEngine(pooled, connect, { warn: () => undefined, cursors: undefined });
+      const engine = pollingEngine(pooled, connect, { cursors: undefined });
       return { pooler, checks: engine.doctor(target(), WORKER_URL, deps) };
     }
     const poolerOf = async (checks: Promise<readonly DoctorCheck[]>) =>

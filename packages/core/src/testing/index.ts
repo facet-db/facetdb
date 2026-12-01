@@ -22,10 +22,12 @@ export { FakeDecisionLog } from "./decision-log.ts";
 export {
   FakeEngine,
   type FakeEngineOptions,
+  type FakeMoment,
   FakeOpenConnector,
   type FakePlans,
   type FakeRun,
   type FakeStop,
+  SILENT_VOICE,
 } from "./engine.ts";
 export { FakeReviewQueue } from "./review-queue.ts";
 export { FakeRunLog } from "./run-log.ts";

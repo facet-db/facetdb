@@ -1,9 +1,9 @@
 import type {
   Connector,
-  EngineDeps,
   EnginePlan,
   EngineTarget,
   OpenConnector,
+  OpenOptions,
   PlanResult,
   QuestionSet,
   RecordDecision,
@@ -170,11 +170,19 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
   // close counted, since the store is always a Postgres and this suite proves the node.
   const store = memoryCursors();
   const engine = pollingEngine(cockroachDialect, recording.connect, {
-    warn: (message) => warnings.push(message),
     cursors: store.open,
   });
   const clock = new TurningClock(START);
-  const deps: EngineDeps = { clock, allowInsecure: true, storeShared: false };
+  // The engine warns through `open`'s warn, never one of its own.
+  const deps: OpenOptions = {
+    clock,
+    allowInsecure: true,
+    storeShared: false,
+    warn: (message) => {
+      warnings.push(message);
+    },
+    note: () => undefined,
+  };
   const opened: OpenConnector[] = [];
 
   beforeAll(async () => {
@@ -921,7 +929,6 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     const wire = postgresWireEngine({
       postgres: postgresStandIn,
       connect: recording.connect,
-      warn: () => undefined,
       cursors: undefined,
     });
     const url = urlOf(server, "facetdb_worker", "postgres");

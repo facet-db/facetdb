@@ -1,7 +1,7 @@
 import type {
-  EngineDeps,
   EnginePlan,
   EngineTarget,
+  OpenOptions,
   PlanResult,
   QuestionSet,
   RecordDecision,
@@ -11,6 +11,7 @@ import {
   CONTRACT_QUESTIONS,
   FakeClock,
   runConnectorContract,
+  SILENT_VOICE,
   type StoredProbabilities,
 } from "@facetdb/core/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -99,7 +100,7 @@ describe("the libSQL engine on sqld", () => {
   };
   const engine = createLibsqlEngine({ env });
   const clock = new FakeClock(START);
-  const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
+  const deps: OpenOptions = { clock, allowInsecure: false, storeShared: false, ...SILENT_VOICE };
   /** The application: a second client of its own, as an app beside the worker holds one. */
   let app: SqliteClient;
 
@@ -467,6 +468,7 @@ describe("the libSQL engine on sqld", () => {
           clock: fixtureClock,
           repeat: beats.repeat,
           workerId,
+          ...SILENT_VOICE,
           open: client,
           label: "the libSQL database under test",
         });
@@ -649,6 +651,7 @@ describe("the libSQL engine on sqld", () => {
         createSqliteConnector(tickets, url, {
           clock: fixtureClock,
           workerId,
+          ...SILENT_VOICE,
           open,
           label: "the libSQL database under test",
           // Pages of 10, so the 25 seeded records cross page boundaries.

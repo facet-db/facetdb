@@ -3,7 +3,6 @@
 export {
   createTrackedCapture,
   NO_CURSORS,
-  noteOnStderr,
   POLLER_LOCK,
   POLLER_LOCK_HELD,
   pollerLock,
@@ -11,7 +10,6 @@ export {
   type TrackedCaptureDeps,
   VERSION_SAVE_MS,
   versionRun,
-  warnOnStderr,
 } from "./change-tracking.ts";
 // The runtime connector under the worker login and the pool it talks through.
 export {

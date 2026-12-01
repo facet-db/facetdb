@@ -151,10 +151,7 @@ function plainWorld(
 }
 
 function engineOver(dialect: SqlDialect, client: RecordingClient) {
-  return pollingEngine(dialect, recordingConnect(client), {
-    warn: () => undefined,
-    cursors: undefined,
-  });
+  return pollingEngine(dialect, recordingConnect(client), { cursors: undefined });
 }
 
 function planned(result: PlanResult): EnginePlan {
@@ -293,10 +290,7 @@ describe("doctor's grants line, where the dialect grants a table whole", () => {
 
   it("says on CockroachDB that the worker may read and update every column, and what FacetDB reads and writes", async () => {
     const connect = cockroachConnect({ installedTable: true, login: true });
-    const engine = pollingEngine(cockroachDialect, connect, {
-      warn: () => undefined,
-      cursors: undefined,
-    });
+    const engine = pollingEngine(cockroachDialect, connect, { cursors: undefined });
     const checks = await engine.doctor(listingsTarget, COCKROACH_WORKER, {
       ...deps,
       allowInsecure: true,
@@ -321,10 +315,7 @@ describe("doctor's grants line, where the dialect grants a table whole", () => {
   /** Doctor's lines on the CockroachDB fake. */
   async function cockroachDoctor(options: Parameters<typeof cockroachConnect>[0]) {
     const connect = cockroachConnect(options);
-    const engine = pollingEngine(cockroachDialect, connect, {
-      warn: () => undefined,
-      cursors: undefined,
-    });
+    const engine = pollingEngine(cockroachDialect, connect, { cursors: undefined });
     const checks = await engine.doctor(listingsTarget, COCKROACH_WORKER, {
       ...deps,
       allowInsecure: true,
@@ -505,7 +496,7 @@ describe("the install plan's note on the worker login, created or found", () => 
     const engine = pollingEngine(
       cockroachDialect,
       cockroachConnect({ installedTable: true, login: true }),
-      { warn: () => undefined, cursors: undefined },
+      { cursors: undefined },
     );
     const plan = planned(
       await engine.planInstall(listingsTarget, COCKROACH_ADMIN, {
@@ -659,10 +650,7 @@ describe("doctor's fix for a refused worker password", () => {
       { code: "28P01" },
     );
     const connect = cockroachConnect({ installedTable: true, login: true, refuse: refused });
-    const engine = pollingEngine(cockroachDialect, connect, {
-      warn: () => undefined,
-      cursors: undefined,
-    });
+    const engine = pollingEngine(cockroachDialect, connect, { cursors: undefined });
     const [database] = await engine.doctor(listingsTarget, COCKROACH_WORKER, {
       ...deps,
       allowInsecure: true,

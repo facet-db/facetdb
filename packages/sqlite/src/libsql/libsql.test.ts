@@ -1,13 +1,13 @@
 import {
   type DoctorCheck,
-  type EngineDeps,
   type EnginePlan,
   EngineRefusal,
   type EngineTarget,
+  type OpenOptions,
   type PlanResult,
   type Refusal,
 } from "@facetdb/core";
-import { FakeClock } from "@facetdb/core/testing";
+import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { nodeSqliteClient, type SqliteClient } from "../connector/index.ts";
 import { JOURNAL_MODE, NO_USERS, ONE_WORKER, WAL_KEPT, WAL_NOTE } from "../install/index.ts";
@@ -47,7 +47,7 @@ const TURSO = "libsql://listings-acme.turso.io";
 const VARIABLE = "LISTINGS_URL";
 
 const clock = new FakeClock(START);
-const deps: EngineDeps = { clock, allowInsecure: false, storeShared: false };
+const deps: OpenOptions = { clock, allowInsecure: false, storeShared: false, ...SILENT_VOICE };
 
 /** The listings, as the SQLite tests have them. */
 const LISTINGS =
