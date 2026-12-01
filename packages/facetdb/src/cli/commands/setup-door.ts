@@ -34,8 +34,9 @@ import {
   type ConfigFiles,
   type ConnectorChoice,
   judgeDraftSource,
+  type LoadText,
   type ProjectConfig,
-  planApply,
+  planApplyInPlace,
   type SourceConfig,
   uncommittedWords,
 } from "../../config/index.ts";
@@ -85,6 +86,8 @@ export type SetupDoorDeps = InstallDeps & {
   readonly path: string;
   readonly files: ConfigFiles;
   readonly load: () => Promise<ProjectConfig>;
+  /** The loader over a text in place of the file's: Apply's check of a splice. */
+  readonly loadText: LoadText;
   /**
    * This worker ran the install of `source`, as `config` holds it, to its end: the reload that
    * follows may take that run as the worker login's rights on its columns (install-check.ts).
@@ -487,10 +490,11 @@ export function createSetupDoor(deps: SetupDoorDeps): SetupDoor {
     if (!("ok" in now)) {
       return now;
     }
-    const planned = planApply(
+    const planned = await planApplyInPlace(
       { path, text: now.text, config: now.config },
       { source: draft },
       env,
+      deps.loadText,
       {
         variable,
       },

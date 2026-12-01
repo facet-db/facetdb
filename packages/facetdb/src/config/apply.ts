@@ -7,8 +7,31 @@ import {
   type ProjectDraft,
   type SourceDraft,
 } from "./draft.ts";
-import type { ProjectConfig } from "./dsl.ts";
-import { configFileSource } from "./json.ts";
+import type { ProjectConfig, SourceConfig } from "./dsl.ts";
+import {
+  applyEdits,
+  callsIn,
+  type Edit,
+  holdsOwnText,
+  insertAbove,
+  insertBelow,
+  type PlacedFile,
+  type PlacedObject,
+  type PlacedSource,
+  placeBlocks,
+  questionsHold,
+  removeEntry,
+  replaceEntry,
+} from "./file-blocks.ts";
+import {
+  configFileSource,
+  type FileBlock,
+  IMPORTED_CALLS,
+  projectBlocks,
+  sourceBlocks,
+  sourceElementSource,
+  toProjectJson,
+} from "./json.ts";
 import type { ConfigIssue } from "./schema.ts";
 import { unifiedDiff } from "./text-diff.ts";
 import type { ConfigWarning } from "./warnings.ts";
@@ -81,8 +104,14 @@ export type ApplyPlan = {
   /** The wording warnings of the draft source; never a refusal; none for a project draft. */
   readonly warnings: readonly ConfigWarning[];
   /**
-   * The file holds lines the exporter would not write for the project as it loads now (comments,
-   * code or a layout of the person's own): the whole-file write drops them.
+   * The exporter writes the whole file (only when the changed blocks could not be written in place
+   * and checked), rather than only the blocks the draft changes.
+   */
+  readonly whole: boolean;
+  /**
+   * Text of the person's own is lost: written whole, the file holds lines the exporter would not
+   * write for the project as it loads now (comments, code or a layout of their own); written in
+   * place, a replaced or removed block held a comment or code the exporter writes otherwise.
    */
   readonly dropsOwnText: boolean;
 };
@@ -220,22 +249,30 @@ function judgeDraft(
   return judged.ok ? { ok: true, config: judged.config, warnings: [] } : judged;
 }
 
-/**
- * Judges `draft` within the project as the file loads now (`current.config`), renders the whole
- * project through the exporter and diffs it against the file's text. `env` is the worker's: a draft
- * may name only the connection variables the file already names (`judgeDraftSource`). `setup` is
- * the studio's setup flow's alone: the operator on this machine adding a new source, which may name
- * its own variable and carry a where filter; a project draft never takes one. `plugins` is the
- * running worker's: a project draft's `alerts` and `plugins` are judged against the plugins it
- * loaded, and refused without them.
- */
-export function planApply(
-  current: { readonly path: string; readonly text: string; readonly config: ProjectConfig },
+/** The config file as Apply read it: its path, its text, and the project that text loads to. */
+export type CurrentFile = {
+  readonly path: string;
+  readonly text: string;
+  readonly config: ProjectConfig;
+};
+
+/** The draft judged within the file: the project as the file loads (variables pinned) and as it would be. */
+type Judged =
+  | {
+      readonly ok: true;
+      readonly file: ProjectConfig;
+      readonly config: ProjectConfig;
+      readonly warnings: readonly ConfigWarning[];
+    }
+  | { readonly ok: false; readonly issues: readonly ConfigIssue[] };
+
+function judgeWithin(
+  current: CurrentFile,
   draft: ConfigDraft,
   env: Readonly<Record<string, string | undefined>>,
-  setup?: NewSourceSetup,
-  plugins?: DraftPlugins,
-): PlanResult {
+  setup: NewSourceSetup | undefined,
+  plugins: DraftPlugins | undefined,
+): Judged {
   const pinned = pinVariables(current.config, current.text, env);
   if (!pinned.ok) {
     return pinned;
@@ -268,27 +305,520 @@ export function planApply(
   if (issues.length > 0) {
     return { ok: false, issues };
   }
-  const after = configFileSource(judged.config);
+  return { ok: true, file, config: judged.config, warnings: judged.warnings };
+}
+
+function planOf(
+  current: CurrentFile,
+  after: string,
+  judged: Extract<Judged, { readonly ok: true }>,
+  written: { readonly whole: boolean; readonly dropsOwnText: boolean },
+): ApplyPlan {
   const id = createHash("sha256")
     .update(`${current.path}\u0000${current.text}\u0000${after}`)
     .digest("hex");
+  return {
+    path: current.path,
+    before: current.text,
+    after,
+    diff: unifiedDiff(current.path, current.text, after),
+    changed: after !== current.text,
+    id,
+    config: judged.config,
+    warnings: judged.warnings,
+    ...written,
+  };
+}
+
+/** The whole file as the exporter writes the judged project: what Apply writes when no splice holds. */
+function wholePlan(
+  current: CurrentFile,
+  judged: Extract<Judged, { readonly ok: true }>,
+): ApplyPlan {
+  const after = configFileSource(judged.config);
   // FacetDB's own lines are the ones the exporter writes for the project as it loads now: any other
   // line in the file (a comment, a helper, a layout of the person's own) is gone once it is rewritten.
-  const own = new Set(configFileSource(file).split("\n"));
+  const own = new Set(configFileSource(judged.file).split("\n"));
+  return planOf(current, after, judged, {
+    whole: true,
+    dropsOwnText: current.text.split("\n").some((line) => !own.has(line)),
+  });
+}
+
+/**
+ * Judges `draft` within the project as the file loads now (`current.config`), renders the whole
+ * project through the exporter and diffs it against the file's text. `env` is the worker's: a draft
+ * may name only the connection variables the file already names (`judgeDraftSource`). `setup` is
+ * the studio's setup flow's alone: the operator on this machine adding a new source, which may name
+ * its own variable and carry a where filter; a project draft never takes one. `plugins` is the
+ * running worker's: a project draft's `alerts` and `plugins` are judged against the plugins it
+ * loaded, and refused without them. Every door that writes the file plans with `planApplyInPlace`,
+ * which falls back to this whole-file plan.
+ */
+export function planApply(
+  current: CurrentFile,
+  draft: ConfigDraft,
+  env: Readonly<Record<string, string | undefined>>,
+  setup?: NewSourceSetup,
+  plugins?: DraftPlugins,
+): PlanResult {
+  const judged = judgeWithin(current, draft, env, setup, plugins);
+  return judged.ok ? { ok: true, plan: wholePlan(current, judged) } : judged;
+}
+
+/**
+ * Loads a config file's text as if it were the file at its path, without writing over the file
+ * (the composition root's `loadConfigText`): what a splice's text is checked with.
+ */
+export type LoadText = (text: string) => Promise<ProjectConfig>;
+
+/**
+ * Plans the draft as `planApply` does, but writes only the blocks it changes (a top-level key, one
+ * element of `sources`, one key inside it; the import from "facetdb" when a block calls a name it
+ * does not import yet) and keeps every other byte of the file as written. The spliced text is
+ * loaded (`loadText`) and must export exactly the judged project; when it does not, when it does
+ * not load, or when the scanner cannot place a block, the plan is the whole-file one, as before.
+ */
+export async function planApplyInPlace(
+  current: CurrentFile,
+  draft: ConfigDraft,
+  env: Readonly<Record<string, string | undefined>>,
+  loadText: LoadText,
+  setup?: NewSourceSetup,
+  plugins?: DraftPlugins,
+): Promise<PlanResult> {
+  const judged = judgeWithin(current, draft, env, setup, plugins);
+  if (!judged.ok) {
+    return judged;
+  }
+  const spliced = await spliceInPlace(current, judged.file, judged.config, loadText);
   return {
     ok: true,
-    plan: {
-      path: current.path,
-      before: current.text,
-      after,
-      diff: unifiedDiff(current.path, current.text, after),
-      changed: after !== current.text,
-      id,
-      config: judged.config,
-      warnings: judged.warnings,
-      dropsOwnText: current.text.split("\n").some((line) => !own.has(line)),
-    },
+    plan:
+      spliced === undefined
+        ? wholePlan(current, judged)
+        : planOf(current, spliced.after, judged, {
+            whole: false,
+            dropsOwnText: spliced.dropsOwnText,
+          }),
   };
+}
+
+/**
+ * Whether two projects export the same JSON, key for key and in the same order, and every source
+ * reads the same connection string (the one thing the JSON names only by its variable).
+ */
+function sameProject(a: ProjectConfig, b: ProjectConfig): boolean {
+  try {
+    return (
+      JSON.stringify(toProjectJson(a)) === JSON.stringify(toProjectJson(b)) &&
+      a.sources.length === b.sources.length &&
+      a.sources.every((source, index) => source.database === b.sources[index]?.database)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The project keys in the order the exporter writes them; a new one goes after the last before it. */
+const PROJECT_KEYS = [
+  "model",
+  "modelUrl",
+  "provider",
+  "studioUrl",
+  "alerts",
+  "spendingCap",
+  "onCapReached",
+  "plugins",
+] as const;
+
+/** A source's keys in the order the exporter writes them. */
+const SOURCE_KEYS = [
+  "name",
+  "source",
+  "api",
+  "database",
+  "connector",
+  "capture",
+  "table",
+  "lastChanged",
+  "where",
+  "read",
+  "storage",
+  "onChange",
+  "onOutage",
+  "maxStateTokens",
+  "model",
+  "questions",
+  "thresholds",
+  "actions",
+] as const;
+
+/**
+ * What runs as the operator's own code inside a source (`operatorOnly`): its text is kept as
+ * written, helper calls and all, never rewritten. Were the judged project to differ there, nothing
+ * is spliced and Apply writes the file whole, as before.
+ */
+const KEPT_SOURCE_KEYS: ReadonlySet<string> = new Set(["source", "actions"]);
+
+/** The source keys the one-source form (`facetdb({ source: github.issues(…), read, … })`) writes. */
+const ONE_SOURCE_KEYS: ReadonlySet<string> = new Set([
+  "read",
+  "onChange",
+  "onOutage",
+  "maxStateTokens",
+  "questions",
+  "thresholds",
+]);
+
+/** The order of the source's keys in the one-source form, where they sit beside the project's. */
+const ONE_SOURCE_ORDER: readonly string[] = [
+  "name",
+  "source",
+  "read",
+  "onChange",
+  "onOutage",
+  "maxStateTokens",
+  "questions",
+  "thresholds",
+  "actions",
+];
+
+/** The edits a splice makes, whether they lose text of the person's own, and the names they call. */
+type Splice = { readonly edits: Edit[]; lost: boolean; readonly calls: Set<string> };
+
+const asMap = (blocks: readonly FileBlock[]): Map<string, string> =>
+  new Map(blocks.map((block) => [block.key, block.text]));
+
+/** The top-level keys of the list form, and of the one-source form, the exporter knows. */
+const LIST_FORM_KEYS: ReadonlySet<string> = new Set([...PROJECT_KEYS, "sources"]);
+const ONE_SOURCE_FORM_KEYS: ReadonlySet<string> = new Set([...PROJECT_KEYS, ...ONE_SOURCE_ORDER]);
+const SOURCE_KEY_SET: ReadonlySet<string> = new Set(SOURCE_KEYS);
+
+/** What one object's edits may touch, and how. */
+type ObjectRules = {
+  /** The keys in the order the exporter writes them; a new one goes after the last before it. */
+  readonly order: readonly string[];
+  readonly editable: (key: string) => boolean;
+  /**
+   * Every key the DSL reads in this object. One it does not (a `databaseEnv` written by hand, a
+   * misspelt key) is text the loader drops: an object holding one is never edited, so no edit
+   * leaves a value beside it that reads as live and is not.
+   */
+  readonly known: ReadonlySet<string>;
+  /**
+   * Keys that are one value written in two places (a question's own `thresholds` and the
+   * source's): when one is written, all are, so the file keeps one place for it.
+   */
+  readonly together?: readonly string[];
+  /** The losing place may hold the value out of the scanner's sight: a change to it is refused. */
+  readonly hidden?: boolean;
+};
+
+/**
+ * The edits that make `object`'s keys write `now` where they wrote `was` (the exporter's text of
+ * the file's project and of the judged one): a changed key replaced, a new one placed after the
+ * last key before it in `order` (else above the first), a gone one removed. False when a change
+ * cannot be placed or is not `editable`, or the object holds a key the DSL does not read.
+ */
+function objectEdits(
+  file: PlacedFile,
+  object: PlacedObject,
+  was: readonly FileBlock[],
+  now: readonly FileBlock[],
+  rules: ObjectRules,
+  splice: Splice,
+): boolean {
+  const { order, editable } = rules;
+  const before = asMap(was);
+  const after = asMap(now);
+  const rank = (key: string): number => order.indexOf(key);
+  for (const key of new Set([...before.keys(), ...after.keys()])) {
+    if (rank(key) === -1) {
+      return false;
+    }
+  }
+  const together = rules.together ?? [];
+  const changed = new Set(order.filter((key) => before.get(key) !== after.get(key)));
+  if (together.some((key) => changed.has(key))) {
+    if (rules.hidden === true) {
+      return false;
+    }
+    for (const key of together) {
+      changed.add(key);
+    }
+  }
+  if (changed.size === 0) {
+    return true;
+  }
+  if (object.properties.some((property) => !rules.known.has(property.key))) {
+    return false;
+  }
+  for (const key of order) {
+    const old = before.get(key);
+    const block = after.get(key);
+    if (!changed.has(key)) {
+      continue;
+    }
+    if (!editable(key)) {
+      return false;
+    }
+    const property = object.properties.find((candidate) => candidate.key === key);
+    if (block === undefined && property === undefined) {
+      continue;
+    }
+    if (block === undefined) {
+      const edit = property === undefined ? undefined : removeEntry(property);
+      if (property === undefined || edit === undefined) {
+        return false;
+      }
+      splice.edits.push(edit);
+      splice.lost ||=
+        property.trailingComment ||
+        holdsOwnText(file.text.slice(property.start, property.end), old);
+      continue;
+    }
+    for (const name of callsIn(block)) {
+      splice.calls.add(name);
+    }
+    if (property !== undefined) {
+      splice.edits.push(replaceEntry(file, property, block));
+      // A key the exporter leaves out (a default written anyway) holds nothing to compare with
+      // but its comments.
+      splice.lost ||= holdsOwnText(
+        file.text.slice(property.start, property.end),
+        old ?? file.text.slice(property.start, property.end),
+      );
+      continue;
+    }
+    const earlier = object.properties.filter(
+      (candidate) => rank(candidate.key) !== -1 && rank(candidate.key) < rank(key),
+    );
+    const below = earlier[earlier.length - 1];
+    const first = object.properties[0];
+    const edits =
+      below !== undefined
+        ? insertBelow(file, below, block)
+        : first === undefined
+          ? undefined
+          : [insertAbove(file, first, block)].filter((edit) => edit !== undefined);
+    if (edits === undefined || edits.length === 0) {
+      return false;
+    }
+    splice.edits.push(...edits);
+  }
+  return true;
+}
+
+/**
+ * A question's own `thresholds` (`noul("…", { thresholds: … })`) is one value with the source's
+ * `thresholds` entry, which wins at load. Written apart, the splice would leave the question's a
+ * dead number beside the live one, so when a source's questions may hold one, the two keys are
+ * written together: the questions without it, the source's `thresholds` with it, one place each.
+ */
+function thresholdsTogether(
+  file: PlacedFile,
+  object: PlacedObject,
+): Pick<ObjectRules, "together" | "hidden"> {
+  const questions = object.properties.find((property) => property.key === "questions");
+  const held = questions === undefined ? "none" : questionsHold(file, questions, "thresholds");
+  // One hidden behind a variable or a spread cannot be taken out of the questions by rewriting
+  // them (the variable's own text would keep it): nothing is spliced there, Apply writes whole.
+  return held === "none"
+    ? {}
+    : { together: ["questions", "thresholds"], hidden: held === "hidden" };
+}
+
+/** The edits for the sources: each changed key of a source the file has, each new source appended. */
+function sourceEdits(
+  file: PlacedFile,
+  was: ProjectConfig,
+  now: ProjectConfig,
+  splice: Splice,
+): boolean {
+  const changed = now.sources.some(
+    (source, index) =>
+      was.sources[index] === undefined ||
+      sourceElementSource(source) !== sourceElementSource(was.sources[index] as SourceConfig),
+  );
+  if (!changed && now.sources.length === was.sources.length) {
+    return true;
+  }
+  // The file's sources first, in its order, then any new ones: never one removed or moved.
+  if (was.sources.some((source, index) => now.sources[index]?.name !== source.name)) {
+    return false;
+  }
+  const oneSource = file.config.properties.some((property) => property.key === "source");
+  if (oneSource) {
+    const [before] = was.sources;
+    const [after] = now.sources;
+    if (before === undefined || after === undefined || now.sources.length !== 1) {
+      return false;
+    }
+    // The one-source form's `model` is the project's: a source's own model has no key there.
+    if (before.model !== after.model) {
+      return false;
+    }
+    const sourceOnly = (source: SourceConfig) =>
+      sourceBlocks(source).filter((block) => block.key !== "model");
+    return objectEdits(
+      file,
+      file.config,
+      sourceOnly(before),
+      sourceOnly(after),
+      {
+        order: ONE_SOURCE_ORDER,
+        editable: (key) => ONE_SOURCE_KEYS.has(key),
+        known: ONE_SOURCE_FORM_KEYS,
+        ...thresholdsTogether(file, file.config),
+      },
+      splice,
+    );
+  }
+  const placed = file.sources;
+  if (placed === undefined || !placed.ok) {
+    return false;
+  }
+  // What the scanner read must be what the file loads to: the same names, in the same order.
+  if (
+    placed.elements.length !== was.sources.length ||
+    placed.elements.some((element, index) => element.name !== was.sources[index]?.name)
+  ) {
+    return false;
+  }
+  for (const [index, before] of was.sources.entries()) {
+    const after = now.sources[index] as SourceConfig;
+    const element = placed.elements[index] as PlacedSource;
+    if (
+      !objectEdits(
+        file,
+        element.object,
+        sourceBlocks(before),
+        sourceBlocks(after),
+        {
+          order: SOURCE_KEYS,
+          editable: (key) => !KEPT_SOURCE_KEYS.has(key),
+          known: SOURCE_KEY_SET,
+          ...thresholdsTogether(file, element.object),
+        },
+        splice,
+      )
+    ) {
+      return false;
+    }
+  }
+  const last = placed.elements[placed.elements.length - 1];
+  for (const added of now.sources.slice(was.sources.length)) {
+    const element = sourceElementSource(added);
+    const edits = last === undefined ? undefined : insertBelow(file, last, element);
+    if (edits === undefined) {
+      return false;
+    }
+    for (const name of callsIn(element)) {
+      splice.calls.add(name);
+    }
+    splice.edits.push(...edits);
+  }
+  return true;
+}
+
+/**
+ * The file's text with only the blocks the judged project changes written, and whether text of the
+ * person's own inside them is lost; undefined when the scanner cannot place a block, or the text
+ * does not load to exactly `judged`. `file` is the project as the file loads with its variables
+ * pinned (what the blocks are compared from); `current.config` is what the file's text loads to.
+ */
+export async function spliceInPlace(
+  current: CurrentFile,
+  file: ProjectConfig,
+  judged: ProjectConfig,
+  loadText: LoadText,
+): Promise<{ readonly after: string; readonly dropsOwnText: boolean } | undefined> {
+  let spliced: string | undefined;
+  let lost = false;
+  try {
+    const made = spliceText(current.text, file, judged);
+    if (made === undefined) {
+      return undefined;
+    }
+    spliced = made.after;
+    lost = made.lost;
+  } catch {
+    // Anything the scanner or the edits throw (a stack too deep for nested literals) is a block
+    // that cannot be placed: the whole-file write, never a failed Apply.
+    return undefined;
+  }
+  return checked(current, judged, spliced, lost, loadText);
+}
+
+/** The spliced text and whether it loses text of the person's own; undefined when not placed. */
+function spliceText(
+  text: string,
+  file: ProjectConfig,
+  judged: ProjectConfig,
+): { readonly after: string; readonly lost: boolean } | undefined {
+  const placed = placeBlocks(text);
+  if (!placed.ok) {
+    return undefined;
+  }
+  const blocks = placed.file;
+  const splice: Splice = { edits: [], lost: false, calls: new Set() };
+  const oneSource = blocks.config.properties.some((property) => property.key === "source");
+  if (
+    !objectEdits(
+      blocks,
+      blocks.config,
+      projectBlocks(file),
+      projectBlocks(judged),
+      {
+        order: PROJECT_KEYS,
+        editable: () => true,
+        known: oneSource ? ONE_SOURCE_FORM_KEYS : LIST_FORM_KEYS,
+      },
+      splice,
+    ) ||
+    !sourceEdits(blocks, file, judged, splice)
+  ) {
+    return undefined;
+  }
+  // A block that calls a name the file does not import from "facetdb" yet (a first `choice`, an
+  // `env` in a plugin's settings) adds it to the one plain import there is.
+  const bound = new Set(blocks.imports.flatMap((placedImport) => [...placedImport.bound]));
+  const missing = [...splice.calls].filter((name) => IMPORTED_CALLS.has(name) && !bound.has(name));
+  if (missing.length > 0) {
+    const [only] = blocks.imports;
+    if (only === undefined || blocks.imports.length !== 1 || only.addAt === undefined) {
+      return undefined;
+    }
+    splice.edits.push({
+      start: only.addAt,
+      end: only.addAt,
+      text: `, ${missing.sort().join(", ")}`,
+    });
+  }
+  const after = applyEdits(text, splice.edits);
+  return after === undefined ? undefined : { after, lost: splice.lost };
+}
+
+/** The spliced text, kept only when it loads to exactly the judged project. */
+async function checked(
+  current: CurrentFile,
+  judged: ProjectConfig,
+  after: string,
+  lost: boolean,
+  loadText: LoadText,
+): Promise<{ readonly after: string; readonly dropsOwnText: boolean } | undefined> {
+  if (after === current.text) {
+    // Nothing to write: the file already loads to the judged project, or Apply rewrites it whole.
+    return sameProject(current.config, judged) ? { after, dropsOwnText: false } : undefined;
+  }
+  let loaded: ProjectConfig;
+  try {
+    loaded = await loadText(after);
+  } catch {
+    return undefined;
+  }
+  return sameProject(loaded, judged) ? { after, dropsOwnText: lost } : undefined;
 }
 
 /** Why the file is not replaced without `force`, in words with the fix; undefined when git keeps it. */

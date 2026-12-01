@@ -261,6 +261,8 @@ function rig(
     path: PATH,
     files,
     load: () => Promise.resolve(fileConfig),
+    // The file is written whole here: no splice is taken (config-blocks.test.ts proves it).
+    loadText: () => Promise.reject(new Error("this test takes no splice")),
     ...(more.restartWait === undefined ? {} : { restartWait: more.restartWait }),
     reload: () => {
       reloads.push(1);

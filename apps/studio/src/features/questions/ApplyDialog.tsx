@@ -349,7 +349,9 @@ function ApplyBody({
             <DiffText diff={data} />
             {data.dropsOwnText ? (
               <p className="m-0 text-[12.5px] text-text-2">
-                The file is rewritten whole; comments and code of your own in it are lost.
+                {data.whole
+                  ? "The file is rewritten whole; comments and code of your own in it are lost."
+                  : "Comments and code of your own in the replaced lines are lost."}
               </p>
             ) : null}
           </div>

@@ -4,12 +4,14 @@ export type {
   ConfigDraft,
   ConfigFileRead,
   ConfigFiles,
+  CurrentFile,
   GitState,
+  LoadText,
   PlanResult,
   Uncommitted,
   UncommittedState,
 } from "./apply.ts";
-export { apply, planApply, uncommittedWords } from "./apply.ts";
+export { apply, planApply, planApplyInPlace, uncommittedWords } from "./apply.ts";
 export type {
   DraftJudgement,
   DraftPlugins,
@@ -63,7 +65,7 @@ export {
 export type { ProjectJson, SourceJson } from "./json.ts";
 export { configFileSource, fromProjectJson, toProjectJson } from "./json.ts";
 export type { LoadedConfig, LoadOptions, PluginVariable } from "./load.ts";
-export { loadConfig, pluginVariables } from "./load.ts";
+export { loadConfig, loadConfigText, pluginVariables } from "./load.ts";
 export type { PluginProviderRef } from "./provider.ts";
 export { pluginProviderOf } from "./provider.ts";
 export type { ConfigIssue, ConfigParseResult } from "./schema.ts";

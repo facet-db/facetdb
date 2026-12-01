@@ -91,6 +91,9 @@ const PROJECT = loaded(
 /** The operator asks: the door judges no cap (apply-cap-operator.test.ts holds those tests). */
 const OPERATOR = { operator: true } as const;
 
+/** These doors write the file whole: no splice is taken (config-blocks.test.ts proves the splice). */
+const wholeFileOnly = () => Promise.reject(new Error("this test takes no splice"));
+
 /** The project with one question's wording changed, nothing else. */
 function reworded(config: ProjectConfig, source: string, instructions: string): ProjectConfig {
   return {
@@ -777,6 +780,7 @@ describe("the config file door", () => {
     const told: unknown[] = [];
     const door = configFileDoor({
       path: "facetdb.config.ts",
+      loadText: wholeFileOnly,
       spending: () => PROJECT,
       files: fake.files,
       load,
@@ -852,6 +856,7 @@ describe("the config file door", () => {
     const told: unknown[] = [];
     const door = configFileDoor({
       path: "facetdb.config.ts",
+      loadText: wholeFileOnly,
       spending: () => PROJECT,
       files: fake.files,
       load: loader(fake, [PROJECT, capped]),
@@ -920,6 +925,7 @@ describe("the config file door", () => {
     const fake = fakeFiles(configFileSource(PROJECT));
     const door = configFileDoor({
       path: "facetdb.config.ts",
+      loadText: wholeFileOnly,
       spending: () => PROJECT,
       files: fake.files,
       load: () => Promise.resolve(PROJECT),
@@ -947,6 +953,7 @@ describe("the config file door", () => {
     const reloads: string[] = [];
     const door = configFileDoor({
       path: "facetdb.config.ts",
+      loadText: wholeFileOnly,
       spending: () => PROJECT,
       files: fake.files,
       load: loader(fake, [PROJECT, judged.config]),
@@ -988,6 +995,7 @@ describe("the config file door", () => {
     const fake = fakeFiles("export default nothing;\n");
     const broken = configFileDoor({
       path: "facetdb.config.ts",
+      loadText: wholeFileOnly,
       spending: () => PROJECT,
       files: fake.files,
       load: () =>
@@ -1007,6 +1015,7 @@ describe("the config file door", () => {
 
     const door = configFileDoor({
       path: "facetdb.config.ts",
+      loadText: wholeFileOnly,
       spending: () => PROJECT,
       files: fakeFiles(configFileSource(PROJECT)).files,
       load: () => Promise.resolve(PROJECT),
@@ -1164,6 +1173,7 @@ describe("the config file door when the written file does not load", () => {
     };
     const door = configFileDoor({
       path: "facetdb.config.ts",
+      loadText: wholeFileOnly,
       spending: () => PROJECT,
       files: fake.files,
       load: () => Promise.resolve(PROJECT),

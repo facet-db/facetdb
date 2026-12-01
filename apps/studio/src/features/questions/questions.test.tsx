@@ -868,7 +868,7 @@ describe("the Questions page", () => {
 
   it("says nothing is asked again when no wording changes, and warns of the person's own lines only when the rewrite drops them", async () => {
     const api = fakeApi({
-      applyDiff: () => Promise.resolve({ ...SAMPLE_APPLY_DIFF, dropsOwnText: true }),
+      applyDiff: () => Promise.resolve({ ...SAMPLE_APPLY_DIFF, whole: true, dropsOwnText: true }),
     });
     const studio = await opened({ api });
     await studio.user.click(screen.getByRole("button", { name: "Apply" }));
@@ -880,6 +880,20 @@ describe("the Questions page", () => {
         "The file is rewritten whole; comments and code of your own in it are lost.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("says only the replaced lines lose text of the person's own when Apply writes the changed blocks alone", async () => {
+    const api = fakeApi({
+      applyDiff: () => Promise.resolve({ ...SAMPLE_APPLY_DIFF, whole: false, dropsOwnText: true }),
+    });
+    const studio = await opened({ api });
+    await studio.user.click(screen.getByRole("button", { name: "Apply" }));
+    const dialog = await screen.findByRole("dialog", { name: "Apply this draft" });
+    await within(dialog).findByRole("region", { name: "Changes to facetdb.config.ts" });
+    expect(
+      within(dialog).getByText("Comments and code of your own in the replaced lines are lost."),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByText(/rewritten whole/)).toBeNull();
   });
 
   it.each([

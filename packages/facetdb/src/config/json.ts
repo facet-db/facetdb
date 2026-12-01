@@ -240,43 +240,65 @@ function questionSource(question: Question): string {
   return `score(${text(question.instructions)}, ${levels}${options([stakes])})`;
 }
 
-function sourceSource(source: SourceConfig): string {
-  const fields: string[] = [`name: ${text(source.name)}`];
+/**
+ * One key of an object in the config file as the exporter writes it: the key, and its whole text
+ * (`spendingCap: 1000000`), a line after the first indented from the key's own column, never the
+ * comma after it. Apply writes one such block in place of the file's own.
+ */
+export type FileBlock = { readonly key: string; readonly text: string };
+
+const block = (key: string, value: string): FileBlock => ({ key, text: `${key}: ${value}` });
+
+/** The keys of one source as the config file writes them, in the file's order. */
+export function sourceBlocks(source: SourceConfig): readonly FileBlock[] {
+  const fields: FileBlock[] = [block("name", text(source.name))];
   if (source.source !== undefined) {
     // A plugin source: its call as written, each variable `env("NAME")`, no table.
     const { plugin, source: entry, settings } = source.source;
-    fields.push(`source: sourceCall(${text(plugin)}, ${text(entry)}, ${settingSource(settings)})`);
+    fields.push(
+      block("source", `sourceCall(${text(plugin)}, ${text(entry)}, ${settingSource(settings)})`),
+    );
   } else if (source.api) {
-    fields.push("api: true");
+    fields.push(block("api", "true"));
   } else {
-    fields.push(`database: env(${text(source.databaseEnv ?? "DATABASE_URL")})`);
-    if (source.connector !== undefined) fields.push(`connector: ${text(source.connector)}`);
-    if (source.capture !== undefined) fields.push(`capture: ${text(source.capture)}`);
-    fields.push(`table: ${text(source.table)}`);
-    if (source.lastChanged !== undefined) fields.push(`lastChanged: ${text(source.lastChanged)}`);
+    fields.push(block("database", `env(${text(source.databaseEnv ?? "DATABASE_URL")})`));
+    if (source.connector !== undefined) fields.push(block("connector", text(source.connector)));
+    if (source.capture !== undefined) fields.push(block("capture", text(source.capture)));
+    fields.push(block("table", text(source.table)));
+    if (source.lastChanged !== undefined) {
+      fields.push(block("lastChanged", text(source.lastChanged)));
+    }
   }
-  if (source.where !== undefined) fields.push(`where: ${text(source.where)}`);
-  fields.push(`read: ${text(source.read)}`);
-  if (source.storage !== "inline") fields.push(`storage: ${text(source.storage)}`);
-  if (source.onChange !== "reset") fields.push(`onChange: ${text(source.onChange)}`);
-  if (source.onOutage !== "hold") fields.push(`onOutage: ${text(source.onOutage)}`);
-  if (source.maxStateTokens !== undefined) fields.push(`maxStateTokens: ${source.maxStateTokens}`);
-  if (source.model !== undefined) fields.push(`model: ${text(source.model)}`);
+  if (source.where !== undefined) fields.push(block("where", text(source.where)));
+  fields.push(block("read", text(source.read)));
+  if (source.storage !== "inline") fields.push(block("storage", text(source.storage)));
+  if (source.onChange !== "reset") fields.push(block("onChange", text(source.onChange)));
+  if (source.onOutage !== "hold") fields.push(block("onOutage", text(source.onOutage)));
+  if (source.maxStateTokens !== undefined) {
+    fields.push(block("maxStateTokens", `${source.maxStateTokens}`));
+  }
+  if (source.model !== undefined) fields.push(block("model", text(source.model)));
   const questions = source.questions
     .map((question) => `${text(question.name)}: ${questionSource(question)},`)
     .join("\n");
-  fields.push(`questions: {\n${indent(questions, 2).replace(/^/, "  ")}\n}`);
+  fields.push(block("questions", `{\n${indent(questions, 2).replace(/^/, "  ")}\n}`));
   if (Object.keys(source.thresholds).length > 0) {
-    fields.push(`thresholds: ${text(source.thresholds)}`);
+    fields.push(block("thresholds", text(source.thresholds)));
   }
   if (source.actions.length > 0) {
     const calls = source.actions.map(
       (action) =>
         `actionCall(${text(action.plugin)}, ${text(action.action)}, ${text(action.config)}),`,
     );
-    fields.push(`actions: [\n${indent(calls.join("\n"), 2).replace(/^/, "  ")}\n]`);
+    fields.push(block("actions", `[\n${indent(calls.join("\n"), 2).replace(/^/, "  ")}\n]`));
   }
-  return `{\n${fields.map((field) => `  ${indent(field, 2)},`).join("\n")}\n}`;
+  return fields;
+}
+
+/** One element of `sources` as the config file writes it, from `{` to `}`. */
+export function sourceElementSource(source: SourceConfig): string {
+  const fields = sourceBlocks(source);
+  return `{\n${fields.map((field) => `  ${indent(field.text, 2)},`).join("\n")}\n}`;
 }
 
 /** A plugin setting as the file writes it: `env("NAME")` for a variable, JSON for the rest. */
@@ -312,8 +334,36 @@ function pluginsSource(plugins: { readonly [name: string]: PluginSettings }): st
   const lines = Object.entries(plugins).map(
     ([name, settings]) => `  ${text(name)}: ${settingSource(settings)},`,
   );
-  return lines.length === 0 ? "plugins: {}" : `plugins: {\n${lines.join("\n")}\n}`;
+  return lines.length === 0 ? "{}" : `{\n${lines.join("\n")}\n}`;
 }
+
+/** The project's own keys (every one but `sources`) as the config file writes them, in its order. */
+export function projectBlocks(config: ProjectConfig): readonly FileBlock[] {
+  const head: FileBlock[] = [block("model", text(config.model))];
+  if (config.modelUrl !== undefined) head.push(block("modelUrl", text(config.modelUrl)));
+  if (config.provider !== undefined) head.push(block("provider", text(config.provider)));
+  if (config.studioUrl !== undefined) head.push(block("studioUrl", text(config.studioUrl)));
+  if (config.alerts !== undefined) head.push(block("alerts", text(alertsJson(config.alerts))));
+  if (config.spendingCap !== undefined) head.push(block("spendingCap", `${config.spendingCap}`));
+  if (config.onCapReached !== "pause") {
+    head.push(block("onCapReached", text(config.onCapReached)));
+  }
+  if (config.plugins !== undefined) head.push(block("plugins", pluginsSource(config.plugins)));
+  return head;
+}
+
+/**
+ * The names a block's text calls that the file imports from "facetdb" (`env`, `noul`, …), so a
+ * block written into a file that does not import one yet can add it.
+ */
+export const IMPORTED_CALLS: ReadonlySet<string> = new Set([
+  "actionCall",
+  "choice",
+  "env",
+  "noul",
+  "score",
+  "sourceCall",
+]);
 
 /**
  * Writes the config file that loads to this project: what "export as a config file" hands a
@@ -338,15 +388,8 @@ export function configFileSource(config: ProjectConfig): string {
     if (source.actions.length > 0) used.add("actionCall");
     for (const question of source.questions) used.add(question.type);
   }
-  const head: string[] = [`model: ${text(config.model)}`];
-  if (config.modelUrl !== undefined) head.push(`modelUrl: ${text(config.modelUrl)}`);
-  if (config.provider !== undefined) head.push(`provider: ${text(config.provider)}`);
-  if (config.studioUrl !== undefined) head.push(`studioUrl: ${text(config.studioUrl)}`);
-  if (config.alerts !== undefined) head.push(`alerts: ${text(alertsJson(config.alerts))}`);
-  if (config.spendingCap !== undefined) head.push(`spendingCap: ${config.spendingCap}`);
-  if (config.onCapReached !== "pause") head.push(`onCapReached: ${text(config.onCapReached)}`);
-  if (config.plugins !== undefined) head.push(pluginsSource(config.plugins));
-  const sources = config.sources.map((source) => `${indent(sourceSource(source), 2)},`);
+  const head = projectBlocks(config).map((field) => field.text);
+  const sources = config.sources.map((source) => `${indent(sourceElementSource(source), 2)},`);
   head.push(`sources: [\n${sources.map((source) => `  ${source}`).join("\n")}\n]`);
   return [
     `import { ${[...used].sort().join(", ")} } from "facetdb";`,

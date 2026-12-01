@@ -306,8 +306,14 @@ export type WorkerParts = {
   readonly configFile?: {
     /** As `--config` names it. */
     readonly path: string;
-    /** The loader over that file; `quiet` keeps its wording warnings unprinted. */
-    readonly load: (options?: { readonly quiet?: boolean }) => Promise<ProjectConfig>;
+    /**
+     * The loader over that file; `quiet` keeps its wording warnings unprinted; `text` loads that
+     * text as if it were the file, which stays as it is (Apply's check of a splice).
+     */
+    readonly load: (options?: {
+      readonly quiet?: boolean;
+      readonly text?: string;
+    }) => Promise<ProjectConfig>;
     readonly files: ConfigFiles;
   };
   /**
@@ -1291,6 +1297,7 @@ export async function runWorkers(
                   path: configFile.path,
                   files: configFile.files,
                   load: () => configFile.load({ quiet: true }),
+                  loadText: (text) => configFile.load({ quiet: true, text }),
                   env: deps.env,
                   // The cap the gate enforces now, which a draft from anyone but the operator may
                   // not loosen, nor the file's own where that is stricter.
@@ -1327,6 +1334,7 @@ export async function runWorkers(
                 path: configFile.path,
                 files: configFile.files,
                 load: () => configFile.load({ quiet: true }),
+                loadText: (text) => configFile.load({ quiet: true, text }),
                 ran: (source, from) => {
                   studioInstalls.ran(source, from);
                 },

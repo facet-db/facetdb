@@ -104,6 +104,7 @@ function rig(
         changed: true,
         plan: "plan-1",
         uncommitted: null,
+        whole: false,
         dropsOwnText: false,
         warnings: [],
       });

@@ -33,8 +33,9 @@ import {
   ConfigError,
   type ConfigFiles,
   type DraftPlugins,
+  type LoadText,
   type ProjectConfig,
-  planApply,
+  planApplyInPlace,
   type SourceConfig,
   toProjectJson,
   uncommittedWords,
@@ -1869,6 +1870,11 @@ export function configFileDoor(deps: {
   readonly files: ConfigFiles;
   /** The loader, quiet: its warnings are the draft's, returned with the diff. */
   readonly load: () => Promise<ProjectConfig>;
+  /**
+   * The same loader over a text in place of the file's: the blocks a draft changes are written into
+   * the file's own text and kept only when that text loads to the judged project.
+   */
+  readonly loadText: LoadText;
   readonly env: Readonly<Record<string, string | undefined>>;
   /**
    * The spending settings the worker enforces now: with the file's as it loads now, the baseline a
@@ -1951,10 +1957,11 @@ export function configFileDoor(deps: {
         return { kind: "operator_only", changes };
       }
     }
-    const planned = planApply(
+    const planned = await planApplyInPlace(
       { path, text: read.text, config },
       restored,
       deps.env,
+      deps.loadText,
       undefined,
       deps.plugins,
     );
@@ -1990,6 +1997,7 @@ export function configFileDoor(deps: {
           uncommitted: shown.changed
             ? (uncommittedWords(await files.gitState(path), path) ?? null)
             : null,
+          whole: shown.whole,
           dropsOwnText: shown.dropsOwnText,
           warnings: shown.warnings,
         };

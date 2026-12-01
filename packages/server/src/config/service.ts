@@ -251,7 +251,15 @@ export type FileDiff =
       readonly plan: string;
       /** Why the write would be refused without `force` (git keeps no copy of what is there now). */
       readonly uncommitted: UncommittedWords | null;
-      /** The file holds lines of the person's own (comments, code) the whole-file write drops. */
+      /**
+       * The file is rewritten whole (only when the blocks the draft changes could not be written in
+       * place), rather than only those blocks.
+       */
+      readonly whole: boolean;
+      /**
+       * Text of the person's own (comments, code) is lost: anywhere in the file when it is
+       * rewritten whole, else in the blocks the draft rewrites.
+       */
       readonly dropsOwnText: boolean;
       readonly warnings: readonly DraftWarning[];
     }

@@ -822,7 +822,9 @@ const applyDiffSchema = z.object({
   changed: z.boolean(),
   plan: z.string(),
   uncommitted: uncommittedSchema.nullable(),
-  /** The file holds lines of the person's own (comments, code) the whole-file write drops. */
+  /** The file is rewritten whole, rather than only the blocks the draft changes. */
+  whole: z.boolean(),
+  /** Comments or code of the person's own are lost: in the file when whole, else in the blocks rewritten. */
   dropsOwnText: z.boolean(),
   warnings: z.array(wordingWarningSchema),
 });

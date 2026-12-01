@@ -71,6 +71,7 @@ const PLANNED: FileDiff = {
   changed: true,
   plan: "plan-1",
   uncommitted: null,
+  whole: false,
   dropsOwnText: false,
   warnings: [],
 };
@@ -249,6 +250,7 @@ describe("POST /v1/apply", () => {
         changed: true,
         plan: "plan-1",
         uncommitted: null,
+        whole: false,
         dropsOwnText: false,
         warnings: [],
       },
@@ -262,12 +264,12 @@ describe("POST /v1/apply", () => {
       message: "facetdb.config.ts is ignored by git, so git keeps no copy of it",
       fix: 'apply again with force ("force": true) to replace it',
     } as const;
-    const t = fileDoor({ diff: { ...PLANNED, uncommitted, dropsOwnText: true } });
+    const t = fileDoor({ diff: { ...PLANNED, uncommitted, whole: true, dropsOwnText: true } });
     const response = await rig(t.door)({ source: DRAFT });
 
     expect(response).toMatchObject({
       status: 200,
-      json: { written: false, uncommitted, dropsOwnText: true },
+      json: { written: false, uncommitted, whole: true, dropsOwnText: true },
     });
   });
 

@@ -29,7 +29,12 @@ import {
   createStore,
 } from "@facetdb/postgres";
 import { createPinnedFetch } from "@facetdb/server";
-import { loadConfig, type ProjectConfig, type SourceConfig } from "../config/index.ts";
+import {
+  loadConfig,
+  loadConfigText,
+  type ProjectConfig,
+  type SourceConfig,
+} from "../config/index.ts";
 import { VERSION } from "../index.ts";
 import {
   BUILTIN_PLUGINS,
@@ -441,15 +446,19 @@ export function processDeps(
     setEnv: (name, value) => {
       process.env[name] = value;
     },
-    loadConfig: async (path, options) =>
-      (
-        await loadConfig(path, {
-          projectDir,
-          env,
-          stderr: process.stderr,
-          ...(options?.quiet === true ? { quiet: true } : {}),
-        })
-      ).config,
+    loadConfig: async (path, options) => {
+      const load = {
+        projectDir,
+        env,
+        stderr: process.stderr,
+        ...(options?.quiet === true ? { quiet: true } : {}),
+      };
+      return (
+        options?.text === undefined
+          ? await loadConfig(path, load)
+          : await loadConfigText(path, options.text, load)
+      ).config;
+    },
     // Apply's door to facetdb.config.ts: read without following a link, replaced aside and renamed
     // into place, judged by the git on this PATH.
     configFiles: diskConfigFiles(projectDir, workspace, gitCommand(env)),

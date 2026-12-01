@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { QuestionSet } from "@facetdb/core";
 import { isEnvReference, type ProjectConfig } from "./dsl.ts";
@@ -242,4 +242,43 @@ export async function loadConfig(path: string, options: LoadOptions): Promise<Lo
     options.stderr.write(formatWarnings(warnings));
   }
   return { config, warnings };
+}
+
+/**
+ * Loads `text` as if it were the config file at `path`, without writing over the file (Apply checks
+ * the text it would write before it writes it). The text goes to a hidden file beside the config,
+ * so its relative imports and "facetdb" resolve as the config's do, named by its digest and created
+ * exclusively (never through a link planted at that name), and is removed once loaded or refused,
+ * whatever happens. A same text loads again from Node's module cache. A directory that refuses the
+ * file is this call's error: the caller then does not trust the text.
+ */
+export async function loadConfigText(
+  path: string,
+  text: string,
+  options: LoadOptions,
+): Promise<LoadedConfig> {
+  const projectDir = await realPathOf(resolve(options.projectDir), "The project directory");
+  const file = resolve(projectDir, path);
+  const extension = extname(file);
+  const digest = createHash("sha256").update(text).digest("hex").slice(0, 16);
+  const checked = join(
+    dirname(file),
+    `.${basename(file, extension)}.${digest}.apply-check${extension}`,
+  );
+  try {
+    try {
+      await writeFile(checked, text, { flag: "wx" });
+    } catch (error) {
+      // One left by a run that was killed between writing and removing it: the same text, by its
+      // name, so it goes and is written afresh.
+      if ((error as { readonly code?: unknown }).code !== "EEXIST") {
+        throw error;
+      }
+      await rm(checked, { force: true });
+      await writeFile(checked, text, { flag: "wx" });
+    }
+    return await loadConfig(relative(projectDir, checked), { ...options, quiet: true });
+  } finally {
+    await rm(checked, { force: true });
+  }
 }

@@ -535,6 +535,7 @@ export const SAMPLE_ALERTS_DIFF: ApplyDiff = {
   changed: true,
   plan: "plan-alerts",
   uncommitted: null,
+  whole: false,
   dropsOwnText: false,
   warnings: [],
 };
@@ -917,6 +918,7 @@ export const SAMPLE_APPLY_DIFF: ApplyDiff = {
   changed: true,
   plan: "plan-1",
   uncommitted: null,
+  whole: false,
   dropsOwnText: false,
   warnings: [],
 };
@@ -962,6 +964,7 @@ export const SAMPLE_SPENDING_DIFF: ApplyDiff = {
   changed: true,
   plan: "plan-spending",
   uncommitted: null,
+  whole: false,
   dropsOwnText: false,
   warnings: [],
 };
@@ -1538,6 +1541,7 @@ export const SAMPLE_PLUGINS_DIFF: ApplyDiff = {
   changed: true,
   plan: "plan-plugins",
   uncommitted: null,
+  whole: false,
   dropsOwnText: false,
   warnings: [],
 };

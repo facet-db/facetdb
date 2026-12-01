@@ -23,6 +23,9 @@ const ENV = { DATABASE_URL: URL };
 const REVIEWER: Asker = { operator: false };
 const OPERATOR: Asker = { operator: true };
 
+/** These doors write the file whole: no splice is taken (config-blocks.test.ts proves the splice). */
+const wholeFileOnly = () => Promise.reject(new Error("this test takes no splice"));
+
 /** The project with these spending settings, as the loader returns it. */
 function project(spending: Partial<SpendingSettings>): ProjectConfig {
   const config = facetdb({
@@ -87,6 +90,7 @@ function worker(start: { inForce: ProjectConfig; file: ProjectConfig; holdReload
   };
   const door = configFileDoor({
     path: "facetdb.config.ts",
+    loadText: wholeFileOnly,
     files,
     load: () => {
       log.push("load");
@@ -204,6 +208,7 @@ describe("the config file door: a draft that loosens the cap", () => {
 
     const broken = configFileDoor({
       path: "facetdb.config.ts",
+      loadText: wholeFileOnly,
       files: {
         read: () => Promise.resolve({ kind: "file", text: "export default nothing;\n" }),
         replace: () => Promise.reject(new Error("nothing is written")),

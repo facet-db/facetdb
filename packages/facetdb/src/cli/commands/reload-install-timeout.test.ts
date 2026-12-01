@@ -496,6 +496,8 @@ describe("no Apply waits behind a reading that never ends", () => {
       path: "facetdb.config.ts",
       files,
       load: () => Promise.resolve(t.state.file),
+      // The file is written whole here: no splice is taken (config-blocks.test.ts proves it).
+      loadText: () => Promise.reject(new Error("this test takes no splice")),
       env: { DATABASE_URL: URL },
       spending: () => t.fleet.config(),
       reload: (applied) => t.fleet.reload(applied),

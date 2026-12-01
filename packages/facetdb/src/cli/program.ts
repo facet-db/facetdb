@@ -176,11 +176,13 @@ export type CliDeps = {
   readonly setEnv: (name: string, value: string) => void;
   /**
    * Loads and validates the config file at a path relative to the project directory; `quiet` keeps
-   * its wording warnings unprinted (Apply's diff loads the file on every look).
+   * its wording warnings unprinted (Apply's diff loads the file on every look). With `text`, loads
+   * that text as if it were the file, which stays as it is (`loadConfigText`): Apply's check of a
+   * splice before it writes one.
    */
   readonly loadConfig: (
     path: string,
-    options?: { readonly quiet?: boolean },
+    options?: { readonly quiet?: boolean; readonly text?: string },
   ) => Promise<ProjectConfig>;
   /**
    * The config file as Apply reads, judges with `git status` and replaces it: the disk and the
