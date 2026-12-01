@@ -649,11 +649,51 @@ export function requireStoreRunnable(store: StoreMigration, login: StoreLogin): 
  * do. Its one transaction rolled back, so nothing of it ran.
  */
 function storeBusy(error: StoreBusyError, label: string): CliError {
+  if (error.migrating) {
+    return new CliError(
+      "store-busy",
+      `another FacetDB is migrating the FacetDB store on ${label}, so this migration stopped waiting for it; nothing was run`,
+      "run facetdb migrate again once that one has finished",
+    );
+  }
   const table = error.table ?? "one of the store's tables";
   return new CliError(
     "store-busy",
     `another transaction holds ${table} on ${label}, so the FacetDB store's migration stopped waiting for it after ${LOCK_TIMEOUT}; nothing was run`,
     `wait for that transaction to end, or end it (pg_stat_activity names it; pg_locks shows what it holds on ${table}), then run facetdb migrate again`,
+  );
+}
+
+/**
+ * Opens the store's services for any command (main.ts's `deps.store`, the one door every command's
+ * store passes): a store that is behind this FacetDB is migrated as it opens (`migrateStore`), and a
+ * migration that stopped at its lock timeout reaches the user as `store-busy` in words true of
+ * whatever command opened it, never as an unexpected error.
+ */
+export async function openStore<T>(open: () => Promise<T>): Promise<T> {
+  try {
+    return await open();
+  } catch (error) {
+    if (error instanceof StoreBusyError) {
+      throw storeOpenBusy(error);
+    }
+    throw error;
+  }
+}
+
+/** A store that could not be brought up to date as it opened: what held it, and what to do. */
+function storeOpenBusy(error: StoreBusyError): CliError {
+  if (error.migrating) {
+    return new CliError(
+      "store-busy",
+      "another FacetDB is bringing the FacetDB store up to date, so this command stopped waiting for it; nothing was changed",
+      "run the command again once that one has finished",
+    );
+  }
+  return new CliError(
+    "store-busy",
+    `the FacetDB store needs bringing up to date, and another transaction (an export or a backup, for example) holds ${error.table ?? "one of its tables"}, so this command stopped waiting for it; nothing was changed`,
+    "run the command again once that transaction has ended (pg_stat_activity names it)",
   );
 }
 

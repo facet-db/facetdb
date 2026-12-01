@@ -24,6 +24,7 @@ import {
   type DecisionSearchPage,
   searchDecisions,
 } from "./decision-log.ts";
+import { type LogSnapshot, readLogSnapshot } from "./log-snapshot.ts";
 import { createAlertStore, createCursorStore, createUsageStore } from "./operations.ts";
 import {
   answerVersionModel,
@@ -76,6 +77,12 @@ export type StoreOptions = {
   readonly allowInsecure?: boolean;
   /** Hears of a stored row the store cannot trust (a reviewer account's unreadable hash), once each. */
   readonly warn?: (message: string) => void;
+  /**
+   * How long opening a store that is behind waits for a store table before it stops as
+   * `StoreBusyError` (`migrateStore`'s lock timeout, the install's ten seconds when unset); shorter
+   * only in a test.
+   */
+  readonly migrateLockTimeout?: string;
 } & (
   | {
       readonly url: string;
@@ -128,6 +135,13 @@ export type Store = {
   }): Promise<void>;
   /** The decision log of one source. */
   log(sourceId: string): DecisionLog;
+  /**
+   * Runs `work` on one snapshot of a source's log, in one `repeatable read, read only` transaction
+   * on one of the store's connections, ended when `work` settles (`readLogSnapshot`): `facetdb
+   * export`. Inside `work`, read through the snapshot alone: a store opened on one connection
+   * answers nothing else until it ends.
+   */
+  logSnapshot<T>(sourceId: string, work: (snapshot: LogSnapshot) => Promise<T>): Promise<T>;
   /**
    * Searches one source's log, newest first, over the time index: the Decisions page's filters,
    * each answer with the decision its version's thresholds made of it.
@@ -283,7 +297,7 @@ export async function createStore(options: StoreOptions): Promise<Store> {
 
   let closed = false;
   try {
-    const migrationNotes = await migrateStore(client);
+    const migrationNotes = await migrateStore(client, options.migrateLockTimeout);
     const crypto = createCrypto(secret, await installSalt(client));
 
     return {
@@ -313,6 +327,8 @@ export async function createStore(options: StoreOptions): Promise<Store> {
       },
 
       log: (sourceId) => createDecisionLog(client, sourceId),
+
+      logSnapshot: (sourceId, work) => readLogSnapshot(client, sourceId, work),
 
       searchDecisions: (search) => searchDecisions(client.query, search),
 

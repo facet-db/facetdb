@@ -98,18 +98,25 @@ const CLOSE_TIMEOUT_S = 5;
 const PIPELINE_BURST = 100;
 
 /**
- * The driver's error (a boundary): did the connection itself go? postgres.js's own
- * `CONNECTION_*` codes, SQLSTATE class 08 (connection exception) and class 57P (the server ended
- * the session: an administrator's `pg_terminate_backend`, a shutdown), after which it closes.
+ * The driver's error (a boundary): is the connection itself gone? Either postgres.js's own
+ * `CONNECTION_*` codes (it closed the socket, or found it closed), or a server error of severity
+ * `FATAL` or `PANIC`, after which the server ends the session and closes the socket (an
+ * administrator's `pg_terminate_backend`, an idle timeout, a shutdown). Never the SQLSTATE alone:
+ * class 08 or 57P at severity `ERROR` arrives on a connection that is alive (a trigger whose
+ * dblink or postgres_fdw remote is down, a `raise … using errcode = '08006'`), and that
+ * transaction must roll back as any other error does. Not counted either: a Node socket error
+ * (`ECONNRESET`, `EPIPE`), which postgres.js reports before its close; a rollback asked for in
+ * that moment meets the same race this guard closes for the cases above, as it did before.
  */
 function connectionLost(error: unknown): boolean {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
+  if (typeof error !== "object" || error === null) {
     return false;
   }
-  const { code } = error;
+  const { code, severity } = error as { readonly code?: unknown; readonly severity?: unknown };
   return (
-    typeof code === "string" &&
-    (code.startsWith("CONNECTION_") || code.startsWith("08") || code.startsWith("57P"))
+    (typeof code === "string" && code.startsWith("CONNECTION_")) ||
+    severity === "FATAL" ||
+    severity === "PANIC"
   );
 }
 
@@ -148,14 +155,57 @@ export const connectPostgres: SqlConnect = (url, options = {}) => {
       const rows = await sql.unsafe(text, [...params] as never[], PREPARED);
       return rows as unknown as readonly SqlRow[];
     },
-    transaction: (work) =>
-      sql.begin(async (tx) => {
-        const result = await work(async (text, params = []) => {
-          const rows = await tx.unsafe(text, [...params] as never[], PREPARED);
-          return rows as unknown as readonly SqlRow[];
-        });
-        return result as never;
-      }) as Promise<never>,
+    // A transaction whose connection goes (the server ended the session, a cut network) rejects at
+    // once: postgres.js races `work` with the connection's close. Nothing more may then go to that
+    // connection: postgres.js 3.4.9 writes a statement given to a closed connection on the next
+    // tick to a socket that is gone, and the TypeError ends the process uncaught
+    // (export-snapshot.db.test.ts). So once a statement fails with the connection lost
+    // (`connectionLost`: the driver's own codes, or a FATAL from the server, which then closes it),
+    // or the transaction is over, a statement of `work` is refused here instead of sent, and the
+    // commit or rollback postgres.js would send when `work` settles is never asked for: `work`'s
+    // promise is left unsettled, and the transaction's own rejects with the close. Any other error,
+    // whatever its SQLSTATE, is the connection's to roll back, as before.
+    transaction: (work) => {
+      const state: { lost: { readonly error: unknown } | undefined; ended: boolean } = {
+        lost: undefined,
+        ended: false,
+      };
+      const gone = () => state.lost !== undefined || state.ended;
+      const begun = sql.begin(async (tx) => {
+        let result: unknown;
+        try {
+          result = await work(async (text, params = []) => {
+            if (state.lost !== undefined) {
+              throw state.lost.error;
+            }
+            if (state.ended) {
+              throw new Error("this transaction has ended; nothing more is sent on it");
+            }
+            try {
+              const rows = await tx.unsafe(text, [...params] as never[], PREPARED);
+              return rows as unknown as readonly SqlRow[];
+            } catch (error) {
+              if (connectionLost(error)) {
+                state.lost ??= { error };
+              }
+              throw error;
+            }
+          });
+        } catch (error) {
+          if (gone()) {
+            return new Promise<never>(() => undefined);
+          }
+          throw error;
+        }
+        return gone() ? new Promise<never>(() => undefined) : (result as never);
+      }) as Promise<never>;
+      const end = () => {
+        state.ended = true;
+      };
+      // Both outcomes are handled here; the caller awaits `begun` itself.
+      void begun.then(end, end);
+      return begun;
+    },
     // Runs are sent back to back, each ending in its own Sync, so each is its own transaction. The
     // runs go on one reserved connection, so the server runs and commits them in the order sent:
     // the queue is ordered by `enqueued_at`, and runs spread over the pool's connections committed

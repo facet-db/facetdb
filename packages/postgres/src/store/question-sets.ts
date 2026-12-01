@@ -101,6 +101,43 @@ export async function readQuestionSets(
   return kept;
 }
 
+/** A saved version's set, or, when it no longer parses, the parser's words in its place. */
+export type SavedQuestionSet =
+  | { readonly questionSet: QuestionSet; readonly unreadable: null }
+  | { readonly questionSet: null; readonly unreadable: string };
+
+/**
+ * `readQuestionSets` for a reader that says an unreadable set in its own words (`facetdb export`
+ * through its snapshot of the log): a set that no longer parses comes back with the parser's words
+ * instead of throwing. A version the store does not keep is absent from the map.
+ */
+export async function readSavedQuestionSets(
+  query: SqlQuery,
+  sourceId: string,
+  versions: readonly number[],
+): Promise<ReadonlyMap<number, SavedQuestionSet>> {
+  const kept = new Map<number, SavedQuestionSet>();
+  if (versions.length === 0) {
+    return kept;
+  }
+  const rows = await query(
+    `select version::text as version, question_set::text as question_set
+       from facetdb.question_set_versions where source_id = $1 and version = any($2::int[])`,
+    [sourceId, [...versions]],
+  );
+  for (const row of rows) {
+    const version = integer(row, "version");
+    const parsed = parseQuestionSet(JSON.parse(setText(row["question_set"], version, sourceId)));
+    kept.set(
+      version,
+      parsed.ok
+        ? { questionSet: parsed.questionSet, unreadable: null }
+        : { questionSet: null, unreadable: parsed.errors.join("; ") },
+    );
+  }
+  return kept;
+}
+
 /**
  * The set the source's worker runs, or null when no worker has recorded one (none has started
  * since the store reached version 8). A row that no longer parses is a corrupt store, said as

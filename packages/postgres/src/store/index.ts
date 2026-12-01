@@ -11,6 +11,12 @@ export type {
 } from "./decision-log.ts";
 export { SEARCH_MAX_SCAN, SEARCH_SCAN_BATCH, searchStatement } from "./decision-log.ts";
 export {
+  type LogSnapshot,
+  LogSnapshotClosedError,
+  readLogSnapshot,
+  SNAPSHOT_KEEPALIVES,
+} from "./log-snapshot.ts";
+export {
   type PurgedSource,
   readStoreLog,
   type StoreLog,
@@ -20,6 +26,7 @@ export {
 export type {
   QuestionSetInForce,
   ReplacedInForce,
+  SavedQuestionSet,
   StoredQuestionSetVersion,
 } from "./question-sets.ts";
 export {

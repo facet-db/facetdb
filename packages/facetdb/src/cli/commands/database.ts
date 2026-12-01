@@ -345,8 +345,8 @@ export function reachedOf(
 }
 
 /**
- * Every saved version of a source's question set among `versions` (`explain` and `export` read the
- * history with the wording and thresholds of its own time). The store's rows are a boundary: a row
+ * Every saved version of a source's question set among `versions` (`explain` reads the history
+ * with the wording and thresholds of its own time; `export` reads them from its snapshot of the log). The store's rows are a boundary: a row
  * that no longer parses is an error that names the version, never a guess; a version the store does
  * not keep is simply absent from the map.
  */
@@ -371,11 +371,7 @@ export async function savedQuestionSets(
       const raw = row["question_set"];
       const parsed = parseQuestionSet(typeof raw === "string" ? JSON.parse(raw) : raw);
       if (!parsed.ok) {
-        throw new CliError(
-          "question-set-version",
-          `question set v${version} of "${source}" in the FacetDB store cannot be read: ${parsed.errors.join("; ")}`,
-          "open an issue with this message; the store's saved versions are never edited by hand",
-        );
+        throw unreadableQuestionSet(source, version, parsed.errors.join("; "));
       }
       kept.set(version, parsed.questionSet);
     }
@@ -383,6 +379,19 @@ export async function savedQuestionSets(
   } finally {
     await client.close();
   }
+}
+
+/**
+ * A saved version of a source's question set that no longer parses (`why`, the parser's words): a
+ * corrupt store, said with the version and never replaced by a guess. `explain` reads the versions
+ * through `savedQuestionSets`, `export` through its snapshot of the log.
+ */
+export function unreadableQuestionSet(source: string, version: number, why: string): CliError {
+  return new CliError(
+    "question-set-version",
+    `question set v${version} of "${source}" in the FacetDB store cannot be read: ${why}`,
+    "open an issue with this message; the store's saved versions are never edited by hand",
+  );
 }
 
 /**

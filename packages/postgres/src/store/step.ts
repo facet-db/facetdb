@@ -1,5 +1,13 @@
 import { LOCK_TIMEOUT, type SqlClient, type SqlQuery } from "../sql/index.ts";
-import { rekeyNotes, SCHEMA_VERSION, storeStepStatements, storeVersion } from "./schema.ts";
+import {
+  LOCK_NOT_AVAILABLE,
+  rekeyNotes,
+  SCHEMA_VERSION,
+  StoreBusyError,
+  storeStepStatements,
+  storeVersion,
+  tableOf,
+} from "./schema.ts";
 
 /**
  * The store's step of `facetdb migrate`. It runs on its own, in its own transaction, before any
@@ -59,35 +67,9 @@ export function storeScript(statements: readonly string[]): string {
   return `begin;\n\n${statements.join(";\n\n")};\n\ncommit;\n`;
 }
 
-/** SQLSTATE `lock_not_available`: a statement waited past the step's lock timeout. */
-const LOCK_NOT_AVAILABLE = "55P03";
-
-/**
- * The store table a step's statement waits on for its lock, by what the statement does to it: the
- * table an index is built on, a table altered, created, written or read. Undefined when it names
- * none (a function's grant). The names are the store's own, never a user's.
- */
-function tableOf(statement: string): string | undefined {
-  return /\b(?:on|alter table|create table if not exists|create table|insert into|update|from) (facetdb\.\w+)/.exec(
-    statement,
-  )?.[1];
-}
-
-/**
- * The step stopped at its lock timeout: another transaction holds a store table the step must
- * lock. The transaction rolled back whole, so the store is where it was.
- */
-export class StoreBusyError extends Error {
-  /** The store table waited on, when the statement names one. */
-  readonly table: string | undefined;
-  constructor(table: string | undefined) {
-    super(
-      `${table === undefined ? "a table of the FacetDB store" : `the FacetDB store's table ${table}`} is held by another transaction, so the store's migration stopped waiting for it; nothing was changed`,
-    );
-    this.name = "StoreBusyError";
-    this.table = table;
-  }
-}
+// The store's migration at open (`migrateStore`) stops at the same lock timeout with the same
+// error; the CLI words each for its own command (store-door.ts).
+export { StoreBusyError };
 
 /**
  * Runs the step's statements, exactly as given (the script shown), in one transaction: it commits
@@ -111,7 +93,11 @@ export async function runStoreStep(
     // The driver's error is a boundary, read by its code.
     if (typeof error === "object" && error !== null && "code" in error) {
       if (error.code === LOCK_NOT_AVAILABLE) {
-        throw new StoreBusyError(at === undefined ? undefined : tableOf(at));
+        // The store's advisory lock comes before the step's own lock timeout: it stops only under
+        // a role's or database's, behind another FacetDB migrating the store.
+        throw at?.startsWith("select pg_advisory_xact_lock(") === true
+          ? new StoreBusyError(undefined, true)
+          : new StoreBusyError(at === undefined ? undefined : tableOf(at));
       }
     }
     throw error;

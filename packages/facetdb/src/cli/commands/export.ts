@@ -15,25 +15,26 @@ import {
   resolveThresholds,
 } from "@facetdb/core";
 import { keyTextFor, keyWords } from "../engines.ts";
-import { CliError, defineCommand, EXIT_USAGE } from "../program.ts";
+import { CliError, defineCommand, EXIT_USAGE, type StoreLogSnapshot } from "../program.ts";
 import { requireUsableStoreUrl, storeSourceId } from "../store-door.ts";
 import {
   ALLOW_INSECURE_OPTION,
   engineTarget,
   loadProjectConfig,
   projectRef,
-  savedQuestionSets,
   splitTable,
+  unreadableQuestionSet,
   variableOf,
 } from "./database.ts";
 
 /**
  * `facetdb export --source <name>`: a source's whole decision log as JSONL or CSV, oldest first, so
  * the promise that the answers are yours is kept by a command and not by a mirror. It reads the
- * FacetDB store, a page at a time, and never a row of the source's own database (of an engine that
- * records a key type per table, only that type, so the keys print as the user writes them), and
- * writes each page as it is read; nothing is written but the file `--out` names, which it never
- * replaces without `--force`. A dry run counts the log in one query.
+ * FacetDB store, a page at a time from one snapshot on one connection of its own, and never a row
+ * of the source's own database (of an engine that records a key type per table, only that type, so
+ * the keys print as the user writes them), and writes each page as it is read; nothing is written
+ * but the file `--out` names, which it never replaces without `--force`. A dry run counts the log
+ * in one query.
  */
 
 const FORMATS = ["jsonl", "csv"] as const;
@@ -240,7 +241,7 @@ function plural(count: number, one: string, many: string): string {
 
 export const exportCommand = defineCommand<ExportOptions>("export", {
   description:
-    "Writes a source's whole decision log, oldest first, as JSONL or CSV: every answer and every human decision",
+    "Writes a source's whole decision log, oldest first, as JSONL or CSV: every answer and every human decision, read as one snapshot of the store taken as it starts. A very long export holds back vacuum on the store while it runs",
   options: [
     {
       flags: "--config <path>",
@@ -314,11 +315,9 @@ export const exportCommand = defineCommand<ExportOptions>("export", {
         "set DATABASE_URL to the connection string of the database FacetDB keeps its store in",
       );
     }
-    // Read again inside the pages below, past the narrowing above.
-    const url: string = storeUrl;
     // The store's URL: the log is never read from, nor needs, the source's own database.
     const allowInsecure = options.allowInsecure === true;
-    requireUsableStoreUrl(url, allowInsecure, deps.env["PGHOST"]);
+    requireUsableStoreUrl(storeUrl, allowInsecure, deps.env["PGHOST"]);
     // Without the source's connection string its engine is unknown here: say which form the keys
     // take, so the two forms are never told apart in silence (stderr: stdout may be the data).
     const storedForm =
@@ -359,16 +358,20 @@ export const exportCommand = defineCommand<ExportOptions>("export", {
     }
     const shown: KeyShown = (key) => keyWords(keyText, key);
 
-    const store = await deps.store({ allowInsecure });
+    // One connection of the export's own for the whole run: never lent to another connection to the
+    // store (cli/pools.ts), and the one the snapshot below reads every page on.
+    const store = await deps.store({
+      allowInsecure,
+      connect: (storeUrl) => deps.connect(storeUrl, { max: 1, lend: false }),
+    });
     // The log is kept under the project-scoped id, never the bare source name.
     const sourceId = storeSourceId(projectRef(deps.projectDir).id, source.name);
-    const log = store.log(sourceId);
     const where = options.out ?? "the terminal";
     if (options.dryRun) {
       // One count, never a read of the rows.
       let rows: number;
       try {
-        rows = await log.count();
+        rows = await store.log(sourceId).count();
       } finally {
         await store.close();
       }
@@ -381,38 +384,48 @@ export const exportCommand = defineCommand<ExportOptions>("export", {
     const versions = new Map<number, QuestionSet>();
     const asked = new Set<number>();
     let rows = 0;
-    /** The export's text, one page of the log at a time, the CSV header with the first. */
-    async function* pages(): AsyncGenerator<string> {
-      let pending = format === "csv" ? csvLine(CSV_COLUMNS) : "";
-      let after: number | undefined;
-      do {
-        const page = await log.page(after, EXPORT_PAGE_SIZE);
-        rows += page.entries.length;
-        // Each version is read from the store once, however many pages mention it.
-        const missing = [
-          ...new Set(page.entries.map((entry) => entry.version).filter((v) => !asked.has(v))),
-        ];
-        for (const [version, set] of await savedQuestionSets(deps, url, sourceId, missing)) {
-          versions.set(version, set);
-        }
-        for (const version of missing) {
-          asked.add(version);
-        }
-        const lines = page.entries.flatMap((entry) =>
-          format === "csv"
-            ? csvOf(entry, versions, shown)
-            : [`${jsonOf(entry, versions, shown)}\n`],
-        );
-        yield `${pending}${lines.join("")}`;
-        pending = "";
-        after = page.next;
-      } while (after !== undefined);
-    }
-    // Each page goes out as it is read, so the log is never held whole in memory: to the terminal,
-    // or into a temporary file beside --out that takes its name once the last page is in, so a
-    // failure leaves --out as it was. Two exports to one name at once: without --force the second
-    // to finish is refused in the same words as above; with it, the last one wins.
-    try {
+    // Every page and every question set from one snapshot of the store: the log exactly as
+    // committed when the export began, however long it runs beside a live worker; a row the worker
+    // commits meanwhile is in the next export. Paged statement by statement, a row whose lower id
+    // committed after a later page was read was on no page. The snapshot's transaction ends when
+    // this work does, after the last page or a failure; Ctrl+C or a closed pipe ends the process,
+    // and the server ends the transaction with its connection.
+    const write = async (snapshot: StoreLogSnapshot): Promise<void> => {
+      /** The export's text, one page of the log at a time, the CSV header with the first. */
+      async function* pages(): AsyncGenerator<string> {
+        let pending = format === "csv" ? csvLine(CSV_COLUMNS) : "";
+        let after: number | undefined;
+        do {
+          const page = await snapshot.page(after, EXPORT_PAGE_SIZE);
+          rows += page.entries.length;
+          // Each version is read from the store once, however many pages mention it.
+          const missing = [
+            ...new Set(page.entries.map((entry) => entry.version).filter((v) => !asked.has(v))),
+          ];
+          for (const [version, saved] of await snapshot.questionSets(missing)) {
+            if (saved.questionSet === null) {
+              throw unreadableQuestionSet(sourceId, version, saved.unreadable);
+            }
+            versions.set(version, saved.questionSet);
+          }
+          for (const version of missing) {
+            asked.add(version);
+          }
+          const lines = page.entries.flatMap((entry) =>
+            format === "csv"
+              ? csvOf(entry, versions, shown)
+              : [`${jsonOf(entry, versions, shown)}\n`],
+          );
+          yield `${pending}${lines.join("")}`;
+          pending = "";
+          after = page.next;
+        } while (after !== undefined);
+      }
+      // Each page goes out as it is read, so the log is never held whole in memory: to the
+      // terminal, or into a temporary file beside --out that takes its name once the last page is
+      // in, so a failure leaves --out as it was. Two exports to one name at once: without
+      // --force the second to finish is refused in the same words as above; with it, the last one
+      // wins.
       if (options.out === undefined) {
         for await (const text of pages()) {
           if (text !== "") {
@@ -426,6 +439,9 @@ export const exportCommand = defineCommand<ExportOptions>("export", {
       ) {
         throw outExists(options.out);
       }
+    };
+    try {
+      await store.logSnapshot(sourceId, write);
     } finally {
       await store.close();
     }

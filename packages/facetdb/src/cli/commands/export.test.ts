@@ -3,7 +3,7 @@ import { FakeClock, FakeEngine } from "@facetdb/core/testing";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { choice, facetdb, noul, type ProjectConfig, score } from "../../config/index.ts";
 import { lazyEngine } from "../engines.ts";
-import { type EngineEntry, runInProcess } from "../program.ts";
+import { type CliDeps, type EngineEntry, runInProcess } from "../program.ts";
 import {
   createPgliteWorld,
   createStore,
@@ -67,6 +67,14 @@ let writes: { readonly path: string; readonly length: number }[];
 let failingPage: number | undefined;
 /** A file another run makes while this one reads the log, as two exports at once would. */
 let raceTo: string | undefined;
+/** Each snapshot of the log the command opened and ended, in order. */
+let snapshots: ("open" | "ended")[];
+/** The options each store was opened with. */
+let storeOptions: (Parameters<CliDeps["store"]>[0] | undefined)[];
+/** The options each `connect` was called with. */
+let connects: Parameters<SqlConnect>[1][];
+/** The disk fills after this many parts are written, or never. */
+let diskFullAfter: number | undefined;
 
 // One engine for the file, emptied after every test: a boot per test cost 440 ms.
 beforeAll(async () => {
@@ -85,6 +93,10 @@ beforeEach(async () => {
   writes = [];
   failingPage = undefined;
   raceTo = undefined;
+  snapshots = [];
+  storeOptions = [];
+  connects = [];
+  diskFullAfter = undefined;
 });
 
 afterEach(async () => {
@@ -97,7 +109,10 @@ function run(
   env: Record<string, string> = defaultEnv(),
   setup: { readonly config?: ProjectConfig; readonly engines?: readonly EngineEntry[] } = {},
 ) {
-  const connect: SqlConnect = world.connect;
+  const connect: SqlConnect = (url, options) => {
+    connects.push(options);
+    return world.connect(url, options);
+  };
   return runInProcess(
     argv,
     {
@@ -107,31 +122,45 @@ function run(
       ...(setup.engines === undefined ? {} : { engines: setup.engines }),
       connect,
       // The command closes the store it is given; the test's own stays open through a wrapper.
-      store: () =>
-        Promise.resolve({
+      store: (options) => {
+        storeOptions.push(options);
+        return Promise.resolve({
           ...store,
           log: (sourceId: string) => {
             const log = store.log(sourceId);
             return {
               ...log,
-              page: (after: number | undefined, limit: number) => {
-                pageLimits.push(limit);
-                if (pageLimits.length === failingPage) {
-                  return Promise.reject(new Error("the store went away"));
-                }
-                if (raceTo !== undefined) {
-                  files.set(raceTo, "another run's export\n");
-                }
-                return log.page(after, limit);
-              },
+              page: () => Promise.reject(new Error("export pages through its snapshot alone")),
               count: (version?: number) => {
                 counts += 1;
                 return log.count(version);
               },
             };
           },
+          logSnapshot: (sourceId, work) =>
+            store.logSnapshot(sourceId, async (snapshot) => {
+              snapshots.push("open");
+              try {
+                return await work({
+                  ...snapshot,
+                  page: (after: number | undefined, limit: number) => {
+                    pageLimits.push(limit);
+                    if (pageLimits.length === failingPage) {
+                      return Promise.reject(new Error("the store went away"));
+                    }
+                    if (raceTo !== undefined) {
+                      files.set(raceTo, "another run's export\n");
+                    }
+                    return snapshot.page(after, limit);
+                  },
+                });
+              } finally {
+                snapshots.push("ended");
+              }
+            }),
           close: () => Promise.resolve(),
-        }),
+        });
+      },
       // The disk's rules (main.ts's diskWorkspace, proven in main.test.ts): the parts go aside and
       // take the name at the end, replacing a file only with `overwrite`.
       workspace: {
@@ -140,6 +169,9 @@ function run(
         writeParts: async (path, parts, { overwrite }) => {
           let text = "";
           for await (const part of parts) {
+            if (writes.length === diskFullAfter) {
+              throw new Error("ENOSPC: no space left on device, write");
+            }
             writes.push({ path, length: part.length });
             text += part;
           }
@@ -577,6 +609,96 @@ describe("facetdb export", () => {
     expect(writes).toHaveLength(1);
     expect(files.get("log.jsonl")).toBe("last week's export\n");
     expect([...files.keys()]).toEqual(["log.jsonl"]);
+  });
+
+  it("reads every page and every question set from one snapshot on one connection of its own, ended after the last page", async () => {
+    await seed();
+    const log = store.log(LOG_ID);
+    for (let n = 0; n < 1200; n += 1) {
+      await log.appendAnswer({
+        kind: "answer",
+        key: `r${n}`,
+        version: 1,
+        model: "jev-1.14.0",
+        stateHash: `hash-${n}`,
+        answers: { is_scam: { type: "noul", probability: 0.5 } },
+        usage: { inputTokens: 1, outputTokens: 1 },
+        at: new Date(Date.UTC(2026, 9, 28, 0, 0, n % 60)),
+      });
+    }
+
+    const result = await run(["export", "--source", "listings", "--out", "log.jsonl"]);
+
+    expect(result.code, result.stderr).toBe(0);
+    // Three pages, one snapshot, opened once and ended once.
+    expect(pageLimits).toHaveLength(3);
+    expect(snapshots).toEqual(["open", "ended"]);
+    // The question set of v1 came from the snapshot: the export itself opened no connection.
+    expect(connects).toEqual([]);
+    const first = JSON.parse(files.get("log.jsonl")?.split("\n")[0] ?? "{}") as {
+      answers: { is_scam: { decision: string } };
+    };
+    expect(first.answers.is_scam.decision).toBe("yes");
+    // The store it read from opens one connection, lent to no other connection to the store.
+    expect(storeOptions).toHaveLength(1);
+    storeOptions[0]?.connect?.("postgres://localhost:5432/app");
+    expect(connects).toEqual([{ max: 1, lend: false }]);
+  });
+
+  it("ends the snapshot when a page fails, when the disk fills, and when a saved question set cannot be read", async () => {
+    const log = store.log(LOG_ID);
+    for (let n = 0; n < 600; n += 1) {
+      await log.appendAnswer({
+        kind: "answer",
+        key: `r${n}`,
+        version: 1,
+        model: "jev-1.14.0",
+        stateHash: `hash-${n}`,
+        answers: { is_scam: { type: "noul", probability: 0.5 } },
+        usage: { inputTokens: 1, outputTokens: 1 },
+        at: new Date(Date.UTC(2026, 9, 28, 0, 0, n % 60)),
+      });
+    }
+    files.set("log.jsonl", "last week's export\n");
+    const argv = ["export", "--source", "listings", "--out", "log.jsonl", "--force"];
+
+    failingPage = 2;
+    const failed = await run(argv);
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain("the store went away");
+    expect(snapshots).toEqual(["open", "ended"]);
+
+    failingPage = undefined;
+    snapshots = [];
+    writes = [];
+    diskFullAfter = 1;
+    const full = await run(argv);
+    expect(full.code).toBe(1);
+    expect(full.stderr).toContain("ENOSPC");
+    expect(writes).toHaveLength(1);
+    expect(snapshots).toEqual(["open", "ended"]);
+
+    diskFullAfter = undefined;
+    snapshots = [];
+    // A version saved by a FacetDB whose rules this one does not share.
+    await world.db.query(
+      `insert into facetdb.question_set_versions (source_id, version, content_hash, question_set, created_at)
+       values ($1, 1, 'old', '{"questions": "none"}'::jsonb, now())`,
+      [LOG_ID],
+    );
+    const unreadable = await run(argv);
+    expect(unreadable.code).toBe(1);
+    expect(unreadable.stderr).toContain(
+      `question set v1 of "${LOG_ID}" in the FacetDB store cannot be read`,
+    );
+    expect(unreadable.stderr).toContain("https://docs.facetdb.dev/fix/question-set-version");
+    expect(snapshots).toEqual(["open", "ended"]);
+
+    expect(files.get("log.jsonl")).toBe("last week's export\n");
+    // No transaction of the snapshot is left: the engine answers outside one.
+    expect(
+      (await world.db.query<{ transaction_isolation: string }>("show transaction_isolation")).rows,
+    ).toEqual([{ transaction_isolation: "read committed" }]);
   });
 
   it("refuses in its own words when another export made --out meanwhile, and the last wins under --force", async () => {

@@ -65,6 +65,7 @@ import { spawnProgram } from "./run-command.ts";
 import { pluginHide, secretsOf } from "./secret-words.ts";
 import { serveHttp } from "./serve.ts";
 import {
+  openStore,
   readStoreCursor,
   requireStoreSecret,
   requireStoreUrl,
@@ -588,15 +589,17 @@ export function processDeps(
       } catch (error) {
         return Promise.reject(error);
       }
-      return createStore({
-        url,
-        pgHost: env["PGHOST"],
-        secret,
-        clock,
-        connect: options?.connect ?? connect,
-        ...(options?.allowInsecure === true ? { allowInsecure: true } : {}),
-        ...(options?.warn === undefined ? {} : { warn: options.warn }),
-      });
+      return openStore(() =>
+        createStore({
+          url,
+          pgHost: env["PGHOST"],
+          secret,
+          clock,
+          connect: options?.connect ?? connect,
+          ...(options?.allowInsecure === true ? { allowInsecure: true } : {}),
+          ...(options?.warn === undefined ? {} : { warn: options.warn }),
+        }),
+      );
     },
     provider: (config, plugins) => provider(config, env, run.stopSignal, plugins),
     // The hook route's rate limits read the process's clock.

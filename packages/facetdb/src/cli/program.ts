@@ -1,6 +1,6 @@
 import type { PGlite } from "@electric-sql/pglite";
 import type { BackfillDeps, Clock, DatabaseEngine, ModelProvider } from "@facetdb/core";
-import type { SqlConnect, Store } from "@facetdb/postgres";
+import type { LogSnapshot, SqlConnect, Store } from "@facetdb/postgres";
 import type { Peer, StudioFiles, WebhookFetch } from "@facetdb/server";
 import { Command, CommanderError } from "commander";
 import type { ConfigFiles, ProjectConfig, SourceConfig } from "../config/index.ts";
@@ -349,6 +349,9 @@ export type StoreClient = ReturnType<SqlConnect>;
 
 /** The FacetDB store's services, as `CliDeps.store` opens them. */
 export type OpenStore = Store;
+
+/** One snapshot of a source's decision log, as `OpenStore.logSnapshot` hands it to its work. */
+export type StoreLogSnapshot = LogSnapshot;
 
 /** An embedded database opened on a data directory; closing it flushes the directory. */
 export type EmbeddedDatabase = {

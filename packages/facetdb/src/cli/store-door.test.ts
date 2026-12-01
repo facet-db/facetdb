@@ -244,6 +244,22 @@ describe("runStoreMigration", () => {
     expect(store.sent.slice(0, 2)).toEqual(storeStepStatements().slice(0, 2));
     expect(store.sent[1]).toBe("set local lock_timeout = '10s'");
   });
+
+  it("says another FacetDB is migrating when the wait on the store's lock stops, under a role's own lock timeout", async () => {
+    const store = storeWith({
+      mayCreate: true,
+      failAt: (text) => text.startsWith("select pg_advisory_xact_lock("),
+    });
+    const shown = await showStoreMigration(store.connect, STORE_URL);
+    await expect(runStoreMigration(store.connect, STORE_URL, shown, "store")).rejects.toMatchObject(
+      {
+        code: "store-busy",
+        message:
+          "another FacetDB is migrating the FacetDB store on localhost:5432/facetdb, so this migration stopped waiting for it; nothing was run",
+        fix: "run facetdb migrate again once that one has finished",
+      },
+    );
+  });
 });
 
 describe("the store's pooler check: the engine's one probe, in the store's words", () => {

@@ -717,6 +717,44 @@ end $$`,
   ];
 }
 
+/** SQLSTATE `lock_not_available`: a statement waited past its migration's lock timeout. */
+export const LOCK_NOT_AVAILABLE = "55P03";
+
+/**
+ * The store table a migration's statement waits on for its lock, by what the statement does to
+ * it: the table an index is built on, a table altered, created, written or read. Undefined when it
+ * names none (a function's grant). The names are the store's own, never a user's.
+ */
+export function tableOf(statement: string): string | undefined {
+  return /\b(?:on|alter table|create table if not exists|create table|insert into|update|from) (facetdb\.\w+)/.exec(
+    statement,
+  )?.[1];
+}
+
+/**
+ * The store's migration stopped at a lock timeout (`facetdb migrate`'s step, or `migrateStore` as a
+ * store opens): another transaction holds a store table the migration must lock, or, when a lock
+ * timeout set on the role or the database was already in force as the migration began, another
+ * FacetDB holds the store's migration lock (`migrating`). The transaction rolled back whole, so the
+ * store is where it was.
+ */
+export class StoreBusyError extends Error {
+  /** The store table waited on, when the statement names one. */
+  readonly table: string | undefined;
+  /** It waited on the store's migration lock, which another FacetDB migrating the store holds. */
+  readonly migrating: boolean;
+  constructor(table: string | undefined, migrating = false) {
+    super(
+      migrating
+        ? "another FacetDB is migrating the FacetDB store, so this migration stopped waiting for it; nothing was changed"
+        : `${table === undefined ? "a table of the FacetDB store" : `the FacetDB store's table ${table}`} is held by another transaction, so the store's migration stopped waiting for it; nothing was changed`,
+    );
+    this.name = "StoreBusyError";
+    this.table = table;
+    this.migrating = migrating;
+  }
+}
+
 /** The store is behind this FacetDB and the login cannot create what is missing (it is not an admin). */
 export class StoreNotInstalledError extends Error {
   constructor(found: number) {
@@ -738,8 +776,17 @@ export class StoreNotInstalledError extends Error {
  * is refused); one that is behind is migrated when the login may create, and otherwise the error
  * names the fix (`StoreNotInstalledError`). Returns the notes of the migrations it ran (store
  * version 4's shared logs, `rekeyNotes`), for the caller to print.
+ *
+ * Like the store's step, it pins `lockTimeout` (the install's ten seconds) after the advisory lock:
+ * a migration that must lock a store table another transaction holds (a long `facetdb export`
+ * reading the log and the versions) stops as `StoreBusyError`, rolled back whole, instead of
+ * queueing every worker's reads and appends behind its lock request until that transaction ends.
+ * `lockTimeout` is for tests that cannot wait ten seconds.
  */
-export async function migrateStore(client: SqlClient): Promise<readonly string[]> {
+export async function migrateStore(
+  client: SqlClient,
+  lockTimeout: string = LOCK_TIMEOUT,
+): Promise<readonly string[]> {
   const seen = await currentVersions(client.query);
   if (seen !== undefined && isCurrent(seen)) {
     return [];
@@ -752,24 +799,44 @@ export async function migrateStore(client: SqlClient): Promise<readonly string[]
   if (may[0]?.["may"] !== true) {
     throw new StoreNotInstalledError(Math.max(0, ...(seen ?? [])));
   }
-  return client.transaction(async (query) => {
-    await query("select pg_advisory_xact_lock(hashtext($1))", [SCHEMA_LOCK]);
-    await query(`create schema if not exists ${quoteIdent("facetdb")}`);
-    await query(VERSION_TABLE_SQL);
-    const applied = await appliedVersions(query);
-    refuseNewer(applied);
-    const notes = applied.includes(REKEY_VERSION) ? [] : await rekeyNotes(query);
-    for (const migration of MIGRATIONS) {
-      if (applied.includes(migration.version)) {
-        continue;
+  let at: string | undefined;
+  // A wait on the advisory lock ends in 55P03 only under a lock timeout of the role's or the
+  // database's (this one is pinned after it): that is another FacetDB migrating, not a table held.
+  // A field, not a `let`, so the check below is not read as always false.
+  const lock = { held: false };
+  try {
+    return await client.transaction(async (query) => {
+      await query("select pg_advisory_xact_lock(hashtext($1))", [SCHEMA_LOCK]);
+      lock.held = true;
+      await query(lockTimeoutStatement(lockTimeout));
+      await query(`create schema if not exists ${quoteIdent("facetdb")}`);
+      await query(VERSION_TABLE_SQL);
+      const applied = await appliedVersions(query);
+      refuseNewer(applied);
+      const notes = applied.includes(REKEY_VERSION) ? [] : await rekeyNotes(query);
+      for (const migration of MIGRATIONS) {
+        if (applied.includes(migration.version)) {
+          continue;
+        }
+        for (const statement of migration.statements) {
+          at = statement;
+          await query(statement);
+        }
+        await query(recordMigration(migration.version));
       }
-      for (const statement of migration.statements) {
-        await query(statement);
+      return notes;
+    });
+  } catch (error) {
+    // The driver's error is a boundary, read by its code.
+    if (typeof error === "object" && error !== null && "code" in error) {
+      if (error.code === LOCK_NOT_AVAILABLE) {
+        throw lock.held
+          ? new StoreBusyError(at === undefined ? undefined : tableOf(at))
+          : new StoreBusyError(undefined, true);
       }
-      await query(recordMigration(migration.version));
     }
-    return notes;
-  });
+    throw error;
+  }
 }
 
 /**
