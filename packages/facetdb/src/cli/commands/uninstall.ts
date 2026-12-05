@@ -6,8 +6,12 @@ import {
   requireStoreUrl,
   resumeRowsByHand,
   runStoreUninstall,
+  STORE_ADMIN_OPTION,
   type StoreUninstall,
   showStoreUninstall,
+  storeAdminHide,
+  storeAdminLogin,
+  storeAdminShared,
   storeSharedFor,
   storeSourceId,
   storeUrlOf,
@@ -17,7 +21,9 @@ import {
   adminRun,
   engineTarget,
   loadProjectConfig,
+  nettingStoreAdmin,
   projectRef,
+  storeAdminUrl,
   type TableTarget,
   tableTargets,
   withoutNothingDone,
@@ -51,6 +57,8 @@ import {
 type UninstallOptions = {
   readonly config: string;
   readonly adminUrl?: string;
+  /** The store's own admin string; `true` when the flag is given alone (it is asked for). */
+  readonly storeAdminUrl?: string | true;
   readonly source?: string;
   readonly purge: boolean;
   readonly allowInsecure?: boolean;
@@ -312,9 +320,11 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
     },
     { flags: "--source <name>", description: "uninstall only this source" },
     { flags: "--purge", description: "also delete the decision log of these sources" },
+    STORE_ADMIN_OPTION,
     ALLOW_INSECURE_OPTION,
   ],
-  run: async ({ options, deps, print }) => {
+  // Whatever stops the run, nothing of the store admin's string is in its words.
+  run: nettingStoreAdmin(async ({ options, deps, print }, given) => {
     const config = await loadProjectConfig(deps, options.config);
     const targets = tableTargets(config, options.source);
     const project = projectRef(deps.projectDir);
@@ -328,6 +338,10 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
     const { engine, url } = await adminRun(deps, first, options.adminUrl);
     // Read from the two strings: true only when they certainly name one database (the fast path).
     let storeShared = storeSharedFor(deps.env, first.source);
+    // The store's own admin string is for a store in a database of its own.
+    if (options.storeAdminUrl !== undefined && storeShared) {
+      throw storeAdminShared("uninstall");
+    }
     // With the store elsewhere every uninstall reaches it: the source's resume rows go with or
     // without --purge, so its URL is required before anything connects.
     if (!storeShared && storeUrlOf(deps.env) === undefined) {
@@ -336,6 +350,14 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
         options.purge,
       );
     }
+    // The store's part (the purge, the resume rows) runs as the store's own admin when
+    // `--store-admin-url` gives one, once that string is shown to reach the store DATABASE_URL
+    // names; nothing of the source is ever run with it, nor anything of the store with --admin-url.
+    const storeAdmin =
+      options.storeAdminUrl === undefined
+        ? undefined
+        : await storeAdminUrl(deps, options.storeAdminUrl, allowInsecure);
+    given.storeAdmin = storeAdmin;
     const all = targets.map((target) => engineTarget(config, target, project));
     /** Every table's plan, and with the store elsewhere its part in the store, before anything runs. */
     const showAll = async (shared: boolean, storeUrl: string | undefined): Promise<Shown[]> => {
@@ -358,13 +380,15 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
             ? undefined
             : await showStoreUninstall(
                 deps.connect,
-                storeUrl,
+                storeAdmin ?? storeUrl,
                 {
                   id: storeSourceId(project.id, target.source.name),
                   name: target.source.name,
                   projectId: project.id,
                 },
                 options.purge,
+                storeAdmin === undefined ? "store" : "store-admin",
+                databaseLabel(storeUrl),
               );
         const log = store?.log;
         if (log !== undefined && log.records > 0) {
@@ -398,6 +422,10 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
       return shownNow;
     };
     let storeUrl = storeShared ? undefined : requireStoreUrl(deps.env, allowInsecure);
+    if (storeAdmin !== undefined && storeUrl !== undefined) {
+      // One live database, shown by the store's mark, never read from the strings.
+      await storeAdminLogin(deps.connect, deps.random, storeAdmin, storeUrl);
+    }
     let shown = await showAll(storeShared, storeUrl);
     // A store's tables found in the source's database while the strings name two databases: they
     // are the store DATABASE_URL names under another address (localhost and 127.0.0.1, a pooler's
@@ -408,6 +436,9 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
     if (storeUrl !== undefined && shown.some(holdsAnotherStore)) {
       const answer = await askSameDatabase(deps.connect, deps.random, url, storeUrl);
       if (answer.kind === "same") {
+        if (storeAdmin !== undefined) {
+          throw storeAdminShared("uninstall");
+        }
         storeShared = true;
         storeUrl = undefined;
         shown = await showAll(true, undefined);
@@ -534,9 +565,19 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
       // from here the source's side is gone, and any failure says both halves.
       if (item.store !== undefined && storeUrl !== undefined) {
         try {
-          await runStoreUninstall(deps.connect, storeUrl, item.store);
+          await runStoreUninstall(
+            deps.connect,
+            storeAdmin ?? storeUrl,
+            item.store,
+            storeAdmin === undefined ? "store" : "store-admin",
+          );
         } catch (error) {
-          throw logNotPurged(error, item, item.store, result.removed, ran, notDone(result.removed));
+          // A driver's words through the store admin's string's hide.
+          const said =
+            storeAdmin === undefined || error instanceof CliError
+              ? error
+              : new Error(storeAdminHide(storeAdmin)(asCliError(error).message));
+          throw logNotPurged(said, item, item.store, result.removed, ran, notDone(result.removed));
         }
       }
       madeByRuns.push(...result.removed.filter((object) => object.scope === "run"));
@@ -559,5 +600,5 @@ export const uninstallCommand = defineCommand<UninstallOptions>("uninstall", {
     }
     print(doneWords(ran, runWords(ran, keptInStore).keeps));
     return summary(ran);
-  },
+  }),
 });

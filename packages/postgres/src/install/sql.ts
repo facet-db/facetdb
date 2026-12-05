@@ -41,10 +41,10 @@ import {
   STORE_TABLES,
   STORE_VERSION_TABLE,
   STORE_WORKER_HOLD_COLUMNS,
-  STORE_WORKER_READ_ONLY_TABLES,
   STORE_WORKER_SET_ONCE_COLUMN,
   STORE_WORKER_UPSERT_TABLES,
   storeInstallStatements,
+  storeTableRights,
 } from "../store/index.ts";
 import { scramVerifier } from "./scram.ts";
 
@@ -426,17 +426,9 @@ export function installSql(
   const enqueuer = quoteIdent(enqueueName);
   const side = source.storage === "side-table";
   const onChange = source.onChange ?? "reset";
-  const appendOnly = new Set(STORE_APPEND_ONLY_TABLES);
-  const readOnly = new Set(STORE_WORKER_READ_ONLY_TABLES);
-  const upsertOnly = new Set(STORE_WORKER_UPSERT_TABLES);
-  const storeRights = (name: string) =>
-    readOnly.has(name)
-      ? "select"
-      : appendOnly.has(name)
-        ? "select, insert"
-        : upsertOnly.has(name)
-          ? "select, insert, update"
-          : "select, insert, update, delete";
+  // The worker's rights per store table: one definition, which the store's own step under
+  // `--store-admin-url` grants from too (store/access.ts).
+  const storeRights = storeTableRights;
   const policy = (name: string, command: "select" | "update") =>
     `  if not exists (select 1 from pg_catalog.pg_policies
                  where schemaname = current_setting('${SCHEMA_SETTING}')

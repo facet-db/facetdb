@@ -3,26 +3,40 @@ import {
   hashPassword,
   isUserName,
   MIN_PASSWORD_LENGTH,
+  requireStoreUrl,
+  STORE_ADMIN_FLAG,
+  STORE_ADMIN_USERS_OPTION,
+  storeAdminLogin,
   USER_NAME_RULE,
   UsersNotWritableError,
+  withStoreAdminUsers,
 } from "../store-door.ts";
-import { ALLOW_INSECURE_OPTION } from "./database.ts";
+import {
+  ALLOW_INSECURE_OPTION,
+  nettingStoreAdmin,
+  type StoreAdminGiven,
+  storeAdminUrl,
+} from "./database.ts";
 
 /**
  * `facetdb users add|list|remove` ("In the open-source version, reviewer accounts are created with
  * `facetdb users add`"): the accounts of `facetdb.users` the studio asks for on any address but
- * this machine's. The store is opened as every store command opens it, from DATABASE_URL, so the
- * login that runs `add` and `remove` is that URL's: the worker login holds select on the table and
- * nothing more (store migration 6), and a command run with it is refused in words naming the owner
- * login to use instead. With a separate store database the store's own login owns the table and
- * DATABASE_URL already writes it. The password is asked twice with the echo off, or read as one
- * line of standard input with `--password-stdin`; only its scrypt hash is stored, and neither it
- * nor the hash is ever printed.
+ * this machine's. The store is opened as every store command opens it, from DATABASE_URL, whose
+ * login reads the accounts. A worker's login holds select on the table and nothing more (store
+ * migration 6; and a store installed with `facetdb migrate --store-admin-url`), so `add` and
+ * `remove` take `--store-admin-url`: the store owner's connection string, asked for with the input
+ * hidden when the flag is given alone, shown to reach the store DATABASE_URL names, used for that
+ * one write in a session pinned to the catalog, and kept out of every word the run prints. Without
+ * it, such a login is refused in words naming the flag. The password is asked twice with the echo
+ * off, or read as one line of standard input with `--password-stdin`; only its scrypt hash is
+ * stored, and neither it nor the hash is ever printed.
  */
 
 type UsersOptions = {
   readonly passwordStdin?: boolean;
   readonly allowInsecure?: boolean;
+  /** The store owner's string; `true` when the flag is given alone (it is asked for). */
+  readonly storeAdminUrl?: string | true;
 };
 
 const ACTIONS = ["add", "list", "remove"] as const;
@@ -66,21 +80,35 @@ function nameOf(action: "add" | "remove", given: string | undefined): string {
   return given;
 }
 
-/** Runs `use` on the store and lets go of it; a login that cannot write the table is told what to use. */
-async function withStore<T>(
+/**
+ * Runs `use` on the reviewer accounts and lets go of them: the store's, opened from DATABASE_URL,
+ * or, with `--store-admin-url`, the store owner's, once that string is shown to reach the store
+ * DATABASE_URL names. A login that cannot write the table is told to give the flag.
+ */
+async function withUsers<T>(
   deps: CliDeps,
   options: UsersOptions,
-  use: (store: OpenStore) => Promise<T>,
+  given: StoreAdminGiven,
+  rerun: string,
+  use: (users: OpenStore["users"]) => Promise<T>,
 ): Promise<T> {
-  const store = await deps.store({ allowInsecure: options.allowInsecure === true });
+  const allowInsecure = options.allowInsecure === true;
+  if (options.storeAdminUrl !== undefined) {
+    const storeUrl = requireStoreUrl(deps.env, allowInsecure);
+    const admin = await storeAdminUrl(deps, options.storeAdminUrl, allowInsecure);
+    given.storeAdmin = admin;
+    await storeAdminLogin(deps.connect, deps.random, admin, storeUrl);
+    return withStoreAdminUsers(deps.connect, admin, use);
+  }
+  const store = await deps.store({ allowInsecure });
   try {
-    return await use(store);
+    return await use(store.users);
   } catch (error) {
     if (error instanceof UsersNotWritableError) {
       throw new CliError(
         "users-not-writable",
-        "the login in DATABASE_URL may read the reviewer accounts but not change them, which is how the worker login is made; nothing was changed",
-        "run this command with DATABASE_URL set to the store's owner login (the one facetdb migrate ran as; with a separate store database, the store's own login), for example DATABASE_URL=<that url> facetdb users add <name>",
+        "the login in DATABASE_URL may read the reviewer accounts but not change them; nothing was changed",
+        `run ${rerun} ${STORE_ADMIN_FLAG}`,
       );
     }
     throw error;
@@ -150,9 +178,11 @@ export const usersCommand = defineCommand<UsersOptions>("users", {
       flags: "--password-stdin",
       description: "add: read the password from one line of standard input instead of asking",
     },
+    STORE_ADMIN_USERS_OPTION,
     ALLOW_INSECURE_OPTION,
   ],
-  async run({ options, args, deps, print }) {
+  // Whatever stops the run, nothing of the store owner's string is in its words.
+  run: nettingStoreAdmin<UsersOptions>(async ({ options, args, deps, print }, admin) => {
     const action = actionOf(args[0]);
     const given = args[1];
     if (action === "list" && given !== undefined) {
@@ -160,7 +190,9 @@ export const usersCommand = defineCommand<UsersOptions>("users", {
     }
 
     if (action === "list") {
-      const accounts = await withStore(deps, options, (store) => store.users.list());
+      const accounts = await withUsers(deps, options, admin, "facetdb users list", (users) =>
+        users.list(),
+      );
       if (accounts.length === 0) {
         print(
           `No reviewer accounts yet, so ${LOOPBACK_ONLY}. Make one with facetdb users add <name>.`,
@@ -187,13 +219,13 @@ export const usersCommand = defineCommand<UsersOptions>("users", {
         );
         return { ok: true, dryRun: true, name };
       }
-      await withStore(deps, options, async (store) => {
+      await withUsers(deps, options, admin, `facetdb users add ${name}`, async (users) => {
         // Refused before the password is asked; the insert below settles a name taken meanwhile.
-        if ((await store.users.list()).some((account) => account.name === name)) {
+        if ((await users.list()).some((account) => account.name === name)) {
           throw exists(name);
         }
         const password = await passwordFor(deps, name, options);
-        if (!(await store.users.add(name, await hashPassword(password)))) {
+        if (!(await users.add(name, await hashPassword(password)))) {
           throw exists(name);
         }
       });
@@ -209,8 +241,9 @@ export const usersCommand = defineCommand<UsersOptions>("users", {
       );
       return { ok: true, dryRun: true, name };
     }
-    const lastAccount = await withStore(deps, options, async (store) => {
-      if (!(await store.users.list()).some((account) => account.name === name)) {
+    const rerun = `facetdb users remove ${name}`;
+    const lastAccount = await withUsers(deps, options, admin, rerun, async (users) => {
+      if (!(await users.list()).some((account) => account.name === name)) {
         throw missing(name);
       }
       const typed = await deps.io.prompt(`Type the account name (${name}) to remove it: `);
@@ -221,15 +254,15 @@ export const usersCommand = defineCommand<UsersOptions>("users", {
           `run facetdb users remove ${name} again and type the name exactly`,
         );
       }
-      if (!(await store.users.remove(name))) {
+      if (!(await users.remove(name))) {
         throw missing(name);
       }
-      return (await store.users.list()).length === 0;
+      return (await users.list()).length === 0;
     });
     print(`Removed the reviewer account "${name}".`);
     if (lastAccount) {
       print(`That was the last account: ${LOOPBACK_ONLY}. Make one with facetdb users add <name>.`);
     }
     return { ok: true, name, removed: true, lastAccount };
-  },
+  }),
 });

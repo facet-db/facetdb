@@ -381,14 +381,16 @@ describe("the store's step runs before the customer's table is locked", () => {
     if (step.kind !== "behind") {
       throw new Error(`the store is ${step.kind}, not behind`);
     }
-    expect(step.statements[1]).toBe(lockTimeoutStatement(LOCK_TIMEOUT));
-    expect(step.statements[1]).toBe("set local lock_timeout = '10s'");
+    // After the step's pinned search path and the store's lock.
+    expect(step.statements[0]).toBe("set local search_path = pg_catalog, pg_temp");
+    expect(step.statements[2]).toBe(lockTimeoutStatement(LOCK_TIMEOUT));
+    expect(step.statements[2]).toBe("set local lock_timeout = '10s'");
     // A short limit so the test does not wait ten seconds: the same statement, another figure.
     const short = await planStoreStep(w.admin.query, "200ms");
     if (short.kind !== "behind") {
       throw new Error(`the store is ${short.kind}, not behind`);
     }
-    expect(short.statements[1]).toBe("set local lock_timeout = '200ms'");
+    expect(short.statements[2]).toBe("set local lock_timeout = '200ms'");
 
     const append = await appendInFlight(w);
     try {

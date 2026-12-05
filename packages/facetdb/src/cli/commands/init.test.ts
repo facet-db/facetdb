@@ -599,6 +599,8 @@ describe("a MySQL user reaches a config and a green doctor from the prompts alon
       "ok    queue",
       "store:",
       "ok    store",
+      // PGlite's one login is a superuser, which a warning says; never a check.
+      "warn  store rights",
       "ok    pooler",
       "ok    worker heartbeat",
       "ok    clock",

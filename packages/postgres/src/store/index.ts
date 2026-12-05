@@ -1,3 +1,17 @@
+export {
+  ADMIN_SEARCH_PATH,
+  type ExcessRight,
+  expectedStorePrivileges,
+  listStorePrivileges,
+  planStoreAdminStep,
+  readStoreLoginRights,
+  STORE_ACCESS_STATE,
+  type StoreAdminRefusal,
+  type StoreAdminStep,
+  type StoreLoginRights,
+  storeAccessRefusal,
+  storeTableRights,
+} from "./access.ts";
 export type { StoreConnector, StoreConnectorOptions, StoredRecord } from "./connector.ts";
 export type { Crypto } from "./crypto.ts";
 export { createCrypto, newSalt, requireSecret, SECRET_VARIABLE } from "./crypto.ts";

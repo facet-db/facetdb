@@ -60,6 +60,7 @@ import {
   type CliDeps,
   CliError,
   type CliIo,
+  databaseLabel,
   formatError,
   type OpenStore,
   runProgram,
@@ -576,16 +577,18 @@ export function processDeps(
       } catch (error) {
         return Promise.reject(error);
       }
-      return openStore(() =>
-        createStore({
-          url,
-          pgHost: env["PGHOST"],
-          secret,
-          clock,
-          connect: options?.connect ?? connect,
-          ...(options?.allowInsecure === true ? { allowInsecure: true } : {}),
-          ...(options?.warn === undefined ? {} : { warn: options.warn }),
-        }),
+      return openStore(
+        () =>
+          createStore({
+            url,
+            pgHost: env["PGHOST"],
+            secret,
+            clock,
+            connect: options?.connect ?? connect,
+            ...(options?.allowInsecure === true ? { allowInsecure: true } : {}),
+            ...(options?.warn === undefined ? {} : { warn: options.warn }),
+          }),
+        databaseLabel(url),
       );
     },
     provider: (config, plugins) => provider(config, env, run.stopSignal, plugins),

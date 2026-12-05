@@ -8,16 +8,20 @@ import {
   type QuestionSet,
 } from "@facetdb/core";
 import {
+  ADMIN_SEARCH_PATH,
   AmbiguousHostError,
   connectTimedOut,
+  createUsersStore,
   DOCTOR_CONNECT_TIMEOUT_S,
   deleteCursorsSql,
   LOCK_TIMEOUT,
   PlaintextUrlError,
   type PurgedSource,
+  planStoreAdminStep,
   planStoreStep,
   readResumeRows,
   readStoreLog,
+  readStoreLoginRights,
   rebuildStoreReviewQueue,
   requireTls,
   resumeRowsStatements,
@@ -26,17 +30,22 @@ import {
   SECRET_VARIABLE,
   type SqlConnect,
   STORE_NEWER_STATE,
+  type StoreAdminRefusal,
   StoreBusyError,
   type StoreLog,
+  StoreNotInstalledError,
   scriptLocks,
   serverDidNotAnswer,
   sourceIdOf,
+  storeAccessRefusal,
   storePurgeRefusal,
   storePurgeStatements,
   storeScript,
   storeVersion,
   transactionPooler,
+  type UsersStore,
 } from "@facetdb/postgres";
+import { hideSecrets, secretParts } from "@facetdb/server";
 import type { SourceConfig } from "../config/index.ts";
 import { type ClockReading, clockDoctorCheck, judgeStoreClock } from "./clock-skew.ts";
 import { databaseChanged, isPostgresUrl, schemeOf } from "./engines.ts";
@@ -538,14 +547,78 @@ export type StoreMigration = {
   readonly notes: readonly string[];
   /** Whether the login may create the store's tables; true when it is current (nothing to create). */
   readonly mayCreate: boolean;
+  /**
+   * The step as the `--store-admin-url` login runs it, for `DATABASE_URL`'s login: then `current`
+   * means nothing at all to run (the store current, its salt in, the login holding exactly what the
+   * worker uses), and the script holds the hand-over and the grants too.
+   */
+  readonly admin?: StoreAdminPart;
+};
+
+/** What the step under `--store-admin-url` does beside the store's migrations. */
+export type StoreAdminPart = {
+  /** `DATABASE_URL`'s login, as its server names it: the one the grants are for. */
+  readonly login: string;
+  /** Whether the store is behind this FacetDB (its migrations are in the script). */
+  readonly behind: boolean;
+  /** The store's objects the step takes from that login, in words. */
+  readonly handOver: readonly string[];
+  /** Whether the step grants: the login does not hold exactly what the worker uses yet. */
+  readonly grants: boolean;
 };
 
 /**
  * Whose connection string reaches the store for its step: `DATABASE_URL`'s when the store is its
  * own database, the admin's when it is the source's (the store's step runs on its own there too,
- * under the admin string the source's install runs with).
+ * under the admin string the source's install runs with), and the store admin's when
+ * `--store-admin-url` gives one.
  */
-export type StoreLogin = "store" | "admin";
+export type StoreLogin = "store" | "admin" | "store-admin";
+
+/** The flag that gives the store's own admin connection string. */
+export const STORE_ADMIN_FLAG = "--store-admin-url";
+
+/** The flag's own words, the same on migrate and uninstall. */
+export const STORE_ADMIN_OPTION = {
+  flags: `${STORE_ADMIN_FLAG} [url]`,
+  description:
+    "for a store in a database of its own: its owner's connection string, which runs the store's SQL while DATABASE_URL's login keeps only the worker's rights. Give the flag alone to type it hidden (a value here stays in your shell history). Used once, never stored",
+} as const;
+
+/** The same flag on `facetdb users`: the owner's string for the one write `add` or `remove` makes. */
+export const STORE_ADMIN_USERS_OPTION = {
+  flags: `${STORE_ADMIN_FLAG} [url]`,
+  description:
+    "add, remove: the store owner's connection string, when DATABASE_URL's login only reads the accounts. Give the flag alone to type it hidden (a value here stays in your shell history). Used once, never stored",
+} as const;
+
+/**
+ * The fix for a worker's login that cannot be left with only what the worker uses: a login of its
+ * own. The statement's password is a bare placeholder, so it cannot run as printed.
+ */
+const OWN_LOGIN_FIX = `give the worker its own login (create role facetdb_store login password <a long random password>), point DATABASE_URL at it, then run facetdb migrate ${STORE_ADMIN_FLAG}`;
+
+/** The same, in words alone, for doctor's line. */
+const OWN_LOGIN_WORDS = `give the worker its own login in DATABASE_URL, then run facetdb migrate ${STORE_ADMIN_FLAG}`;
+
+/**
+ * A session of the store admin's: one connection, its search path pinned to the catalog before any
+ * statement (nothing another login made in `public` stands in for a function the admin's SQL calls,
+ * CVE-2018-1058's pattern), used for the call and closed by the caller.
+ */
+export async function storeAdminSession(
+  connect: SqlConnect,
+  url: string,
+): Promise<ReturnType<SqlConnect>> {
+  const client = connect(url, { max: 1, lend: false });
+  try {
+    await client.query(`set search_path = ${ADMIN_SEARCH_PATH}`);
+  } catch (error) {
+    await client.close();
+    throw error;
+  }
+  return client;
+}
 
 function storeNewer(label: string, newest: number): CliError {
   return new CliError(
@@ -620,11 +693,18 @@ export const LOCK_WAIT = LOCK_TIMEOUT.replace(/^(\d+)s$/, "$1 s");
  * when the store is the source's own database).
  */
 export function storeLoginError(label: string, login: StoreLogin): CliError {
+  if (login === "store-admin") {
+    return new CliError(
+      "store-login",
+      `the login in ${STORE_ADMIN_FLAG} may not create the store's tables in ${label}; nothing was run`,
+      `give ${STORE_ADMIN_FLAG} the connection string of a login that may create tables in that database (its owner), then run facetdb migrate again`,
+    );
+  }
   return login === "store"
     ? new CliError(
         "store-login",
         `the login in DATABASE_URL may not create the store's tables in ${label}; nothing was run`,
-        "point DATABASE_URL at a login that may create tables in that database (its owner, as a free Supabase or Neon project gives you), then run facetdb migrate again",
+        `run facetdb migrate ${STORE_ADMIN_FLAG}; DATABASE_URL's login needs no right to create`,
       )
     : new CliError(
         "store-login",
@@ -648,37 +728,64 @@ export function requireStoreRunnable(store: StoreMigration, login: StoreLogin): 
  * The step stopped at its lock timeout, in FacetDB's words: which store table is busy and what to
  * do. Its one transaction rolled back, so nothing of it ran.
  */
-function storeBusy(error: StoreBusyError, label: string): CliError {
+function storeBusy(
+  error: StoreBusyError,
+  label: string,
+  /** The command to run again: `facetdb migrate`, with `--store-admin-url` when the step had it. */
+  again = "facetdb migrate",
+): CliError {
   if (error.migrating) {
     return new CliError(
       "store-busy",
       `another FacetDB is migrating the FacetDB store on ${label}, so this migration stopped waiting for it; nothing was run`,
-      "run facetdb migrate again once that one has finished",
+      `run ${again} again once that one has finished`,
     );
   }
   const table = error.table ?? "one of the store's tables";
   return new CliError(
     "store-busy",
     `another transaction holds ${table} on ${label}, so the FacetDB store's migration stopped waiting for it after ${LOCK_TIMEOUT}; nothing was run`,
-    `wait for that transaction to end, or end it (pg_stat_activity names it; pg_locks shows what it holds on ${table}), then run facetdb migrate again`,
+    `wait for that transaction to end, or end it (pg_stat_activity names it; pg_locks shows what it holds on ${table}), then run ${again} again`,
   );
 }
 
 /**
  * Opens the store's services for any command (main.ts's `deps.store`, the one door every command's
- * store passes): a store that is behind this FacetDB is migrated as it opens (`migrateStore`), and a
- * migration that stopped at its lock timeout reaches the user as `store-busy` in words true of
- * whatever command opened it, never as an unexpected error.
+ * store passes): a store that is behind this FacetDB is migrated as it opens (`migrateStore`), and
+ * a migration that stopped at its lock timeout reaches the user as `store-busy` in words true of
+ * whatever command opened it, never as an unexpected error. A store that is behind while
+ * `DATABASE_URL`'s login may not create tables (the store installed with `--store-admin-url`, then
+ * a FacetDB that brings a store migration) is `store-not-current`, with the migrate that brings it
+ * up to date. `label` is the store's `host/db`.
  */
-export async function openStore<T>(open: () => Promise<T>): Promise<T> {
+export async function openStore<T>(open: () => Promise<T>, label: string): Promise<T> {
   try {
     return await open();
   } catch (error) {
     if (error instanceof StoreBusyError) {
       throw storeOpenBusy(error);
     }
+    if (error instanceof StoreNotInstalledError) {
+      throw storeOpenBehind(error.found, label);
+    }
     throw error;
   }
+}
+
+/**
+ * A store this command may not bring up to date as it opens: `DATABASE_URL`'s login only uses the
+ * store's tables, and a migrate as the store's owner must run first. Nothing was changed.
+ */
+export function storeOpenBehind(found: number, label: string): CliError {
+  const state =
+    found === 0
+      ? "is not installed"
+      : `is at schema version ${found}, behind this FacetDB (${SCHEMA_VERSION})`;
+  return new CliError(
+    "store-not-current",
+    `the FacetDB store on ${label} ${state}, and the login in DATABASE_URL may not create tables to bring it up to date; nothing was changed`,
+    `run facetdb migrate as the store's owner (with ${STORE_ADMIN_FLAG} when the store has a database of its own), then run this command again`,
+  );
 }
 
 /** A store that could not be brought up to date as it opened: what held it, and what to do. */
@@ -743,6 +850,356 @@ export async function runStoreMigration(
 }
 
 /**
+ * The store admin's connection string's parts, hidden from outside words (a driver's, a server's):
+ * the whole string, its password as written and decoded, every credential in its query, its user
+ * and its host, each in every form `hideSecrets` knows (JSON, URL-encoded, base64). The string is
+ * used for one run and never shown back.
+ */
+export function storeAdminHide(url: string): (text: string) => string {
+  const parts = secretParts(url);
+  return (text) => hideSecrets(text, parts);
+}
+
+/**
+ * The net over FacetDB's own words of a run that was given `--store-admin-url`: every part of the
+ * string that is never an ordinary word (the whole string, a password of 8 characters or more, in
+ * every form) hidden from an error's message and fix, so not even a sentence of FacetDB's can carry
+ * it. A raw error is reworded through the full hide first.
+ */
+export function netStoreAdmin(error: unknown, url: string): unknown {
+  const parts = secretParts(url).filter((part) => !part.bounded);
+  const net = (text: string) => hideSecrets(text, parts);
+  if (error instanceof CliError) {
+    return new CliError(error.code, net(error.message), net(error.fix), error.exit, error.details);
+  }
+  return new Error(
+    net(storeAdminHide(url)(error instanceof Error ? error.message : String(error))),
+  );
+}
+
+/**
+ * Refuses a store admin connection string FacetDB may not use, before anything connects with it:
+ * one that is not a Postgres connection string (the store is always a Postgres), one whose host
+ * cannot be read for sure, one that would carry its password to another machine without TLS. The
+ * words never quote the string.
+ */
+export function requireUsableStoreAdminUrl(
+  url: string,
+  allowInsecure: boolean | undefined,
+  pgHost: string | undefined,
+): void {
+  if (!isPostgresUrl(url)) {
+    throw new CliError(
+      "store-admin-url",
+      `the connection string given to ${STORE_ADMIN_FLAG} is not a Postgres one, and the FacetDB store is always a Postgres; nothing was connected`,
+      `give ${STORE_ADMIN_FLAG} the store's database as postgres://user:password@host/database, logged in as a login that may create tables there (its owner)`,
+    );
+  }
+  const subject = `the connection string in ${STORE_ADMIN_FLAG}`;
+  const refusal = tlsRefusal(url, allowInsecure, pgHost);
+  if (refusal === undefined) {
+    return;
+  }
+  if (refusal === "invalid" || refusal === "ambiguous") {
+    throw new CliError(
+      "store-admin-url",
+      refusal === "invalid"
+        ? `${subject} is not a connection string; nothing was connected`
+        : `${subject} ${AMBIGUOUS}; nothing was connected`,
+      refusal === "invalid"
+        ? `give ${STORE_ADMIN_FLAG} postgres://user:password@host/database`
+        : ambiguousFix(subject),
+    );
+  }
+  throw new CliError(
+    "admin-url-tls",
+    `${reaches(subject, refusal)}, so its password would travel in the clear; no connection was made`,
+    fixFor(subject, refusal.viaPgHost),
+  );
+}
+
+/**
+ * `--store-admin-url` with the store in the source's own database: the admin connection string
+ * runs the store's statements there, so the flag has nothing to do. Refused before it is asked for.
+ */
+export function storeAdminShared(command: "migrate" | "uninstall"): CliError {
+  return new CliError(
+    "store-admin-url",
+    `${STORE_ADMIN_FLAG} is for a FacetDB store in a database of its own, and DATABASE_URL names the source's own database here, where the admin connection string runs the store's statements; nothing was run`,
+    `run facetdb ${command} without ${STORE_ADMIN_FLAG}`,
+  );
+}
+
+/**
+ * Proves the store admin's connection string reaches the store `DATABASE_URL` names, by the store's
+ * mark (`askSameDatabase`: two connections, one live database), never by comparing the strings'
+ * text: a pooler's host, an address for a name or another port to the same server is the same
+ * database, and the same host and database name on another server is not. Then reads the login
+ * `DATABASE_URL` logs in as, from its server (`current_user`): the one the store's grants are for.
+ * Refuses, naming both databases by `host/db` and never a password, when they are two or cannot be
+ * asked.
+ */
+export async function storeAdminLogin(
+  connect: SqlConnect,
+  random: () => number,
+  adminUrl: string,
+  storeUrl: string,
+): Promise<string> {
+  const hide = storeAdminHide(adminUrl);
+  // The string's own login first, so a refused password or an unreachable host is said of it, in
+  // the server's words through the string's hide (a quoted user cut out), never as the mark's.
+  const probe = connect(adminUrl, {
+    max: 1,
+    lend: false,
+    connectTimeoutSeconds: MARK_WAIT_MS / 1000,
+  });
+  try {
+    await within(MARK_WAIT_MS, probe.query("select 1"));
+  } catch (error) {
+    throw new CliError(
+      "store-admin-url",
+      `the ${STORE_ADMIN_FLAG} login could not connect to ${databaseLabel(adminUrl)} (${driverWords(serverWords(error) ?? "it could not be reached", hide)}); nothing was run`,
+      `check the user, password, host and port in the ${STORE_ADMIN_FLAG} connection string, then run the command again`,
+    );
+  } finally {
+    await probe.close();
+  }
+  const answer = await askSameDatabase(connect, random, adminUrl, storeUrl);
+  if (answer.kind === "different") {
+    throw new CliError(
+      "store-admin-database",
+      `${STORE_ADMIN_FLAG} reaches ${databaseLabel(adminUrl)}, and DATABASE_URL names the FacetDB store on ${databaseLabel(storeUrl)}: two databases; nothing was run`,
+      `give ${STORE_ADMIN_FLAG} a connection string to the database DATABASE_URL names, as a login that may create tables there (its owner)`,
+    );
+  }
+  if (answer.kind === "unknown") {
+    // Its words name a database by `host/db` and quote the server: only what is never an ordinary
+    // word of the string (its password, the whole string) is hidden, so the names stay readable.
+    const net = (text: string) =>
+      hideSecrets(
+        text,
+        secretParts(adminUrl).filter((part) => !part.bounded),
+      );
+    throw new CliError(
+      "store-admin-database",
+      `FacetDB could not ask whether ${STORE_ADMIN_FLAG} reaches the FacetDB store DATABASE_URL names (${databaseLabel(storeUrl)}): ${net(answer.why)}; nothing was run`,
+      "check that both connection strings reach the store's database with their user and password, then run the command again",
+    );
+  }
+  const client = connect(storeUrl, { max: 1, lend: false });
+  try {
+    const [row] = await client.query("select current_user::text as login");
+    const login = row?.["login"];
+    if (typeof login !== "string") {
+      throw new Error("current_user came back as no text");
+    }
+    return login;
+  } finally {
+    await client.close();
+  }
+}
+
+/** Who runs the statements that take a right back: only its grantor, or the object's owner, may. */
+const GRANTOR_RUNS = "as the role that granted or owns each, run: ";
+
+/**
+ * The fix for rights the step cannot take back: the attributes call for a login of its own; each
+ * other right is taken back by its object's owner, with the statement read from the catalog (or, for
+ * a right only a predefined role gives, by taking the login out of it).
+ */
+function excessFix(
+  rights: readonly { readonly fix: string | null }[],
+  attributes: boolean,
+): string {
+  if (attributes) {
+    return OWN_LOGIN_FIX;
+  }
+  const fixes = [...new Set(rights.flatMap((right) => (right.fix === null ? [] : [right.fix])))];
+  const rest = rights.some((right) => right.fix === null)
+    ? "; take the login out of the role that gives the rest"
+    : "";
+  return `${GRANTOR_RUNS}${fixes.join("; ")}${rest}; then run facetdb migrate ${STORE_ADMIN_FLAG} again`;
+}
+
+/** A refusal of the step under `--store-admin-url`, before anything runs, in words. */
+function storeAdminRefused(refusal: StoreAdminRefusal): CliError {
+  switch (refusal.kind) {
+    case "same-login":
+      return new CliError(
+        "store-admin-login",
+        `${STORE_ADMIN_FLAG} logs in as ${refusal.login}, the login in DATABASE_URL, so that login would keep every right on the store; nothing was run`,
+        OWN_LOGIN_FIX,
+      );
+    case "superuser":
+      return new CliError(
+        "store-admin-login",
+        `the login in DATABASE_URL (${refusal.login}) is a superuser, so it may change anything in the store whatever is granted; nothing was run`,
+        OWN_LOGIN_FIX,
+      );
+    case "member":
+      return new CliError(
+        "store-admin-login",
+        `the login in DATABASE_URL (${refusal.login}) is a member of the ${STORE_ADMIN_FLAG} login's role, so it holds every right that login holds; nothing was run`,
+        OWN_LOGIN_FIX,
+      );
+    case "owns-database":
+      return new CliError(
+        "store-admin-login",
+        `the login in DATABASE_URL (${refusal.login}) owns the database ${refusal.database}, so it may always create there; nothing was run`,
+        OWN_LOGIN_FIX,
+      );
+    case "other-owner":
+      return new CliError(
+        "store-admin-login",
+        `${refusal.objects.join(", ")} ${refusal.objects.length === 1 ? "belongs" : "belong"} to ${refusal.owner}, and the ${STORE_ADMIN_FLAG} login is neither ${refusal.owner} nor a member of it, so it may not grant on them; nothing was run`,
+        `give ${STORE_ADMIN_FLAG} the connection string of ${refusal.owner}, the store's owner`,
+      );
+    case "excess":
+      return new CliError(
+        "store-admin-login",
+        `the login in DATABASE_URL (${refusal.login}) may do more than the worker needs, and this step cannot take it back: ${refusal.rights.map((right) => right.words).join("; ")}; nothing was run`,
+        excessFix(refusal.rights, refusal.attributes),
+      );
+  }
+}
+
+/** A raw failure while the store admin's login read the store, in words with nothing of the string. */
+function storeAdminUnread(error: unknown, label: string, hide: (text: string) => string): unknown {
+  if (error instanceof CliError) {
+    return error;
+  }
+  return new CliError(
+    "store-admin-url",
+    `the FacetDB store on ${label} could not be read as the ${STORE_ADMIN_FLAG} login: ${driverWords(rawWords(error), hide)}; nothing was run`,
+    `check the user and password in the ${STORE_ADMIN_FLAG} connection string, then run the command again`,
+  );
+}
+
+/**
+ * The store's step as the `--store-admin-url` login runs it, read and nothing else, for
+ * `DATABASE_URL`'s `login`: the hand-over of what that login owns, the store's migrations when it
+ * is behind, the salt when there is none, the grants that leave the login exactly what the worker
+ * uses, and the guard, in one script; `current` when there is nothing at all to run. `label` is the
+ * store's `host/db` as `DATABASE_URL` names it. A store newer than this FacetDB, and a login the
+ * step could not leave with only what the worker uses, are refused here, before the confirmation.
+ */
+export async function showStoreAdminMigration(
+  connect: SqlConnect,
+  adminUrl: string,
+  storeUrl: string,
+  login: string,
+): Promise<StoreMigration> {
+  const label = databaseLabel(storeUrl);
+  const asLogin = connect(storeUrl);
+  let client: ReturnType<SqlConnect> | undefined;
+  try {
+    client = await storeAdminSession(connect, adminUrl);
+    const step = await planStoreAdminStep(client.query, login, { asLogin: asLogin.query });
+    if (step.kind === "newer") {
+      throw storeNewer(label, step.newest);
+    }
+    if (step.kind === "refused") {
+      throw storeAdminRefused(step.refusal);
+    }
+    const admin = { login, behind: step.behind, handOver: step.handOver, grants: step.grants };
+    return step.statements.length === 0
+      ? { label, current: true, script: "", statements: [], notes: [], mayCreate: true, admin }
+      : {
+          label,
+          current: false,
+          script: storeScript(step.statements),
+          statements: step.statements,
+          notes: step.notes,
+          mayCreate: step.mayCreate,
+          admin,
+        };
+  } catch (error) {
+    throw storeAdminUnread(error, label, storeAdminHide(adminUrl));
+  } finally {
+    await Promise.allSettled([client?.close(), asLogin.close()]);
+  }
+}
+
+/**
+ * Runs the step `showStoreAdminMigration` showed, as shown, in one transaction: planned again first
+ * and run only when its script is the one printed. Every failure is said in FacetDB's words with
+ * nothing of the string in them, and the transaction rolled back whole: the guard's findings (what
+ * the login could still do), a statement the admin was refused, the store's lock.
+ */
+export async function runStoreAdminMigration(
+  connect: SqlConnect,
+  adminUrl: string,
+  storeUrl: string,
+  shown: StoreMigration & { readonly admin: StoreAdminPart },
+): Promise<void> {
+  const hide = storeAdminHide(adminUrl);
+  const asLogin = connect(storeUrl);
+  const kept = "nothing of the step was kept";
+  const again_ = `facetdb migrate ${STORE_ADMIN_FLAG}`;
+  let client: ReturnType<SqlConnect> | undefined;
+  try {
+    client = await storeAdminSession(connect, adminUrl);
+    const again = await planStoreAdminStep(client.query, shown.admin.login, {
+      asLogin: asLogin.query,
+    });
+    if (again.kind === "newer") {
+      throw storeNewer(shown.label, again.newest);
+    }
+    if (again.kind === "refused") {
+      throw storeAdminRefused(again.refusal);
+    }
+    if (storeScript(again.statements) !== shown.script) {
+      throw databaseChanged();
+    }
+    requireStoreRunnable({ ...shown, mayCreate: again.mayCreate }, "store-admin");
+    await runStoreStep(client, again.statements);
+  } catch (error) {
+    if (error instanceof CliError) {
+      throw error;
+    }
+    if (error instanceof StoreBusyError) {
+      throw storeBusy(error, shown.label, again_);
+    }
+    const refused = storeAccessRefusal(error);
+    if (refused !== undefined) {
+      throw new CliError(
+        "store-admin-login",
+        `after the grants, the login in DATABASE_URL (${shown.admin.login}) may still do more than the worker needs: ${refused.found}; ${kept}`,
+        refused.fixes.length === 0
+          ? OWN_LOGIN_FIX
+          : `${GRANTOR_RUNS}${refused.fixes.join("; ")}; then run ${again_} again`,
+      );
+    }
+    if (
+      client !== undefined &&
+      error instanceof Error &&
+      "code" in error &&
+      error.code === STORE_NEWER_STATE
+    ) {
+      const found = await storeVersion(client.query);
+      throw storeNewer(shown.label, found.kind === "found" ? found.newest : 0);
+    }
+    if (error instanceof Error && "code" in error && error.code === INSUFFICIENT_PRIVILEGE) {
+      throw new CliError(
+        "store-admin-login",
+        `the ${STORE_ADMIN_FLAG} login was refused a statement of the store's step on ${shown.label}: ${driverWords(rawWords(error), hide)}; ${kept}`,
+        `give ${STORE_ADMIN_FLAG} the store tables' owner, or a login that may act as ${shown.admin.login} and create in the database`,
+      );
+    }
+    throw new CliError(
+      "store-admin-url",
+      `the FacetDB store's step on ${shown.label} stopped: ${driverWords(rawWords(error), hide)}; ${kept}`,
+      `fix what the message says, then run ${again_} again`,
+    );
+  } finally {
+    await Promise.allSettled([client?.close(), asLogin.close()]);
+  }
+}
+
+/** SQLSTATE `insufficient_privilege`: the server refused the login a statement. */
+const INSUFFICIENT_PRIVILEGE = "42501";
+
+/**
  * Once the store holds the review queue (migration 6), the records decided needs_review before it
  * existed get their cards from the decision log, once per project of the store
  * (`rebuildStoreReviewQueue`). `questionSets` maps each of the project's sources, by store id, to
@@ -795,24 +1252,97 @@ export async function showStoreUninstall(
   url: string,
   source: PurgedSource,
   purge: boolean,
+  /** Whose login `url` is: `DATABASE_URL`'s, or the `--store-admin-url` one. */
+  login: "store" | "store-admin" = "store",
+  /** The store's `host/db` as `DATABASE_URL` names it; `url`'s own by default. */
+  label: string = databaseLabel(url),
 ): Promise<StoreUninstall | undefined> {
-  const client = connect(url);
+  // The store admin's reads run in a session pinned to the catalog.
+  const client = login === "store-admin" ? await storeAdminSession(connect, url) : connect(url);
   try {
     const resumeRows = await readResumeRows(client.query, source.id);
     if (!purge && resumeRows.length === 0) {
       return undefined;
     }
+    await requireStoreDeletes(client.query, source.name, purge, login, label);
     const statements = [
       ...(purge ? storePurgeStatements(source) : []),
       ...resumeRowsStatements(source.id),
     ];
     return {
-      label: databaseLabel(url),
+      label,
       statements,
       script: storeScript(statements),
       log: purge ? await readStoreLog(client.query, source.id) : undefined,
       resumeRows,
     };
+  } finally {
+    await client.close();
+  }
+}
+
+/** The store tables uninstall's store part deletes from: the purge's, then the resume rows'. */
+const PURGED_TABLES = [
+  "decisions",
+  "question_set_versions",
+  "question_sets_in_force",
+  "reviews",
+  "sources",
+] as const;
+
+/**
+ * Refuses, before the confirmation, a store part the login may not run: a store installed with
+ * `--store-admin-url` leaves `DATABASE_URL`'s login no right to delete from the append-only logs
+ * nor the set in force, so its purge would fail half-way through the run, after the source's side
+ * was gone. Only the tables present are asked about.
+ */
+async function requireStoreDeletes(
+  query: ReturnType<SqlConnect>["query"],
+  source: string,
+  purge: boolean,
+  login: "store" | "store-admin",
+  label: string,
+): Promise<void> {
+  const tables = [...(purge ? PURGED_TABLES : []), "cursors"];
+  const [row] = await query(
+    `select pg_catalog.string_agg(t, ', ' order by t collate "C") as denied from unnest($1::text[]) t
+      where pg_catalog.to_regclass('facetdb.' || t) is not null
+        and not pg_catalog.has_table_privilege(pg_catalog.to_regclass('facetdb.' || t), 'DELETE')`,
+    [tables],
+  );
+  const denied = row?.["denied"];
+  if (typeof denied !== "string") {
+    return;
+  }
+  const what = purge
+    ? `the decision log of source ${source}`
+    : `the resume rows of source ${source}`;
+  throw login === "store"
+    ? new CliError(
+        "store-login",
+        `the login in DATABASE_URL may not delete ${what} from the FacetDB store on ${label} (it may not delete from ${denied}); nothing was changed`,
+        `run facetdb uninstall${purge ? " --purge" : ""} ${STORE_ADMIN_FLAG}`,
+      )
+    : new CliError(
+        "store-login",
+        `the login in ${STORE_ADMIN_FLAG} may not delete ${what} from the FacetDB store on ${label} (it may not delete from ${denied}); nothing was changed`,
+        `give ${STORE_ADMIN_FLAG} the store tables' owner`,
+      );
+}
+
+/**
+ * The reviewer accounts as the store admin's login reads and writes them (a store installed with
+ * `--store-admin-url` leaves `DATABASE_URL`'s login select alone on `facetdb.users`), in a session
+ * pinned to the catalog, for the one call, then closed.
+ */
+export async function withStoreAdminUsers<T>(
+  connect: SqlConnect,
+  adminUrl: string,
+  work: (users: UsersStore) => Promise<T>,
+): Promise<T> {
+  const client = await storeAdminSession(connect, adminUrl);
+  try {
+    return await work(createUsersStore(client));
   } finally {
     await client.close();
   }
@@ -832,8 +1362,10 @@ export async function runStoreUninstall(
   connect: SqlConnect,
   url: string,
   part: StoreUninstall,
+  /** Whose login `url` is: the store admin's runs in a session pinned to the catalog. */
+  login: "store" | "store-admin" = "store",
 ): Promise<void> {
-  const client = connect(url);
+  const client = login === "store-admin" ? await storeAdminSession(connect, url) : connect(url);
   try {
     await client.transaction(async (query) => {
       for (const statement of part.statements) {
@@ -997,6 +1529,82 @@ export async function storeCheck(
     // A server that let the connection time out is asked nothing more in the run.
     return connectTimedOut(error) ? { ...unread, silent: true } : unread;
   }
+}
+
+/** The doctor check's name: its page is `doctor-store-rights`. */
+export const STORE_RIGHTS_CHECK = "store-rights";
+
+/** The words for a list: `a`, `a and b`, `a, b and c`. */
+function listed(items: readonly string[]): string {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+/**
+ * Whether the login in `DATABASE_URL`, a store in a database of its own, may do more there than the
+ * worker uses, read from the catalog as that very login (`readStoreLoginRights`): a superuser, the
+ * database's owner, a right to create in the database or in the store's schema, the store's tables
+ * its own. A warning, never a failure: undefined when it may only use the tables, and a warning
+ * that says it could not tell when the catalog could not be read.
+ */
+export async function storeRightsCheck(
+  connect: SqlConnect,
+  url: string,
+  env: Env,
+  hide: DoctorHide,
+): Promise<DoctorCheck | undefined> {
+  const warn = (detail: string, fix: string): DoctorCheck => ({
+    name: STORE_RIGHTS_CHECK,
+    status: "warn",
+    detail,
+    fix,
+  });
+  let rights: Awaited<ReturnType<typeof readStoreLoginRights>>;
+  try {
+    rights = await withConnection(connect, url, readStoreLoginRights);
+  } catch (error) {
+    return warn(
+      `could not tell what DATABASE_URL's login may do: ${doctorWords(error, url, env, hide)}`,
+      "run facetdb doctor again once the store answers",
+    );
+  }
+  if (rights.superuser) {
+    return warn(
+      "DATABASE_URL's login is a superuser, far more than the worker needs",
+      OWN_LOGIN_WORDS,
+    );
+  }
+  const ATTRIBUTE_WORDS: Readonly<Record<string, string>> = {
+    CREATEROLE: "may create roles",
+    CREATEDB: "may create databases",
+    REPLICATION: "may replicate the database",
+  };
+  const causes = [
+    ...rights.attributes.map((attribute) => ATTRIBUTE_WORDS[attribute] ?? `has ${attribute}`),
+    ...(rights.ownsDatabase
+      ? [`owns the database ${rights.database}`]
+      : rights.onDatabase
+        ? [`may create schemas in ${rights.database}`]
+        : []),
+    ...(rights.schemas.length === 0
+      ? []
+      : [
+          `may create tables in ${rights.schemas.length === 1 ? "schema" : "schemas"} ${listed(rights.schemas)}`,
+        ]),
+    ...(rights.owned > 0 ? [`owns ${rights.owned} of the store's objects`] : []),
+    // An owner's rights come with what it owns: counted only when it owns nothing.
+    ...(rights.owned === 0 && rights.extra > 0
+      ? [`holds ${rights.extra} ${rights.extra === 1 ? "right" : "rights"} the worker does not use`]
+      : []),
+  ];
+  if (causes.length === 0) {
+    return undefined;
+  }
+  return warn(
+    `DATABASE_URL's login ${listed(causes)}; the worker needs only the store's tables`,
+    rights.attributes.length > 0 || rights.ownsDatabase
+      ? OWN_LOGIN_WORDS
+      : `run facetdb migrate ${STORE_ADMIN_FLAG}; it takes these back or says who must`,
+  );
 }
 
 const STORE_POOLER_FIX =

@@ -25,15 +25,19 @@ export {
   // postgres.js itself: doctor's test on a real socket proves its connect timeout reaches it.
   connectPostgres,
   createStore,
+  // What the store's step under --store-admin-url grants DATABASE_URL's login.
+  expectedStorePrivileges,
   // The trigger install's statements and the polling dialect: `facetdb types` ties its column
   // nullability to them (types-install.test.ts).
   installSql,
+  listStorePrivileges,
   migrate,
   pgliteClient,
   postgresDialect,
   type SqlClient,
   type SqlConnect,
   type Store,
+  StoreNotInstalledError,
   sourceIdOf,
   // The store's step as migrate prints and runs it: migrate.test.ts compares with it.
   storeScript,
@@ -172,6 +176,13 @@ export function storeAtVersions(
     }
     if (text.includes("to_regclass('facetdb.sources')")) {
       return Promise.resolve([{ present: false }]);
+    }
+    // doctor's store rights: a login that only uses the store's tables, so nothing beyond.
+    if (text.includes("r.rolsuper as superuser")) {
+      return Promise.resolve([{ superuser: false, database: "store", owns_database: false }]);
+    }
+    if (text.includes("pg_catalog.aclexplode(")) {
+      return Promise.resolve([]);
     }
     // The lock list's reads of a store behind: it holds every table already, and none of the step's
     // conditions (an index, a column missing) holds, so its step locks nothing.

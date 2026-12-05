@@ -25,11 +25,18 @@ import {
   rebuildReviewCards,
   requireStoreRunnable,
   requireStoreUrl,
+  runStoreAdminMigration,
   runStoreMigration,
+  STORE_ADMIN_FLAG,
+  STORE_ADMIN_OPTION,
   type StoreLogin,
   type StoreMigration,
   sameDatabase,
+  showStoreAdminMigration,
   showStoreMigration,
+  storeAdminHide,
+  storeAdminLogin,
+  storeAdminShared,
   storeSecretWarning,
   storeSharedFor,
   storeSourceId,
@@ -40,10 +47,13 @@ import {
   adminRun,
   engineTarget,
   loadProjectConfig,
+  nettingStoreAdmin,
   type ProjectRef,
   projectRef,
   questionSetOf,
   readsNoTable,
+  type StoreAdminGiven,
+  storeAdminUrl,
   type TableTarget,
   tableTargets,
   variableOf,
@@ -76,6 +86,8 @@ import {
 type MigrateOptions = {
   readonly config: string;
   readonly adminUrl?: string;
+  /** The store's own admin string; `true` when the flag is given alone (it is asked for). */
+  readonly storeAdminUrl?: string | true;
   readonly source?: string;
   readonly yes: boolean;
   readonly prune: boolean;
@@ -503,6 +515,142 @@ async function runAsShown(
 export const STORE_CURRENT = "-- the FacetDB store is current: nothing to run there";
 
 /**
+ * The store's step as shown and where it runs: on `storeUrl` (`DATABASE_URL`, or the admin string
+ * for a shared store), or, with `--store-admin-url`, as that login, which is first shown to reach
+ * the very database `DATABASE_URL` names, and whose step also gives `DATABASE_URL`'s login exactly
+ * what the worker uses.
+ */
+type StoreStep = {
+  readonly store: StoreMigration;
+  /** The string the step and migrate's other store work run with. */
+  readonly stepUrl: string;
+  /** The store admin's string, when given. */
+  readonly storeAdmin: string | undefined;
+  /** `DATABASE_URL` (or the admin string, for a shared store). */
+  readonly storeUrl: string;
+};
+
+async function showStoreStep(
+  deps: CommandContext<MigrateOptions>["deps"],
+  storeUrl: string,
+  storeAdmin: string | undefined,
+): Promise<StoreStep> {
+  if (storeAdmin === undefined) {
+    return {
+      store: await showStoreMigration(deps.connect, storeUrl),
+      stepUrl: storeUrl,
+      storeAdmin,
+      storeUrl,
+    };
+  }
+  const login = await storeAdminLogin(deps.connect, deps.random, storeAdmin, storeUrl);
+  return {
+    store: await showStoreAdminMigration(deps.connect, storeAdmin, storeUrl, login),
+    stepUrl: storeAdmin,
+    storeAdmin,
+    storeUrl,
+  };
+}
+
+/** The store's step under its `-- store:` header, before the confirmation, with what it does to the login. */
+function printStoreStep(print: (text: string) => void, store: StoreMigration): void {
+  const admin = store.admin;
+  if (admin === undefined) {
+    print(`-- store: ${store.label}`);
+    print(store.current ? STORE_CURRENT : store.script);
+    return;
+  }
+  print(`-- store: ${store.label}, as the ${STORE_ADMIN_FLAG} login`);
+  if (store.current) {
+    print(
+      `-- the FacetDB store is current, and DATABASE_URL's login (${admin.login}) holds only the worker's rights in it: nothing to run`,
+    );
+    return;
+  }
+  print(store.script);
+  if (admin.handOver.length > 0) {
+    print(
+      noteLine(
+        `DATABASE_URL's login (${admin.login}) owns ${admin.handOver.length} of the store's objects; this step gives them to the ${STORE_ADMIN_FLAG} login`,
+      ),
+    );
+  }
+  if (admin.grants) {
+    print(
+      noteLine(
+        `after this step, DATABASE_URL's login (${admin.login}) holds only the worker's rights in the store, and may create no table, schema, role or database (temporary tables aside)`,
+      ),
+    );
+  }
+}
+
+/** What the store's step did, said once it ran. */
+function storeRanLine(store: StoreMigration): string {
+  const admin = store.admin;
+  if (admin === undefined) {
+    return `Migrated the FacetDB store on ${store.label}.`;
+  }
+  const done = [
+    ...(admin.behind ? [`migrated the FacetDB store on ${store.label}`] : []),
+    ...(admin.handOver.length > 0
+      ? [
+          `gave the ${STORE_ADMIN_FLAG} login the ${admin.handOver.length} store objects ${admin.login} owned`,
+        ]
+      : []),
+    ...(admin.grants
+      ? [`left DATABASE_URL's login (${admin.login}) only the worker's rights in the store`]
+      : []),
+  ];
+  const said =
+    done.length === 0 ? [`put the install's salt in the FacetDB store on ${store.label}`] : done;
+  const sentence =
+    said.length < 2 ? said.join("") : `${said.slice(0, -1).join(", ")} and ${said.at(-1)}`;
+  return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`;
+}
+
+/** What a current store's step says at the run: nothing ran there. */
+function storeCurrentLine(store: StoreMigration): string {
+  return store.admin === undefined
+    ? `The FacetDB store on ${store.label} was current: nothing ran there.`
+    : `The FacetDB store on ${store.label} was current, and DATABASE_URL's login (${store.admin.login}) held only the worker's rights in it: nothing ran there.`;
+}
+
+/** Runs the store's step shown, as the login that showed it. */
+async function runStoreStepShown(
+  deps: CommandContext<MigrateOptions>["deps"],
+  step: StoreStep,
+  login: StoreLogin,
+): Promise<void> {
+  const { store, storeAdmin, stepUrl } = step;
+  if (store.admin !== undefined && storeAdmin !== undefined) {
+    await runStoreAdminMigration(deps.connect, storeAdmin, step.storeUrl, {
+      ...store,
+      admin: store.admin,
+    });
+    return;
+  }
+  await runStoreMigration(deps.connect, stepUrl, store, login);
+}
+
+/** The store's part of `--json`: the step, and with `--store-admin-url` the login it grants to. */
+function storeSummary(store: StoreMigration, applied: boolean, locks: PlanLocks) {
+  return {
+    database: store.label,
+    current: store.current,
+    sql: store.script,
+    applied: applied && !store.current,
+    locks,
+    ...(store.admin === undefined
+      ? {}
+      : {
+          grantsTo: store.admin.login,
+          grants: store.admin.grants,
+          handedOver: store.admin.handOver,
+        }),
+  };
+}
+
+/**
  * A source's failure once the store's own migration has committed: the source's words, without the
  * "nothing was run" no longer true of the run, then what ran before it and stays, so nobody
  * believes the store is where it was. The next migrate finds the store current and runs the
@@ -631,18 +779,27 @@ async function migrateStoreAlone(
   context: Pick<CommandContext<MigrateOptions>, "options" | "deps" | "print">,
   config: ProjectConfig,
   project: ProjectRef,
+  given: StoreAdminGiven,
 ) {
   const { options, deps, print } = context;
-  const storeUrl = requireStoreUrl(deps.env, options.allowInsecure === true);
-  const store = await showStoreMigration(deps.connect, storeUrl);
-  print(`-- store: ${store.label}`);
-  print(store.current ? STORE_CURRENT : store.script);
+  const allowInsecure = options.allowInsecure === true;
+  const storeUrl = requireStoreUrl(deps.env, allowInsecure);
+  const storeAdmin =
+    options.storeAdminUrl === undefined
+      ? undefined
+      : await storeAdminUrl(deps, options.storeAdminUrl, allowInsecure);
+  given.storeAdmin = storeAdmin;
+  const step = await showStoreStep(deps, storeUrl, storeAdmin);
+  const { store } = step;
+  const login: StoreLogin = storeAdmin === undefined ? "store" : "store-admin";
+  printStoreStep(print, store);
   for (const note of store.notes) {
     print(noteLine(note));
   }
   // What the store's step locks, as the full run says it: an index built on the decision log holds
-  // off the workers' writes to it.
-  const hide = (text: string) => plainMessage(text, [storeUrl]);
+  // off the workers' writes to it. Read through DATABASE_URL, which reads the store in every setup:
+  // a store admin may not use a schema whose objects its step takes over.
+  const hide = storeHide([storeUrl], storeAdmin);
   const storeLocks = hidden(await storeStepLocks(deps.connect, storeUrl, store), hide);
   printLocks(print, lockSection(storeLocks, [], "postgres", hide));
   const secretWarning = storeSecretWarning(deps.env);
@@ -652,13 +809,7 @@ async function migrateStoreAlone(
   const summary = (applied: boolean) => ({
     ok: true,
     dryRun: options.dryRun,
-    store: {
-      database: store.label,
-      current: store.current,
-      sql: store.script,
-      applied: applied && !store.current,
-      locks: storeLocks,
-    },
+    store: storeSummary(store, applied, storeLocks),
     sources: [],
   });
   if (options.dryRun) {
@@ -666,17 +817,33 @@ async function migrateStoreAlone(
     return summary(false);
   }
   if (store.current) {
-    print(`The FacetDB store on ${store.label} was current: nothing ran there.`);
+    print(storeCurrentLine(store));
   } else {
-    requireStoreRunnable(store, "store");
+    requireStoreRunnable(store, login);
     if (!options.yes) {
       await confirmRun(deps, store.label);
     }
-    await runStoreMigration(deps.connect, storeUrl, store, "store");
-    print(`Migrated the FacetDB store on ${store.label}.`);
+    await runStoreStepShown(deps, step, login);
+    print(storeRanLine(store));
   }
+  // As DATABASE_URL's login, whose rights cover it: the store admin runs nothing but its step.
   await listWaitingCards(context, storeUrl, project, config);
   return summary(true);
+}
+
+/**
+ * A hide for words that may quote a connection string (a lock list that could not be made): each of
+ * `urls` blanked, and with `--store-admin-url` every part of that string too.
+ */
+function storeHide(
+  urls: readonly (string | undefined)[],
+  storeAdmin: string | undefined,
+): (text: string) => string {
+  const adminHide = storeAdmin === undefined ? undefined : storeAdminHide(storeAdmin);
+  return (text) => {
+    const plain = plainMessage(text, [...urls, storeAdmin]);
+    return adminHide === undefined ? plain : adminHide(plain);
+  };
 }
 
 export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
@@ -696,13 +863,15 @@ export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
     { flags: "--source <name>", description: "install only this source" },
     { flags: "--yes", description: "run the printed SQL without asking" },
     { flags: "--prune", description: "also drop the answer columns of questions you removed" },
+    STORE_ADMIN_OPTION,
     ALLOW_INSECURE_OPTION,
   ],
-  run: async ({ options, deps, print }) => {
+  // Whatever stops the run, nothing of the store admin's string is in its words.
+  run: nettingStoreAdmin(async ({ options, deps, print }, given) => {
     const config = await loadProjectConfig(deps, options.config);
     const project = projectRef(deps.projectDir);
     if (readsNoTable(config, options.source)) {
-      return migrateStoreAlone({ options, deps, print }, config, project);
+      return migrateStoreAlone({ options, deps, print }, config, project, given);
     }
     const targets = tableTargets(config, options.source);
     const allowInsecure = options.allowInsecure === true;
@@ -714,10 +883,24 @@ export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
     // The engine first, so a scheme FacetDB does not serve is refused before a credential is asked.
     const { engine, url } = await adminRun(deps, first, options.adminUrl);
     const storeShared = storeSharedFor(deps.env, first.source);
+    // The store's own admin string is for a store in a database of its own.
+    if (options.storeAdminUrl !== undefined && storeShared) {
+      throw storeAdminShared("migrate");
+    }
     // The store's step runs on its own wherever the store is: on the source's own database under
-    // the admin string, which is what may create there; else on DATABASE_URL.
-    const storeLogin: StoreLogin = storeShared ? "admin" : "store";
+    // the admin string, which is what may create there; else on DATABASE_URL, or as the store's own
+    // admin when `--store-admin-url` gives one.
     const storeUrl = storeShared ? url : requireStoreUrl(deps.env, allowInsecure);
+    const storeAdmin =
+      options.storeAdminUrl === undefined
+        ? undefined
+        : await storeAdminUrl(deps, options.storeAdminUrl, allowInsecure);
+    given.storeAdmin = storeAdmin;
+    const storeLogin: StoreLogin = storeShared
+      ? "admin"
+      : storeAdmin === undefined
+        ? "store"
+        : "store-admin";
     const engineDeps: EngineDeps = { clock: deps.clock, allowInsecure, storeShared };
     const shown: Shown[] = [];
     for (const target of targets) {
@@ -742,9 +925,9 @@ export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
     }
     // Read after the engine's plans, so a refusal of the admin string (no TLS) comes before any
     // connection opens with it.
-    const store: StoreMigration = await showStoreMigration(deps.connect, storeUrl);
-    print(`-- store: ${store.label}`);
-    print(store.current ? STORE_CURRENT : store.script);
+    const step = await showStoreStep(deps, storeUrl, storeAdmin);
+    const { store } = step;
+    printStoreStep(print, store);
     for (const item of shown) {
       print(`-- source ${item.target.source.name}: ${databaseLabel(url)}`);
       if (item.pruneScript !== "") {
@@ -771,8 +954,12 @@ export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
     // What each step locks, last before the confirmation: read from the scripts above and the
     // databases as they stand, nothing changed. A list that could not be made says why, with no
     // connection string in the words.
-    const hide = (text: string) =>
-      plainMessage(text, [url, storeUrl, ...targets.map((target) => target.source.database)]);
+    const hide = storeHide(
+      [url, storeUrl, ...targets.map((target) => target.source.database)],
+      storeAdmin,
+    );
+    // The store's read through `storeUrl` (DATABASE_URL, or the admin string of a shared store),
+    // which reads the store in every setup, the store admin's step included.
     const storeLocks = hidden(await storeStepLocks(deps.connect, storeUrl, store), hide);
     // A source's locks under `--json`: the prune's and the install's, as the lines say them; no
     // field where the engine lists none.
@@ -814,13 +1001,7 @@ export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
       ok: true,
       dryRun: options.dryRun,
       // A current store runs nothing: no SQL, and never reported applied.
-      store: {
-        database: store.label,
-        current: store.current,
-        sql: store.script,
-        applied: applied && !store.current,
-        locks: storeLocks,
-      },
+      store: storeSummary(store, applied, storeLocks),
       sources: shown.map((item) => ({
         source: item.target.source.name,
         table: item.label,
@@ -861,11 +1042,11 @@ export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
     // is said as it happens, and a source's failure after it says the store moved.
     let migratedStore: string | undefined;
     if (store.current) {
-      print(`The FacetDB store on ${store.label} was current: nothing ran there.`);
+      print(storeCurrentLine(store));
     } else {
-      await runStoreMigration(deps.connect, storeUrl, store, storeLogin);
+      await runStoreStepShown(deps, step, storeLogin);
       migratedStore = store.label;
-      print(`Migrated the FacetDB store on ${store.label}.`);
+      print(storeRanLine(store));
     }
     const installed: string[] = [];
     const ran: Installed[] = [];
@@ -905,7 +1086,9 @@ export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
       print(loginLine);
     }
     // The store now holds the review queue (migration 6, in the store's part or the engine's plan).
+    // As `storeUrl`'s login (DATABASE_URL's, or the admin string's for a shared store), whose
+    // rights cover it: the store admin runs nothing but its step.
     await listWaitingCards({ deps, print }, storeUrl, project, config);
     return summary(true);
-  },
+  }),
 });

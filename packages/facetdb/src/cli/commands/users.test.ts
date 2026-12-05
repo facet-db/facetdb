@@ -226,7 +226,8 @@ describe("facetdb users add", () => {
     }
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("may read the reviewer accounts but not change them");
-    expect(result.stderr).toContain("the store's owner login");
+    // The flag that gives the store owner's string for the one write, never a URL to type.
+    expect(result.stderr).toContain("fix: run facetdb users add maya --store-admin-url\n");
     expect(everything(result)).not.toContain(PASSWORD);
     expect(await store.users.list()).toEqual([]);
   });

@@ -14,7 +14,8 @@ import {
   PluginHostError,
 } from "../../plugin/index.ts";
 import { databaseOf, engineFor, schemeOf } from "../engines.ts";
-import { type CliDeps, CliError, EXIT_USAGE } from "../program.ts";
+import { type CliDeps, CliError, type CommandContext, EXIT_USAGE } from "../program.ts";
+import { netStoreAdmin, requireUsableStoreAdminUrl, STORE_ADMIN_FLAG } from "../store-door.ts";
 
 /**
  * What the commands that reach a source share: the config, the sources that read a table, the
@@ -430,6 +431,58 @@ export async function adminUrl(deps: CliDeps, given: string | undefined): Promis
     );
   }
   return url.trim();
+}
+
+/**
+ * The store admin's connection string: `--store-admin-url <url>`, or, given alone or empty, asked
+ * for with the input hidden, the documented way, as `--admin-url`'s absent value is (a value on the
+ * command line stays in the shell's history and the process list, which the flag's help says).
+ * Refused before anything connects when it may not be used (`requireUsableStoreAdminUrl`); kept
+ * nowhere: not in a file, not in the output, not in an error.
+ */
+export async function storeAdminUrl(
+  deps: Pick<CliDeps, "io" | "env">,
+  given: string | true,
+  allowInsecure: boolean,
+): Promise<string> {
+  const typed =
+    given === true || given.trim() === ""
+      ? await deps.io.prompt(
+          "Store admin connection string (used for this run only, never stored): ",
+          { secret: true },
+        )
+      : given;
+  const url = typed.trim();
+  if (url === "") {
+    throw new CliError(
+      "store-admin-url",
+      "no store admin connection string was given; nothing was run",
+      `pass ${STORE_ADMIN_FLAG} alone and type the connection string of the store's owner when asked`,
+    );
+  }
+  requireUsableStoreAdminUrl(url, allowInsecure, deps.env["PGHOST"]);
+  return url;
+}
+
+/** The store admin's string once a run has read it, for the net over its error's words. */
+export type StoreAdminGiven = { storeAdmin: string | undefined };
+
+/**
+ * A command's run under the store admin's net: `run` records the store admin's string in `given`
+ * once it has read it, and whatever stops the run then reaches the user with nothing of that string
+ * in its words (`netStoreAdmin`), FacetDB's own sentences included.
+ */
+export function nettingStoreAdmin<Options>(
+  run: (context: CommandContext<Options>, given: StoreAdminGiven) => Promise<unknown>,
+): (context: CommandContext<Options>) => Promise<unknown> {
+  return async (context) => {
+    const given: StoreAdminGiven = { storeAdmin: undefined };
+    try {
+      return await run(context, given);
+    } catch (error) {
+      throw given.storeAdmin === undefined ? error : netStoreAdmin(error, given.storeAdmin);
+    }
+  };
 }
 
 /**

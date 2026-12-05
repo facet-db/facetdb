@@ -240,9 +240,11 @@ describe("runStoreMigration", () => {
         "another transaction holds facetdb.webhook_outbox on localhost:5432/facetdb, so the FacetDB store's migration stopped waiting for it after 10s; nothing was run",
       fix: "wait for that transaction to end, or end it (pg_stat_activity names it; pg_locks shows what it holds on facetdb.webhook_outbox), then run facetdb migrate again",
     });
-    // The step pinned the install's lock timeout right after the store's lock, as printed.
-    expect(store.sent.slice(0, 2)).toEqual(storeStepStatements().slice(0, 2));
-    expect(store.sent[1]).toBe("set local lock_timeout = '10s'");
+    // The step pinned its search path, then the install's lock timeout right after the store's
+    // lock, as printed.
+    expect(store.sent.slice(0, 3)).toEqual(storeStepStatements().slice(0, 3));
+    expect(store.sent[0]).toBe("set local search_path = pg_catalog, pg_temp");
+    expect(store.sent[2]).toBe("set local lock_timeout = '10s'");
   });
 
   it("says another FacetDB is migrating when the wait on the store's lock stops, under a role's own lock timeout", async () => {

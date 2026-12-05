@@ -41,12 +41,14 @@ import {
   heartbeatCheck,
   heldVersions,
   pollingStoreClash,
+  STORE_RIGHTS_CHECK,
   STORE_SECRET_VARIABLE,
   STORE_VARIABLE,
   sameDatabase,
   secretCheck,
   storeCheck,
   storePoolerCheck,
+  storeRightsCheck,
   storeUrlOf,
   storeUrlProblem,
   storeVariableMisuse,
@@ -139,7 +141,10 @@ const skip = (detail: string): CheckResult => ({ status: "skip", detail });
 const warn = (detail: string): CheckResult => ({ status: "warn", detail });
 
 /** The words of the checks an engine names by id (`worker`, not "worker heartbeat"). */
-const LABELS: Readonly<Record<string, string>> = { worker: "worker heartbeat" };
+const LABELS: Readonly<Record<string, string>> = {
+  worker: "worker heartbeat",
+  [STORE_RIGHTS_CHECK]: "store rights",
+};
 const labelOf = (name: string) => LABELS[name] ?? name;
 
 const CONFIG_CHECK = {
@@ -1060,8 +1065,47 @@ async function noTableLines(environment: Run): Promise<readonly CheckLine[]> {
   ];
 }
 
+/**
+ * The warning that `DATABASE_URL`'s login may do more in a store of its own than the worker uses
+ * (`storeRightsCheck`), read as a step of its own; none when it may only use the tables. Never a
+ * failure: a server that did not answer in time is a warning that it could not tell.
+ */
+async function storeRightsLines(run: Run, group?: string): Promise<readonly CheckLine[]> {
+  const { deps, options } = run;
+  const store = storeUrlOf(deps.env);
+  const key = serverKeyOf(store);
+  if (
+    store === undefined ||
+    storeUrlProblem(store, options.allowInsecure, deps.env["PGHOST"]) !== undefined ||
+    (key !== undefined && run.silent.has(key))
+  ) {
+    return [];
+  }
+  const driver = stepDriver(run);
+  const ended = await bounded(
+    run,
+    () => storeRightsCheck(driver.connect, store, deps.env, run.hide),
+    store,
+  );
+  if (ended === "late") {
+    driver.release();
+    return [
+      line(
+        { id: STORE_RIGHTS_CHECK, label: labelOf(STORE_RIGHTS_CHECK) },
+        {
+          status: "warn",
+          detail: `could not tell whether the login in DATABASE_URL may create in the store's database: ${notAnswered(run, store)}`,
+          fix: "run facetdb doctor again once the store answers",
+        },
+        group,
+      ),
+    ];
+  }
+  return ended.value === undefined ? [] : [fromCheck(ended.value, group)];
+}
+
 /** The store group's lines: reachable and current, its pooler, the worker's heartbeat, the secret. */
-async function storeLines(environment: Run): Promise<readonly CheckLine[]> {
+async function storeLines(environment: Run, shared: boolean): Promise<readonly CheckLine[]> {
   const { deps, options } = environment;
   const group = "store";
   const store = storeUrlOf(deps.env);
@@ -1108,6 +1152,9 @@ async function storeLines(environment: Run): Promise<readonly CheckLine[]> {
   }
   return [
     fromCheck(reached, group),
+    // A store some source shares is planned with two logins already; only a store in a database of
+    // its own, reached and current, is asked whether its login may do more.
+    ...(reached.status === "ok" && !shared ? await storeRightsLines(environment, group) : []),
     pooler === undefined
       ? line(
           { id: "pooler", label: "pooler" },
@@ -1346,6 +1393,11 @@ async function checkAll(
     }
     // The clock beside the heartbeat, read from the store as the heartbeat is.
     lines.push(worker, await clockLine(environment, undefined, worker));
+    // With no table source the store is a database of its own, and its login is asked whether it
+    // may do more there than the worker uses (a server that never answered is not).
+    if (only === undefined) {
+      lines.push(...(await storeRightsLines(environment)));
+    }
     lines.push(...(await modelLines(environment, config, plugins)));
     lines.push(line(SECRET, secretCheck(deps.env)));
     return lines;
@@ -1355,7 +1407,12 @@ async function checkAll(
     const group = `source ${table.source.name}`;
     lines.push(...(await sourceLines(environment, config, table, group)).lines);
   }
-  lines.push(...(await storeLines(environment)));
+  lines.push(
+    ...(await storeLines(
+      environment,
+      tables.some((table) => table.sharesStore),
+    )),
+  );
   return lines;
 }
 

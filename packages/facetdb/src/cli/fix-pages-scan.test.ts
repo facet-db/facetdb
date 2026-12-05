@@ -157,6 +157,7 @@ const PASSED_ON: Readonly<Record<string, readonly [sites: number, why: string]>>
   "packages/facetdb/src/cli/commands/uninstall.ts cause.code": [2, PASSED_ON_CLI_ERROR],
   "packages/facetdb/src/cli/commands/worker.ts worded.code": [1, PASSED_ON_CLI_ERROR],
   "packages/facetdb/src/cli/program.ts error.code": [3, PASSED_ON_CLI_ERROR],
+  "packages/facetdb/src/cli/store-door.ts error.code": [1, PASSED_ON_CLI_ERROR],
   "packages/facetdb/src/cli/engines.ts refusal.code": [
     1,
     "an engine's Refusal, collected in the engine",

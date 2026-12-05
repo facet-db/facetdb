@@ -80,15 +80,17 @@ function run(argv: readonly string[]) {
       engines: [lazyEngine("mysql", () => Promise.resolve(engine))],
       connect,
       store: (options) =>
-        openStore(() =>
-          createStore({
-            url: scratch.url,
-            pgHost: undefined,
-            secret: TEST_SECRET,
-            clock,
-            connect: options?.connect ?? connect,
-            migrateLockTimeout: "1s",
-          }),
+        openStore(
+          () =>
+            createStore({
+              url: scratch.url,
+              pgHost: undefined,
+              secret: TEST_SECRET,
+              clock,
+              connect: options?.connect ?? connect,
+              migrateLockTimeout: "1s",
+            }),
+          "the store",
         ),
       provider: () => createFakeProvider({ defaults: { noul: 0.6 } }),
       clock,

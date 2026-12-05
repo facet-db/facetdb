@@ -530,7 +530,13 @@ function alterAction(action: Reader): {
 }
 
 function alter(reader: Reader, context: Context): StatementLock[] {
-  if (reader.take("function") || reader.take("role") || reader.take("default", "privileges")) {
+  // A schema's owner (the hand-over of the store's schema) locks no table, as a function's.
+  if (
+    reader.take("function") ||
+    reader.take("role") ||
+    reader.take("schema") ||
+    reader.take("default", "privileges")
+  ) {
     return [];
   }
   reader.expect("table");

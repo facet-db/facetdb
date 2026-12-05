@@ -701,9 +701,32 @@ export const STORE_NEWER_STATE = "FD053";
  * run. `lockTimeout` is for tests that cannot wait ten seconds.
  */
 export function storeStepStatements(lockTimeout: string = LOCK_TIMEOUT): string[] {
+  return [...storeStepHead(lockTimeout), ...storeStepBody()];
+}
+
+/** The store step's pinned search path: the catalog, then the session's own temporary schema. */
+export const STORE_SEARCH_PATH = "set local search_path = pg_catalog, pg_temp";
+
+/**
+ * The step's first statements (`storeStepStatements`): its search path, the store's advisory lock,
+ * then the lock timeout. The step under `--store-admin-url` opens with them too, whether or not the
+ * store is behind, before it hands the store's objects over and grants.
+ */
+export function storeStepHead(lockTimeout: string = LOCK_TIMEOUT): string[] {
   return [
+    // First of all: the step may run as an admin over a database whose `public` another login may
+    // create in (PUBLIC's default before Postgres 15), so nothing there may stand in for a function
+    // the step calls (CVE-2018-1058's pattern). Every name the step uses is in the catalog or
+    // written `facetdb.`.
+    STORE_SEARCH_PATH,
     `select pg_advisory_xact_lock(hashtext(${quoteLiteral(SCHEMA_LOCK)}))`,
     lockTimeoutStatement(lockTimeout),
+  ];
+}
+
+/** The step after its head: the schema, the version table, the newer-store check, every migration. */
+export function storeStepBody(): string[] {
+  return [
     SCHEMA_SQL,
     VERSION_TABLE_SQL,
     `do $$
@@ -721,14 +744,18 @@ end $$`,
 export const LOCK_NOT_AVAILABLE = "55P03";
 
 /**
- * The store table a migration's statement waits on for its lock, by what the statement does to
- * it: the table an index is built on, a table altered, created, written or read. Undefined when it
- * names none (a function's grant). The names are the store's own, never a user's.
+ * The store table a migration's statement waits on for its lock, by what the statement does to it:
+ * the table an index is built on, a table altered, created, written or read. Undefined when it
+ * names none (a function's grant). The names are the store's own, never a user's, written bare
+ * (`facetdb.decisions`) or quoted (`"facetdb"."decisions"`, the hand-over and its grants), and come
+ * back bare.
  */
 export function tableOf(statement: string): string | undefined {
-  return /\b(?:on|alter table|create table if not exists|create table|insert into|update|from) (facetdb\.\w+)/.exec(
-    statement,
-  )?.[1];
+  const name =
+    /\b(?:on(?:\s+table)?|alter table|create table if not exists|create table|insert into|update|from)\s+"?facetdb"?\."?(\w+)"?/.exec(
+      statement,
+    )?.[1];
+  return name === undefined ? undefined : `facetdb.${name}`;
 }
 
 /**
@@ -757,6 +784,8 @@ export class StoreBusyError extends Error {
 
 /** The store is behind this FacetDB and the login cannot create what is missing (it is not an admin). */
 export class StoreNotInstalledError extends Error {
+  /** The newest store version applied; 0 when the store is not installed. */
+  readonly found: number;
   constructor(found: number) {
     const state =
       found === 0
@@ -766,6 +795,7 @@ export class StoreNotInstalledError extends Error {
       `the FacetDB store is ${state}, and this login may not create tables; run \`facetdb migrate\` with the admin credential`,
     );
     this.name = "StoreNotInstalledError";
+    this.found = found;
   }
 }
 
