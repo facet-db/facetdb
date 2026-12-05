@@ -232,6 +232,33 @@ describe("the lock list migrate prints before it runs", () => {
   });
 });
 
+describe("what a run says on its way (a side table in use, tried again)", () => {
+  const SAID = "facetdb.listings_answers is in use by another transaction; trying again (2 of 5)";
+  const saying = () =>
+    new FakeEngine({
+      name: "mysql",
+      schemes: ["mysql"],
+      plans: { install: () => plan("alter table listings add column is_scam boolean") },
+      runSays: [SAID],
+    });
+
+  it("prints the engine's line with migrate's other lines", async () => {
+    await currentStore();
+    const run = await migrate(saying(), ["migrate", "--yes"]);
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stdout).toContain(`${SAID}\nInstalled on listings (source listings).\n`);
+  });
+
+  it("puts it on stderr under --json, never on stdout", async () => {
+    await currentStore();
+    const run = await migrate(saying(), ["migrate", "--yes", "--json"]);
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stderr).toContain(`${SAID}\n`);
+    expect(run.stdout).not.toContain(SAID);
+    expect(JSON.parse(run.stdout)).toMatchObject({ ok: true });
+  });
+});
+
 describe("a list that cannot be made never stops a migration", () => {
   it("says why for the step in one line, its secrets hidden, and the migration runs", async () => {
     await currentStore();

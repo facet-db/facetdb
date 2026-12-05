@@ -15,9 +15,18 @@ import {
   pruneRefusal,
   ranNote,
   scramVerifier,
+  sourceTableLock,
   uninstallRefusal,
 } from "../install/index.ts";
 import {
+  SIDE_TABLE_SCHEMA,
+  sideTableName,
+  sideTableNowait,
+  sideViewName,
+  sideViewNowait,
+} from "../scan/index.ts";
+import {
+  LOCK_TIMEOUT,
   quoteLiteral,
   type SqlClient,
   type SqlConnect,
@@ -64,27 +73,134 @@ function loginCreatedMeanwhile(login: string): Refusal {
 const roleExists = (login: string) =>
   `select 1 from pg_catalog.pg_roles where rolname = ${quoteLiteral(login)}`;
 
-/** SQLSTATE `lock_not_available`: a wait passed the script's `lock_timeout` (10 seconds). */
-const LOCK_TIMEOUT = "55P03";
+/**
+ * SQLSTATE `lock_not_available`: a wait passed the script's `lock_timeout`, or a `nowait` lock
+ * found its table held.
+ */
+const LOCK_NOT_AVAILABLE = "55P03";
+
+const UNITS: Readonly<Record<string, string>> = { ms: "millisecond", s: "second", min: "minute" };
+
+/**
+ * The script's `lock_timeout` in words (`10s`: "10 seconds"), from the one constant the scripts pin
+ * (`LOCK_TIMEOUT`), so the words never say another wait than the one the script has.
+ */
+function lockWait(limit: string = LOCK_TIMEOUT): string {
+  const [, amount, unit] = /^(\d+)(ms|s|min)$/.exec(limit) ?? [];
+  const word = unit === undefined ? undefined : UNITS[unit];
+  return amount === undefined || word === undefined
+    ? limit
+    : `${amount} ${word}${amount === "1" ? "" : "s"}`;
+}
 
 /**
  * The refusal of a run that waited past its `lock_timeout` on the login's lock (`loginLock`, its
  * third statement): another first install on the server is creating the worker login right now,
- * and holds the lock until it commits. Only this statement's timeout is read so; a timeout on any
- * other statement (a busy table the install alters) stays the database's own words, as before.
+ * and holds the lock until it commits.
  */
 function loginLockTimeout(
   error: unknown,
   statement: PlanStatement | undefined,
   login: string,
 ): Refusal | undefined {
-  if (sqlState(error) !== LOCK_TIMEOUT || statement?.text !== loginLock(login)) {
+  if (sqlState(error) !== LOCK_NOT_AVAILABLE || statement?.text !== loginLock(login)) {
     return undefined;
   }
   return {
     code: "worker-login-busy",
-    message: `another project's migrate is creating the worker login ${login} at this moment, and this run waited 10 seconds for it; nothing was changed (the transaction rolled back after its two set local lines)`,
+    message: `another project's migrate is creating the worker login ${login} at this moment, and this run waited ${lockWait()} for it; nothing was changed (the transaction rolled back after its two set local lines)`,
     fix: "run facetdb migrate again once that migrate has finished: it then finds the login and keeps its password",
+  };
+}
+
+/**
+ * The pauses between the attempts of a side-table install whose side table or view was in use: five
+ * attempts in all, about three seconds of pauses. What holds the side table is almost always short:
+ * the FacetDB worker's write of one record (it writes the side table and then reads the customer's
+ * table, so a write that starts while migrate waits at the table lock holds the side table and
+ * queues behind migrate), a query on the view in flight, or an autovacuum of the side table. Each
+ * attempt is a fresh transaction, so the customer's table is released during the pause and the
+ * application and the worker run on; doubling pauses let a burst of the worker's writes pass
+ * without keeping the operator waiting long.
+ */
+export const SIDE_LOCK_PAUSES_MS: readonly number[] = [200, 400, 800, 1_600];
+
+/**
+ * The longest an attempt's lock on the customer's table may take to get for a refused attempt to
+ * be tried again. A table whose lock is slow to get has long transactions on it: each further
+ * attempt would queue the application's writes behind migrate again, for up to the script's lock
+ * timeout each time, and the refusal's fix already says what to do. So migrate stops after that
+ * attempt, saying how many it made.
+ */
+export const SIDE_LOCK_RETRY_TABLE_WAIT_MAX_MS = 1_000;
+
+/** The side table's or the view's `nowait` lock (`sideTableLocks`), which never waits. */
+type NowaitLock = { readonly kind: "side table" | "view"; readonly name: string };
+
+/** The `nowait` lock a statement of a side-table install takes, when it is one of the two. */
+function nowaitLock(
+  statement: PlanStatement | undefined,
+  target: EngineTarget,
+): NowaitLock | undefined {
+  if (statement === undefined || target.storage !== "side-table") {
+    return undefined;
+  }
+  const locks: readonly (NowaitLock & { readonly lock: string })[] = [
+    {
+      kind: "side table",
+      lock: sideTableNowait(target),
+      name: `${SIDE_TABLE_SCHEMA}.${sideTableName(target.table)}`,
+    },
+    {
+      kind: "view",
+      lock: sideViewNowait(target),
+      name: `${target.schema ?? "public"}.${sideViewName(target.table)}`,
+    },
+  ];
+  return locks.find(({ lock }) => statement.text.includes(lock));
+}
+
+/**
+ * The refusal of an install that found a table busy, known by the statement that stopped, never by
+ * the server's words: its first lock on the customer's table, which waits up to the script's
+ * `lock_timeout` behind a transaction that holds the table open; or, in side-table mode, the side
+ * table's or the view's lock, which never waits while the customer's table is held
+ * (`sideTableLocks`), refused on each of the `attempts` it made. Each names the table and what to
+ * do; every transaction rolled back whole. The code is Oracle's for a busy table (`table-busy`). A
+ * timeout on any other statement (another FacetDB command holding a row of the store's or a
+ * function this one replaces) keeps the database's words.
+ */
+function tableBusy(
+  error: unknown,
+  statement: PlanStatement | undefined,
+  target: EngineTarget,
+  attempts: number,
+): Refusal | undefined {
+  if (sqlState(error) !== LOCK_NOT_AVAILABLE || statement === undefined) {
+    return undefined;
+  }
+  const table = `${target.schema ?? "public"}.${target.table}`;
+  if (statement.text === sourceTableLock(target)) {
+    return {
+      code: "table-busy",
+      message: `${table} is held by another transaction, most likely your application's, and migrate waited ${lockWait()} for it; nothing was changed`,
+      fix: "let that transaction finish, or find it in pg_stat_activity, then run facetdb migrate again",
+    };
+  }
+  const held = nowaitLock(statement, target);
+  if (held === undefined) {
+    return undefined;
+  }
+  const tried = attempts === 1 ? "once" : `${attempts} times`;
+  return {
+    code: "table-busy",
+    message: `${held.name} is in use by another transaction, and migrate does not wait for it while it holds ${table}; it tried ${tried}; nothing was changed`,
+    // The side table: the worker writes it all the time, an autovacuum now and then. The view:
+    // only queries on it hold it (the worker never reads it).
+    fix:
+      held.kind === "side table"
+        ? "stop the FacetDB worker for this table, then run facetdb migrate again; if nothing of FacetDB is running, find the transaction in pg_stat_activity (an autovacuum of the side table also holds it)"
+        : `run facetdb migrate again when fewer queries read ${held.name}, or find the one holding it in pg_stat_activity`,
   };
 }
 
@@ -222,9 +338,67 @@ export async function runPlan(
   if (plan.statements.length === 0) {
     return { ran: [], removed: [], notes: plan.notes.map(ranNote) };
   }
+  // A side-table install whose side table or view was in use runs again, whole, in a fresh
+  // transaction after a pause (`SIDE_LOCK_PAUSES_MS`): the refused attempt rolled back, so it left
+  // nothing behind and the customer's table was released. Only a transactional plan, and only a
+  // stop at one of those two `nowait` locks: never at the customer's table lock, whose wait already
+  // ran its course, and never on any other error. Nor after an attempt whose lock on the customer's
+  // table was slow to get (`SIDE_LOCK_RETRY_TABLE_WAIT_MAX_MS`).
+  const retries =
+    plan.transactional &&
+    plan.statements.some((statement) => nowaitLock(statement, target) !== undefined);
+  const attempts = retries ? SIDE_LOCK_PAUSES_MS.length + 1 : 1;
+  for (let attempt = 1; ; attempt += 1) {
+    const { result, busy } = await attemptPlan(
+      connect,
+      workerLogin,
+      target,
+      plan,
+      url,
+      options,
+      attempt,
+      retries,
+    );
+    const pause = SIDE_LOCK_PAUSES_MS[attempt - 1];
+    if (
+      busy === undefined ||
+      busy.tableWaitMs > SIDE_LOCK_RETRY_TABLE_WAIT_MAX_MS ||
+      attempt >= attempts ||
+      pause === undefined
+    ) {
+      return result;
+    }
+    options.note?.(
+      `${busy.name} is in use by another transaction; trying again (${attempt + 1} of ${attempts})`,
+    );
+    await options.clock.sleep(pause);
+  }
+}
+
+/**
+ * One attempt at the plan, in one transaction when the plan is transactional; `busy` names the
+ * side table or the view when the attempt stopped at its `nowait` lock, with how long the
+ * attempt's lock on the customer's table took to get (the injected clock around that statement).
+ */
+async function attemptPlan(
+  connect: SqlConnect,
+  workerLogin: string,
+  target: EngineTarget,
+  plan: EnginePlan,
+  url: string,
+  options: RunOptions,
+  attempt: number,
+  /** Whether the plan may be tried again: only then is the table lock timed (the clock read). */
+  timed: boolean,
+): Promise<{
+  readonly result: RunResult;
+  readonly busy?: NowaitLock & { readonly tableWaitMs: number };
+}> {
   const { workerPassword } = options;
   const verifiers: string[] = [];
   const done: PlanStatement[] = [];
+  const tableLock = timed ? sourceTableLock(target) : undefined;
+  let tableWaitMs = 0;
   let at = 0;
   let client: SqlClient | undefined;
   const work = async (query: SqlQuery): Promise<readonly EngineObject[]> => {
@@ -246,6 +420,10 @@ export async function runPlan(
         const verifier = scramVerifier(workerPassword);
         verifiers.push(verifier);
         await query(PASSWORD_STATEMENT, [verifier]);
+      } else if (statement.text === tableLock) {
+        const asked = options.clock.now();
+        await query(statement.text);
+        tableWaitMs = options.clock.now() - asked;
       } else {
         await query(statement.text);
       }
@@ -260,24 +438,30 @@ export async function runPlan(
     client = connect(url);
     const { query } = client;
     const removed = plan.transactional ? await client.transaction(work) : await work(query);
-    return { ran: plan.statements, removed, notes: plan.notes.map(ranNote) };
+    return { result: { ran: plan.statements, removed, notes: plan.notes.map(ranNote) } };
   } catch (error) {
     // A transaction rolls back whole; without one, what ran before the stop stays. Nothing links
     // an object to a statement, so a stopped run reports none removed.
     const ran = plan.transactional ? [] : done;
+    const statement = plan.statements[at];
     const refusal =
       error instanceof Stop
         ? error.refusal
-        : (loginLockTimeout(error, plan.statements[at], workerLogin) ??
+        : (loginLockTimeout(error, statement, workerLogin) ??
+          tableBusy(error, statement, target, attempt) ??
           scriptRefusal(error, target, plan));
+    const busy = sqlState(error) === LOCK_NOT_AVAILABLE ? nowaitLock(statement, target) : undefined;
     return {
-      ran,
-      stopped:
-        refusal === undefined
-          ? { at, error: plainMessage(error, [url, workerPassword, ...verifiers]) }
-          : { at, refusal },
-      removed: [],
-      notes: [],
+      result: {
+        ran,
+        stopped:
+          refusal === undefined
+            ? { at, error: plainMessage(error, [url, workerPassword, ...verifiers]) }
+            : { at, refusal },
+        removed: [],
+        notes: [],
+      },
+      ...(busy === undefined ? {} : { busy: { ...busy, tableWaitMs } }),
     };
   } finally {
     await client?.close();

@@ -9,6 +9,7 @@ import type {
   PlanLocks,
   PlanResult,
   PlanStep,
+  RunOptions,
 } from "@facetdb/core";
 import type { ProjectConfig, SourceConfig } from "../../config/index.ts";
 import { databaseChanged, refusalError, stoppedError } from "../engines.ts";
@@ -537,7 +538,7 @@ async function runAsShown(
   url: string,
   shown: string,
   again: EnginePlan,
-  deps: EngineDeps & { readonly workerPassword?: string },
+  deps: RunOptions,
 ): Promise<void> {
   if (engine.render(again) !== shown) {
     throw databaseChanged();
@@ -1100,6 +1101,9 @@ export const migrateCommand = defineCommand<MigrateOptions>("migrate", {
         await runAsShown(engine, item.engineTarget, url, item.installScript, install, {
           ...engineDeps,
           ...("password" in login ? { workerPassword: login.password } : {}),
+          // A side table or view in use is tried again, each attempt said with the other lines
+          // (stderr under `--json`).
+          note: print,
         });
         ran.push({ plan: install, source: item.target.source });
       } catch (error) {

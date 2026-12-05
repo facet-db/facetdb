@@ -8,6 +8,43 @@ select pg_advisory_xact_lock(hashtext('facetdb:login:facetdb_worker'));
 
 lock table "public"."listings" in access exclusive mode;
 
+do $fdb$
+begin
+  if pg_catalog.to_regclass('"facetdb"."listings_answers"') is not null
+     and (exists (select 1 from pg_catalog.unnest(array['is_scam', 'is_scam_probability', 'facetdb_status', 'facetdb_updated_at', 'facetdb_reviewed']::text[]) as c(name)
+                   where not exists (select 1 from pg_catalog.pg_attribute a where a.attrelid = pg_catalog.to_regclass('"facetdb"."listings_answers"') and a.attnum > 0 and not a.attisdropped and a.attname = c.name))
+          or pg_catalog.obj_description(pg_catalog.to_regclass('"facetdb"."listings_answers"'), 'pg_class') is distinct from 'facetdb side table of "public"."listings"'
+          or not coalesce((select c.relrowsecurity from pg_catalog.pg_class c where c.oid = pg_catalog.to_regclass('"facetdb"."listings_answers"')), false)
+          or (select count(*) from pg_catalog.pg_policy p
+                  where p.polrelid = pg_catalog.to_regclass('"facetdb"."listings_answers"') and p.polname in ('facetdb_side_reads', 'facetdb_side_workers')) < 2
+          or not coalesce(pg_catalog.obj_description(pg_catalog.to_regclass('"public"."listings_with_answers"'), 'pg_class') = 'facetdb'
+          and (select c.reloptions from pg_catalog.pg_class c where c.oid = pg_catalog.to_regclass('"public"."listings_with_answers"')) @> array['security_invoker=true']::text[]
+          and array(select pg_catalog.format('%I %s %s', a.attname, a.atttypid, a.atttypmod) from pg_catalog.pg_attribute a
+                     where a.attrelid = pg_catalog.to_regclass('"public"."listings_with_answers"') and a.attnum > 0 and not a.attisdropped order by a.attnum)
+            = array(select pg_catalog.format('%I %s %s', a.attname, a.atttypid, a.atttypmod) from pg_catalog.pg_attribute a
+                     where a.attrelid = pg_catalog.to_regclass('"public"."listings"') and a.attnum > 0 and not a.attisdropped order by a.attnum)
+              || array(select pg_catalog.format('%I %s %s', c.name, a.atttypid, a.atttypmod) from pg_catalog.unnest(array['is_scam', 'is_scam_probability', 'facetdb_status', 'facetdb_updated_at', 'facetdb_reviewed']::text[]) with ordinality as c(name, n)
+                         left join pg_catalog.pg_attribute a on a.attrelid = pg_catalog.to_regclass('"facetdb"."listings_answers"') and a.attnum > 0 and not a.attisdropped and a.attname = c.name
+                        order by c.n), false)) then
+    lock table "facetdb"."listings_answers" in access exclusive mode nowait;
+  end if;
+end $fdb$;
+
+do $fdb$
+begin
+  if pg_catalog.to_regclass('"public"."listings_with_answers"') is not null and not coalesce(pg_catalog.obj_description(pg_catalog.to_regclass('"public"."listings_with_answers"'), 'pg_class') = 'facetdb'
+          and (select c.reloptions from pg_catalog.pg_class c where c.oid = pg_catalog.to_regclass('"public"."listings_with_answers"')) @> array['security_invoker=true']::text[]
+          and array(select pg_catalog.format('%I %s %s', a.attname, a.atttypid, a.atttypmod) from pg_catalog.pg_attribute a
+                     where a.attrelid = pg_catalog.to_regclass('"public"."listings_with_answers"') and a.attnum > 0 and not a.attisdropped order by a.attnum)
+            = array(select pg_catalog.format('%I %s %s', a.attname, a.atttypid, a.atttypmod) from pg_catalog.pg_attribute a
+                     where a.attrelid = pg_catalog.to_regclass('"public"."listings"') and a.attnum > 0 and not a.attisdropped order by a.attnum)
+              || array(select pg_catalog.format('%I %s %s', c.name, a.atttypid, a.atttypmod) from pg_catalog.unnest(array['is_scam', 'is_scam_probability', 'facetdb_status', 'facetdb_updated_at', 'facetdb_reviewed']::text[]) with ordinality as c(name, n)
+                         left join pg_catalog.pg_attribute a on a.attrelid = pg_catalog.to_regclass('"facetdb"."listings_answers"') and a.attnum > 0 and not a.attisdropped and a.attname = c.name
+                        order by c.n), false) then
+    lock table "public"."listings_with_answers" in access exclusive mode nowait;
+  end if;
+end $fdb$;
+
 create schema if not exists "facetdb";
 
 create table if not exists facetdb.store_migrations (
@@ -527,14 +564,25 @@ create table if not exists "facetdb"."listings_answers" (
   "id" integer primary key
 );
 
-alter table "facetdb"."listings_answers"
-  add column if not exists "is_scam" boolean,
-  add column if not exists "is_scam_probability" double precision,
-  add column if not exists "facetdb_status" text not null default 'pending',
-  add column if not exists "facetdb_updated_at" timestamptz,
-  add column if not exists "facetdb_reviewed" boolean not null default false;
+do $fdb$
+begin
+  if exists (select 1 from pg_catalog.unnest(array['is_scam', 'is_scam_probability', 'facetdb_status', 'facetdb_updated_at', 'facetdb_reviewed']::text[]) as c(name)
+                   where not exists (select 1 from pg_catalog.pg_attribute a where a.attrelid = pg_catalog.to_regclass('"facetdb"."listings_answers"') and a.attnum > 0 and not a.attisdropped and a.attname = c.name)) then
+    alter table "facetdb"."listings_answers"
+      add column if not exists "is_scam" boolean,
+      add column if not exists "is_scam_probability" double precision,
+      add column if not exists "facetdb_status" text not null default 'pending',
+      add column if not exists "facetdb_updated_at" timestamptz,
+      add column if not exists "facetdb_reviewed" boolean not null default false;
+  end if;
+end $fdb$;
 
-comment on table "facetdb"."listings_answers" is 'facetdb side table of "public"."listings"';
+do $fdb$
+begin
+  if pg_catalog.obj_description(pg_catalog.to_regclass('"facetdb"."listings_answers"'), 'pg_class') is distinct from 'facetdb side table of "public"."listings"' then
+    comment on table "facetdb"."listings_answers" is 'facetdb side table of "public"."listings"';
+  end if;
+end $fdb$;
 
 do $$
 begin
@@ -550,30 +598,43 @@ begin
        and a.grantee <> c.relowner;
 end $$;
 
-drop view if exists "public"."listings_with_answers";
+do $fdb$
+begin
+  if pg_catalog.to_regclass('"public"."listings_with_answers"') is not null and not coalesce(pg_catalog.obj_description(pg_catalog.to_regclass('"public"."listings_with_answers"'), 'pg_class') = 'facetdb'
+          and (select c.reloptions from pg_catalog.pg_class c where c.oid = pg_catalog.to_regclass('"public"."listings_with_answers"')) @> array['security_invoker=true']::text[]
+          and array(select pg_catalog.format('%I %s %s', a.attname, a.atttypid, a.atttypmod) from pg_catalog.pg_attribute a
+                     where a.attrelid = pg_catalog.to_regclass('"public"."listings_with_answers"') and a.attnum > 0 and not a.attisdropped order by a.attnum)
+            = array(select pg_catalog.format('%I %s %s', a.attname, a.atttypid, a.atttypmod) from pg_catalog.pg_attribute a
+                     where a.attrelid = pg_catalog.to_regclass('"public"."listings"') and a.attnum > 0 and not a.attisdropped order by a.attnum)
+              || array(select pg_catalog.format('%I %s %s', c.name, a.atttypid, a.atttypmod) from pg_catalog.unnest(array['is_scam', 'is_scam_probability', 'facetdb_status', 'facetdb_updated_at', 'facetdb_reviewed']::text[]) with ordinality as c(name, n)
+                         left join pg_catalog.pg_attribute a on a.attrelid = pg_catalog.to_regclass('"facetdb"."listings_answers"') and a.attnum > 0 and not a.attisdropped and a.attname = c.name
+                        order by c.n), false) then
+    drop view "public"."listings_with_answers";
+  end if;
+end $fdb$;
 
-create view "public"."listings_with_answers" with (security_invoker = true) as
-select t.*,
-  a."is_scam",
-  a."is_scam_probability",
-  coalesce(a."facetdb_status", 'pending') as "facetdb_status",
-  a."facetdb_updated_at",
-  coalesce(a."facetdb_reviewed", false) as "facetdb_reviewed"
-  from "public"."listings" t
-  left join "facetdb"."listings_answers" a on a."id" = t."id";
-
-comment on view "public"."listings_with_answers" is 'facetdb';
-
-do $$
+do $fdb$
 declare
   g record;
 begin
-  for g in select * from facetdb_view_grants loop
-    execute format('grant %s on %I.%I to %s%s', g.privilege, current_setting('facetdb.install_view_schema'),
-                   current_setting('facetdb.install_view'), g.grantee_sql,
-                   case when g.grantable then ' with grant option' else '' end);
-  end loop;
-end $$;
+  if pg_catalog.to_regclass('"public"."listings_with_answers"') is null then
+    create view "public"."listings_with_answers" with (security_invoker = true) as
+    select t.*,
+      a."is_scam",
+      a."is_scam_probability",
+      coalesce(a."facetdb_status", 'pending') as "facetdb_status",
+      a."facetdb_updated_at",
+      coalesce(a."facetdb_reviewed", false) as "facetdb_reviewed"
+      from "public"."listings" t
+      left join "facetdb"."listings_answers" a on a."id" = t."id";
+    comment on view "public"."listings_with_answers" is 'facetdb';
+    for g in select * from facetdb_view_grants loop
+      execute format('grant %s on %I.%I to %s%s', g.privilege, current_setting('facetdb.install_view_schema'),
+                     current_setting('facetdb.install_view'), g.grantee_sql,
+                     case when g.grantable then ' with grant option' else '' end);
+    end loop;
+  end if;
+end $fdb$;
 
 do $$
 declare
@@ -1102,7 +1163,12 @@ begin
   end if;
 end $$;
 
-alter table "facetdb"."listings_answers" enable row level security;
+do $fdb$
+begin
+  if not coalesce((select c.relrowsecurity from pg_catalog.pg_class c where c.oid = pg_catalog.to_regclass('"facetdb"."listings_answers"')), false) then
+    alter table "facetdb"."listings_answers" enable row level security;
+  end if;
+end $fdb$;
 
 do $fdb$
 begin

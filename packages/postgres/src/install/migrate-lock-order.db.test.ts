@@ -30,6 +30,14 @@ import { createScratchDatabase, type ScratchDatabase } from "../testing/index.ts
  * it, so it waits at the table and both commit. No statement of either side ends in a deadlock
  * (SQLSTATE 40P01). Every wait is a server state polled with a bound or a promise awaited; nothing
  * is timed.
+ *
+ * Side-table mode: with the customer's table held, migrate asks for the side table and the view
+ * `nowait`, and only when it changes them. An application transaction that read the side table and
+ * then writes the table, and a query on the view that waits at the table, both complete, and
+ * migrate is the one that stops; the engine's run tries again in a fresh transaction after a pause,
+ * goes through once the holder lets go (the refused attempt left nothing and released the table),
+ * and after its last attempt stops in FacetDB's words; a run with nothing to change takes no lock
+ * on either, so it completes while another session holds the side table.
  */
 
 const SCAM = {
@@ -74,12 +82,16 @@ const connectors: OpenConnector[] = [];
 
 const deps: EngineDeps = { clock: realClock, allowInsecure: false, storeShared: true };
 
-function target(table: string, questionSet: QuestionSet): EngineTarget {
+function target(
+  table: string,
+  questionSet: QuestionSet,
+  storage: EngineTarget["storage"] = "inline",
+): EngineTarget {
   return {
     project: { id: "proj_lock_order", name: "Lock order" },
     source: table,
     table,
-    storage: "inline",
+    storage,
     onChange: "reset",
     questionSet,
   };
@@ -117,8 +129,12 @@ function gate(): { readonly promise: Promise<void>; readonly open: () => void } 
 }
 
 /** Plans the install of `questionSet` on `table` with the admin string. */
-async function plan(table: string, questionSet: QuestionSet): Promise<EnginePlan> {
-  const planned = await engine.planInstall(target(table, questionSet), scratch.url, {
+async function plan(
+  table: string,
+  questionSet: QuestionSet,
+  storage: EngineTarget["storage"] = "inline",
+): Promise<EnginePlan> {
+  const planned = await engine.planInstall(target(table, questionSet, storage), scratch.url, {
     ...deps,
     workerPassword: PASSWORD,
   });
@@ -129,10 +145,13 @@ async function plan(table: string, questionSet: QuestionSet): Promise<EnginePlan
 }
 
 /** The application's table with the old set installed, as the engine's run applies it. */
-async function installedTable(table: string): Promise<void> {
+async function installedTable(
+  table: string,
+  storage: EngineTarget["storage"] = "inline",
+): Promise<void> {
   await admin.query(`create table public.${table} (id text primary key, title text)`);
-  const first = await plan(table, OLD);
-  const result = await engine.run(target(table, OLD), first, scratch.url, {
+  const first = await plan(table, OLD, storage);
+  const result = await engine.run(target(table, OLD, storage), first, scratch.url, {
     ...deps,
     workerPassword: PASSWORD,
   });
@@ -500,5 +519,284 @@ describe("the install's lock order beside a live application", () => {
     expect(
       await admin.query(`select id, facetdb_status from public.messages where id = 'first'`),
     ).toEqual([{ id: "first", facetdb_status: "pending" }]);
+  });
+});
+
+/** Where a side-table plan locks the customer's table, then the side table and the view (`nowait`). */
+function sideLandmarks(planned: EnginePlan, table: string) {
+  const { lock } = landmarks(planned, table);
+  const at = (line: string) =>
+    planned.statements.findIndex((statement) => statement.text.includes(line));
+  return {
+    lock,
+    side: at(`lock table "facetdb"."${table}_answers" in access exclusive mode nowait`),
+    view: at(`lock table "public"."${table}_with_answers" in access exclusive mode nowait`),
+  };
+}
+
+/** Every lock, in any mode, the backend `pid` holds on `relations` (schema-qualified), by name. */
+async function locksOn(pid: number, relations: readonly string[]): Promise<string[]> {
+  const rows = await admin.query(
+    `select c.relname || ' ' || l.mode as held from pg_catalog.pg_locks l
+       join pg_catalog.pg_class c on c.oid = l.relation
+      where l.pid = $1 and c.oid = any(array(select to_regclass(r) from unnest($2::text[]) as r))
+      order by 1`,
+    [pid, relations],
+  );
+  return rows.map((row) => String(row["held"]));
+}
+
+/** The side table's columns, for "unchanged". */
+async function sideColumns(table: string): Promise<string[]> {
+  const rows = await admin.query(
+    `select column_name from information_schema.columns
+      where table_schema = 'facetdb' and table_name = $1 order by column_name`,
+    [`${table}_answers`],
+  );
+  return rows.map((row) => String(row["column_name"]));
+}
+
+describe("side-table mode: migrate never waits for a lock while it holds the customer's table", () => {
+  it("lets an application transaction that read the side table and then writes the table complete, and stops itself", async () => {
+    // The cycle: the application holds the side table (a read), migrate holds the customer's table,
+    // the application's write waits for migrate, and migrate's change to the side table would wait
+    // for the application. It asks for the side table `nowait` instead.
+    const table = "side_read";
+    await installedTable(table, "side-table");
+    const planned = await plan(table, NEW, "side-table");
+    const { lock, side, view } = sideLandmarks(planned, table);
+    expect(lock).toBeGreaterThan(0);
+    expect([side, view]).toEqual([lock + 1, lock + 2]);
+    const before = await sideColumns(table);
+
+    const walker = connection();
+    const application = connection();
+    const walkerPid = await backendPid(walker);
+    const applicationPid = await backendPid(application);
+    const holding = gate();
+    const proceed = gate();
+    const committed = outcome(
+      application.transaction(async (query) => {
+        await query(`select count(*) from facetdb.${table}_answers`);
+        holding.open();
+        await proceed.promise;
+        await query(`insert into public.${table} (id, title) values ('app', 'app')`);
+      }),
+    );
+    let walked: { readonly code: string; readonly at: number };
+    try {
+      await holding.promise;
+      expect(await locksOn(applicationPid, [`facetdb.${table}_answers`])).toEqual([
+        `${table}_answers AccessShareLock`,
+      ]);
+      walked = await walk(walker, planned, lock, async () => {
+        // The application writes the table migrate holds: it waits there, holding the side table.
+        proceed.open();
+        await untilWaitingAtTable(applicationPid, table, walkerPid);
+      });
+    } finally {
+      proceed.open();
+    }
+
+    // Migrate stopped at once at the side table's lock, never waiting for it; its transaction
+    // rolled back, so the application's write went through and its transaction committed: neither
+    // side ended as a deadlock victim (40P01).
+    expect(walked).toEqual({ code: LOCK_TIMEOUT, at: side });
+    expect(await committed).toBe("ok");
+    expect(await admin.query(`select id from public.${table} where id = 'app'`)).toEqual([
+      { id: "app" },
+    ]);
+    expect(await sideColumns(table)).toEqual(before);
+  });
+
+  it("lets a query on the view that waits at the table complete, and stops itself at the view's lock", async () => {
+    // A query on the view takes the view first and then the tables it reads: one that arrives while
+    // migrate holds the customer's table waits there holding the view. Dropping the view would wait
+    // for it, and Postgres ended the query as the deadlock victim (seen in an earlier version on
+    // Postgres 17: 40P01 for the reader).
+    const table = "side_view";
+    await installedTable(table, "side-table");
+    const planned = await plan(table, NEW, "side-table");
+    const { lock, view } = sideLandmarks(planned, table);
+
+    const walker = connection();
+    const application = connection();
+    const walkerPid = await backendPid(walker);
+    const applicationPid = await backendPid(application);
+    let reading: Promise<string> | undefined;
+    const walked = await walk(walker, planned, lock, async () => {
+      reading = outcome(application.query(`select * from public.${table}_with_answers`));
+      await untilWaitingAtTable(applicationPid, table, walkerPid);
+    });
+
+    expect(walked).toEqual({ code: LOCK_TIMEOUT, at: view });
+    expect(await reading).toBe("ok");
+  });
+
+  it("says so in FacetDB's words when the engine runs the plan, the table named", async () => {
+    const table = "side_words";
+    await installedTable(table, "side-table");
+    const planned = await plan(table, NEW, "side-table");
+    const { side } = sideLandmarks(planned, table);
+    const holding = gate();
+    const release = gate();
+    const application = connection();
+    const committed = outcome(
+      application.transaction(async (query) => {
+        await query(`select count(*) from facetdb.${table}_answers`);
+        holding.open();
+        await release.promise;
+      }),
+    );
+    // The pauses between attempts are recorded, not slept: the holder holds through all five.
+    const pauses: number[] = [];
+    const said: string[] = [];
+    const recorded: Clock = {
+      now: () => 0,
+      sleep: (ms) => {
+        pauses.push(ms);
+        return Promise.resolve();
+      },
+    };
+    let result: Awaited<ReturnType<typeof engine.run>>;
+    try {
+      await holding.promise;
+      result = await engine.run(target(table, NEW, "side-table"), planned, scratch.url, {
+        ...deps,
+        clock: recorded,
+        note: (line) => said.push(line),
+      });
+    } finally {
+      release.open();
+    }
+    expect(result.stopped).toEqual({
+      at: side,
+      refusal: {
+        code: "table-busy",
+        message: `facetdb.${table}_answers is in use by another transaction, and migrate does not wait for it while it holds public.${table}; it tried 5 times; nothing was changed`,
+        fix: "stop the FacetDB worker for this table, then run facetdb migrate again; if nothing of FacetDB is running, find the transaction in pg_stat_activity (an autovacuum of the side table also holds it)",
+      },
+    });
+    expect(pauses).toEqual([200, 400, 800, 1_600]);
+    expect(said).toHaveLength(4);
+    expect(await committed).toBe("ok");
+    // Once that transaction has ended, the same plan runs through.
+    expect(
+      (await engine.run(target(table, NEW, "side-table"), planned, scratch.url, deps)).stopped,
+    ).toBeUndefined();
+    expect(await sideColumns(table)).toContain("is_vehicle");
+  });
+
+  it("tries again once the session holding the side table lets go, the refused attempt leaving nothing behind", async () => {
+    const table = "side_retry";
+    await installedTable(table, "side-table");
+    const planned = await plan(table, NEW, "side-table");
+    const viewColumns = async () =>
+      (
+        await admin.query(
+          `select column_name from information_schema.columns
+            where table_schema = 'public' and table_name = $1 order by column_name`,
+          [`${table}_with_answers`],
+        )
+      ).map((row) => String(row["column_name"]));
+    const sideBefore = await sideColumns(table);
+    const viewBefore = await viewColumns();
+    // A session holding the side table, as the worker's write does for a moment.
+    const holding = gate();
+    const release = gate();
+    const holder = connection();
+    const held = outcome(
+      holder.transaction(async (query) => {
+        await query(`select count(*) from facetdb.${table}_answers`);
+        holding.open();
+        await release.promise;
+      }),
+    );
+    // Between the attempts (the run's pause): the first attempt's transaction rolled back whole and
+    // let go of the customer's table; then the holder lets go too, and the pause ends once it has.
+    const between: unknown[] = [];
+    const pauses: number[] = [];
+    const clock: Clock = {
+      now: () => 0,
+      sleep: async (ms) => {
+        pauses.push(ms);
+        between.push({
+          side: await sideColumns(table),
+          view: await viewColumns(),
+          tableLocks: (
+            await admin.query(
+              "select count(*)::int as n from pg_catalog.pg_locks where relation = to_regclass($1)",
+              [`public.${table}`],
+            )
+          )[0]?.["n"],
+        });
+        release.open();
+        await held;
+      },
+    };
+    const said: string[] = [];
+    let result: Awaited<ReturnType<typeof engine.run>>;
+    try {
+      await holding.promise;
+      result = await engine.run(target(table, NEW, "side-table"), planned, scratch.url, {
+        ...deps,
+        clock,
+        note: (line) => said.push(line),
+      });
+    } finally {
+      release.open();
+    }
+    expect(between).toEqual([{ side: sideBefore, view: viewBefore, tableLocks: 0 }]);
+    expect(pauses).toEqual([200]);
+    expect(said).toEqual([
+      `facetdb.${table}_answers is in use by another transaction; trying again (2 of 5)`,
+    ]);
+    expect(result.stopped).toBeUndefined();
+    expect(await held).toBe("ok");
+    expect(await sideColumns(table)).toContain("is_vehicle");
+    expect(await viewColumns()).toContain("is_vehicle");
+  });
+
+  it("takes no lock on the side table or the view when nothing changes, even while another session holds the side table", async () => {
+    const table = "side_again";
+    await installedTable(table, "side-table");
+    // A reader of the table, so the rerun grants it the side table and the view again.
+    await admin.query(`grant select on public.${table} to public`);
+    const planned = await plan(table, OLD, "side-table");
+    const { lock } = sideLandmarks(planned, table);
+    expect(lock).toBeGreaterThan(0);
+
+    // Another session holds the side table in access exclusive mode, which every lock waits for.
+    const holding = gate();
+    const release = gate();
+    const holder = connection();
+    const held = outcome(
+      holder.transaction(async (query) => {
+        await query(`lock table facetdb.${table}_answers in access exclusive mode`);
+        holding.open();
+        await release.promise;
+      }),
+    );
+    const walker = connection();
+    const walkerPid = await backendPid(walker);
+    let walked: { readonly code: string; readonly at: number };
+    try {
+      await holding.promise;
+      walked = await walk(walker, planned, planned.statements.length - 1, async () => {
+        // Its last statement ran: the customer's table alone, nothing of the side table or view.
+        expect(
+          await locksOn(walkerPid, [`facetdb.${table}_answers`, `public.${table}_with_answers`]),
+        ).toEqual([]);
+        expect(await locksOn(walkerPid, [`public.${table}`])).toContain(
+          `${table} AccessExclusiveLock`,
+        );
+      });
+    } finally {
+      release.open();
+    }
+    // It never waited for the side table: a lock on it in any mode would have stopped the walk at
+    // the script's lock timeout (55P03).
+    expect(walked).toEqual({ code: "ok", at: planned.statements.length });
+    expect(await held).toBe("ok");
   });
 });

@@ -502,6 +502,12 @@ export type UninstallOptions = EngineDeps & {
 export type RunOptions = EngineDeps & {
   /** The password a `secret` statement binds; a run that reaches one without it stops there. */
   readonly workerPassword?: string;
+  /**
+   * A line of the caller's own output for what a run does on its way (Postgres runs a side-table
+   * install again when its side table or view was in use, and says each attempt here). `facetdb
+   * migrate` prints it with its other lines, never on `--json`'s stdout. Absent: unsaid.
+   */
+  readonly note?: EngineVoice["note"];
 };
 
 /**

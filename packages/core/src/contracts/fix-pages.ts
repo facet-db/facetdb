@@ -12,9 +12,9 @@
  * MongoDB, SQLite, libSQL, or the CockroachDB and Oracle dialects give (packages/mongodb,
  * packages/sqlite, packages/sql-polling/src/dialects) is `mongodb-sqlite-polling`'s; one that more
  * than one of those groups gives, or Postgres, the polling engine every dialect shares, or the CLI
- * also gives, is in `doctor`, `init`, `install`, `migrate` or `uninstall`. Two codes are placed by
- * name before a second engine gives them: `grants`, every engine's one check of the worker's
- * rights, and `table-busy`, which other engines will give beside Oracle's.
+ * also gives, is in `doctor`, `init`, `install`, `migrate` or `uninstall`. One code is placed by
+ * name before a second engine gives it: `grants`, every engine's one check of the worker's rights.
+ * `table-busy` is Oracle's and Postgres's.
  */
 
 /** Each docs area, with the number its pages are tracked under. */

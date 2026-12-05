@@ -1119,6 +1119,8 @@ describe("what is left in place on purpose", () => {
           loadConfig: () => Promise.resolve(readingDatabaseUrl(sideConfig)),
           engines: postgresEngines(world.connect),
           connect: world.connect,
+          // A side-table install times its lock on the table with the command's clock.
+          clock: new FakeClock(0),
           ...(answers === undefined ? {} : { answers }),
         },
         COMMANDS,

@@ -21,6 +21,7 @@ import {
   type StorageMode,
   sideKeyAlignment,
   sideTableEnqueuerGrants,
+  sideTableLocks,
   sideTableName,
   sideTableReaderGrants,
   sideTableSecurityStatements,
@@ -463,6 +464,14 @@ export function loginLock(login: string): string {
   return `select pg_advisory_xact_lock(hashtext(${quoteLiteral(`facetdb:login:${login}`)}))`;
 }
 
+/**
+ * The install's first lock on the customer's table, the one it waits for (up to `LOCK_TIMEOUT`):
+ * the engine's `run` knows a busy table by this statement.
+ */
+export function sourceTableLock(source: Pick<TableSource, "table" | "schema">): string {
+  return `lock table ${quoteTable({ schema: source.schema ?? "public", name: source.table })} in access exclusive mode`;
+}
+
 export function installSql(
   source: TableSource,
   questionSet: QuestionSet,
@@ -543,7 +552,14 @@ export function installSql(
     // open on this table makes this statement fail after the ten seconds above, never the
     // application's. The login's lock above stays first: it is on a name, not a table, and only
     // install takes it.
-    plain("settings", `lock table ${table} in access exclusive mode`),
+    plain("settings", sourceTableLock(source)),
+    // Side-table mode: the side table and the view, right after it, `nowait` and only when this run
+    // changes them, so migrate never waits for a lock while it holds this table.
+    ...(side
+      ? sideTableLocks(source, owned, { rebuild: aligned.length > 0 }).map((text) =>
+          plain("settings", text),
+        )
+      : []),
     // The FacetDB store's whole schema, made by the admin so the worker login creates nothing (its
     // migrations are store/schema.ts's, one definition; the queue's table is among them). Where the
     // store is this database, `facetdb migrate` brings it to this version in the store's own step

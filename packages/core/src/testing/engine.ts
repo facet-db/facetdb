@@ -49,6 +49,8 @@ export type FakeEngineOptions = {
   readonly plans?: FakePlans;
   /** A finished run's notes (`deleted` where the plan said `deletes`); the plan's when absent. */
   readonly runNotes?: (target: EngineTarget, plan: EnginePlan) => readonly string[];
+  /** What each `run` says through the caller's `RunOptions.note` on its way. */
+  readonly runSays?: readonly string[];
   /**
    * Whether a target's run is its uninstall's last, which removes the `run`-scoped objects too: a
    * real engine learns it at run time (nothing needs them any more). Every run is, when absent.
@@ -238,6 +240,7 @@ export class FakeEngine implements DatabaseEngine {
   readonly #label: (target: EngineTarget, url: string) => string;
   readonly #plans: FakePlans;
   readonly #runNotes: ((target: EngineTarget, plan: EnginePlan) => readonly string[]) | undefined;
+  readonly #runSays: readonly string[];
   readonly #lastOfRun: (target: EngineTarget) => boolean;
   readonly #doctor: (target: EngineTarget, deps: DoctorDeps) => readonly DoctorCheck[];
   readonly #database: FakeDatabase | undefined;
@@ -256,6 +259,7 @@ export class FakeEngine implements DatabaseEngine {
         target.schema === undefined ? target.table : `${target.schema}.${target.table}`);
     this.#plans = options.plans ?? {};
     this.#runNotes = options.runNotes;
+    this.#runSays = options.runSays ?? [];
     this.#lastOfRun = options.lastOfRun ?? (() => true);
     this.#doctor = options.doctor ?? (() => []);
     this.#database = options.database;
@@ -383,6 +387,9 @@ export class FakeEngine implements DatabaseEngine {
     if (insecure !== undefined) {
       this.runs.push({ source, url, statements: [], workerPassword });
       return { ran: [], stopped: { at: 0, refusal: insecure }, removed: [], notes: [] };
+    }
+    for (const line of this.#runSays) {
+      options.note?.(line);
     }
     const executed: PlanStatement[] = [];
     for (const [at, statement] of plan.statements.entries()) {

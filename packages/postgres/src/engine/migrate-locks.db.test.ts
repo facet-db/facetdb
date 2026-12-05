@@ -305,9 +305,9 @@ describe("the lock list migrate prints, against pg_locks on a real Postgres", ()
     expect(await at.prune(SCAM_ONLY)).toMatchObject({ statements: [], locks: { listed: [] } });
   });
 
-  it("side-table mode: the side table and the view beside the table, first and again", async () => {
+  it("side-table mode: the side table and the view beside the table when they change, and the table alone when nothing does", async () => {
     const at = await world(10);
-    const first = await at.install(BOTH, false, "side-table");
+    const first = await at.install(SCAM_ONLY, false, "side-table");
     expect(listed(planned(first))).toEqual(await held(at.client, first.statements));
     expect(planned(first)).toContainEqual({
       step: "install",
@@ -315,8 +315,10 @@ describe("the lock list migrate prints, against pg_locks on a real Postgres", ()
       mode: "no reads or writes",
       rows: "empty",
     });
-    const again = await at.install(BOTH, false, "side-table");
-    expect(planned(again)).toEqual([
+    // A question more: the side table gains its columns and the view is made again, both locked
+    // right after the customer's table.
+    const more = await at.install(BOTH, false, "side-table");
+    expect(planned(more)).toEqual([
       { step: "install", table: "public.listings", mode: "no reads or writes", rows: "none" },
       {
         step: "install",
@@ -330,6 +332,12 @@ describe("the lock list migrate prints, against pg_locks on a real Postgres", ()
         mode: "no reads or writes",
         rows: "none",
       },
+    ]);
+    expect(listed(planned(more))).toEqual(await held(at.client, more.statements));
+    // Nothing to change: neither the side table nor the view is locked.
+    const again = await at.install(BOTH, false, "side-table");
+    expect(planned(again)).toEqual([
+      { step: "install", table: "public.listings", mode: "no reads or writes", rows: "none" },
     ]);
     expect(listed(planned(again))).toEqual(await held(at.client, again.statements));
   });

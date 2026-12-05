@@ -20,6 +20,7 @@ import {
   sideTableName,
   sideTieProblem,
   sideTriggerNames,
+  sideViewDropsSql,
   sideViewName,
 } from "../scan/index.ts";
 import {
@@ -170,6 +171,11 @@ type Inspection = {
   readonly viewMark: string | null | undefined;
   /** Views or rules built on FacetDB's view beside the table (side-table mode drops and recreates it). */
   readonly viewDependents: number;
+  /**
+   * Side-table mode: whether this install drops FacetDB's view and makes it again: the condition
+   * its script drops the view under, read once here, or a side key whose type it aligns.
+   */
+  readonly viewDropped: boolean;
   /** The primary key is a stored generated column (null in a BEFORE trigger: the queue would get no key). */
   readonly generatedKey: boolean;
   /** `data_type` of each marked column, to notice a question whose type changed. */
@@ -451,6 +457,18 @@ async function inspect(
       sideKey,
       keyType,
     ));
+  // The script drops the view when it differs from the one it makes (sideViewDropsSql, asked of the
+  // catalog alone), and whenever it aligns the side key's type.
+  const viewDropped =
+    source.storage === "side-table" &&
+    viewMark === SIDE_MARK &&
+    sideKey !== undefined &&
+    ((keyType !== undefined && sideKeyType !== undefined && sideKeyType !== keyType) ||
+      (
+        await query(
+          `select (${sideViewDropsSql({ schema, table: source.table, key: sideKey }, installOwnedColumns(questionSet))}) as drops`,
+        )
+      )[0]?.["drops"] === true);
   const insertTrigger =
     (await query(TRIGGER_QUERY, [schema, source.table, sideTriggerNames(source.table).inserted]))
       .length > 0;
@@ -470,6 +488,7 @@ async function inspect(
     serverVersion,
     viewMark,
     viewDependents,
+    viewDropped,
     generatedKey,
     markedTypes,
     appOwned,
@@ -605,7 +624,13 @@ function refusal(plan: MigratePlan, inspection: Inspection): string | null {
   if (sideMode && inspection.viewMark !== undefined && inspection.viewMark !== SIDE_MARK) {
     return `${table}: a relation named ${source.table}_with_answers already exists beside the table and FacetDB did not make it; side-table mode would replace it. Rename it, or keep storage "inline".`;
   }
-  if (sideMode && inspection.viewMark === SIDE_MARK && inspection.viewDependents > 0) {
+  // Only when this migrate drops the view: one that leaves it as it is breaks nothing.
+  if (
+    sideMode &&
+    inspection.viewMark === SIDE_MARK &&
+    inspection.viewDropped &&
+    inspection.viewDependents > 0
+  ) {
     return `${table}: ${inspection.viewDependents} view(s) or rule(s) of yours depend on ${source.table}_with_answers, which this migrate recreates. Drop them, run migrate, then create them again.`;
   }
   if (sideMode && inspection.marked.length > 0) {

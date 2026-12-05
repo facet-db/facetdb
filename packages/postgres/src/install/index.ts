@@ -43,6 +43,7 @@ export {
   SCHEMA_SETTING,
   type ScriptStatement,
   type StatementDatabase,
+  sourceTableLock,
   TABLE_SETTING,
   type TableSource,
   triggerName,

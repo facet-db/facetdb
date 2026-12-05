@@ -704,6 +704,9 @@ describe("side-table install", () => {
     await seed(w, 1);
     await migrateOn(w);
     await w.client.query(`create view public.mine as select id from public.listings_with_answers`);
+    // A rerun that leaves the view as it is runs; one that would drop it is refused.
+    expect(await migrateOn(w, { reuseWorker: true })).toMatchObject({ ok: true });
+    await w.client.query(`alter table public.listings add column price integer`);
     const dependent = await migrateOn(w, { reuseWorker: true });
     expect(dependent).toMatchObject({ ok: false });
     if (!dependent.ok) {

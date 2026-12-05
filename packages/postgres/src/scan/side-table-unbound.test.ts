@@ -72,8 +72,9 @@ describe("what side-table mode prints", () => {
       { schema: `Sch."it's"`, table: `T.b"c'd`, key: "id", keyType: "integer" },
       [["facetdb_status", "text"]],
     );
-    expect(statements).toContain(
-      `comment on table "facetdb"."T.b""c'd_answers" is 'facetdb side table of "Sch.""it''s"""."T.b""c''d"'`,
+    // Written only when it differs: the statement sits in the block that checks that.
+    expect(statements.join("\n")).toContain(
+      `    comment on table "facetdb"."T.b""c'd_answers" is 'facetdb side table of "Sch.""it''s"""."T.b""c''d"';\n`,
     );
     expect(statements.join("\n")).not.toMatch(/foreign key|references/i);
   });

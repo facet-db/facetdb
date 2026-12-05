@@ -137,26 +137,181 @@ begin
 end $$`;
 }
 
+/** The relation as `to_regclass` reads it, written as a literal for a condition. */
+function regclassLiteral(relation: string): string {
+  return `pg_catalog.to_regclass(${quoteLiteral(relation)})`;
+}
+
+/**
+ * Names travel as SQL text inside FacetDB's `$fdb$` bodies (quoted, never through a `format`
+ * template): `migrate` refuses a schema, table or key holding the tag, and this refuses it again
+ * here, so no name can end a body early.
+ */
+function bodySafe(source: SideTableSource): void {
+  for (const name of [source.schema ?? "public", source.table, source.key]) {
+    if (name.includes(BODY_TAG)) {
+      throw new Error(
+        `a schema, table or key name holding ${BODY_TAG} cannot be installed: ${name}`,
+      );
+    }
+  }
+}
+
+/** One `$fdb$` block running `statements` only while `condition` holds. */
+function onlyWhen(condition: string, statements: readonly string[]): string {
+  return `do ${BODY_TAG}
+begin
+  if ${condition} then
+    ${statements.join(";\n    ")};
+  end if;
+end ${BODY_TAG}`;
+}
+
+/** The two policies `sideTableSecurityStatements` makes on the side table. */
+const SIDE_POLICIES = [SIDE_READ_POLICY, "facetdb_side_workers"] as const;
+
+/**
+ * Conditions on the catalog alone (nothing here locks a table), each saying a statement of the
+ * side-table script has something to change. The install's `sideTableLocks` reads them right after
+ * the customer's table lock, and each statement that changes the side table or the view runs only
+ * under its own: a run with nothing to change takes no lock on either.
+ */
+function sideConditions(source: SideTableSource, names: readonly string[]) {
+  const side = regclassLiteral(sideTableRelation(source));
+  const view = regclassLiteral(sideViewRelation(source));
+  const table = regclassLiteral(quoteTable({ schema: source.schema, name: source.table }));
+  const list = `array[${names.map(quoteLiteral).join(", ")}]::text[]`;
+  const live = (relation: string, alias: string) =>
+    `${alias}.attrelid = ${relation} and ${alias}.attnum > 0 and not ${alias}.attisdropped`;
+  const described = (name: string) =>
+    `pg_catalog.format('%I %s %s', ${name}, a.atttypid, a.atttypmod)`;
+  const columnsMissing = `exists (select 1 from pg_catalog.unnest(${list}) as c(name)
+                   where not exists (select 1 from pg_catalog.pg_attribute a where ${live(side, "a")} and a.attname = c.name))`;
+  // The view as this script makes it: its mark, `security_invoker`, and its columns, by name, type
+  // and modifier, in order: the source's (`t.*`, which Postgres expands when the view is made), then
+  // the answer columns as the side table holds them, a column the side table lacks yet counting as
+  // a difference. What the view reads is fixed by FacetDB's generator, so a release that changes it
+  // beyond its columns must make this check see that too.
+  const viewCurrent = `coalesce(pg_catalog.obj_description(${view}, 'pg_class') = ${quoteLiteral(SIDE_MARK)}
+          and (select c.reloptions from pg_catalog.pg_class c where c.oid = ${view}) @> array['security_invoker=true']::text[]
+          and array(select ${described("a.attname")} from pg_catalog.pg_attribute a
+                     where ${live(view, "a")} order by a.attnum)
+            = array(select ${described("a.attname")} from pg_catalog.pg_attribute a
+                     where ${live(table, "a")} order by a.attnum)
+              || array(select ${described("c.name")} from pg_catalog.unnest(${list}) with ordinality as c(name, n)
+                         left join pg_catalog.pg_attribute a on ${live(side, "a")} and a.attname = c.name
+                        order by c.n), false)`;
+  const markStale = `pg_catalog.obj_description(${side}, 'pg_class') is distinct from ${quoteLiteral(
+    sideTableMark({ schema: source.schema ?? "public", table: source.table }),
+  )}`;
+  const securityOff = `not coalesce((select c.relrowsecurity from pg_catalog.pg_class c where c.oid = ${side}), false)`;
+  const policiesMissing = `(select count(*) from pg_catalog.pg_policy p
+                  where p.polrelid = ${side} and p.polname in (${SIDE_POLICIES.map(quoteLiteral).join(", ")})) < ${SIDE_POLICIES.length}`;
+  return {
+    side,
+    view,
+    columnsMissing,
+    viewCurrent,
+    viewDrops: `${view} is not null and not ${viewCurrent}`,
+    markStale,
+    securityOff,
+    policiesMissing,
+  };
+}
+
+/**
+ * The side table's and the view's locks, taken right after the customer's table (`installSql`) and
+ * only when this run changes them: `nowait`, so migrate never waits for a lock while it holds the
+ * customer's table. A wait there could close a cycle with an application transaction that holds one
+ * of them and then needs the customer's table (one that read the side table and then writes the
+ * table; a query on the view in flight, which holds the view and waits at the table), and Postgres
+ * would end one of the two; no single order is safe, since the triggers write the table and then
+ * the side table. A busy one stops the run at once, in `table-busy`'s words (engine/run.ts), the
+ * transaction rolled back. The side table goes first: locking the view locks every table it reads
+ * in the same mode (Postgres 11 and later), and the side table's condition holds whenever the
+ * view's does, so the view's lock finds the other two already held. `rebuild` (the side key follows
+ * a changed key's type) changes both whatever the catalog says. The customer's table is read only
+ * through the catalog here; a run that changes nothing of the side table or the view takes no lock
+ * on either.
+ */
+export function sideTableLocks(
+  source: SideTableSource,
+  names: readonly string[],
+  options: { readonly rebuild?: boolean } = {},
+): readonly string[] {
+  bodySafe(source);
+  const conditions = sideConditions(source, names);
+  const rebuild = options.rebuild === true;
+  const changes = [
+    conditions.columnsMissing,
+    conditions.markStale,
+    conditions.securityOff,
+    conditions.policiesMissing,
+    `not ${conditions.viewCurrent}`,
+  ];
+  return [
+    onlyWhen(
+      rebuild
+        ? `${conditions.side} is not null`
+        : `${conditions.side} is not null\n     and (${changes.join("\n          or ")})`,
+      [sideTableNowait(source)],
+    ),
+    // The view's lock. A rebuild of the view alone (the customer added a column to the table, the
+    // most common change of all) needs the side table too: locking a view locks every table it
+    // reads, in the same mode, so this takes the side table in access exclusive mode as well. That
+    // is why the side table's condition above holds whenever this one does, and why the side table
+    // is asked for first, by itself.
+    onlyWhen(rebuild ? `${conditions.view} is not null` : conditions.viewDrops, [
+      sideViewNowait(source),
+    ]),
+  ];
+}
+
+/**
+ * Whether the install drops the view (and so makes it again): the very condition its script runs
+ * `drop view` under, read by migrate's plan to refuse only a migrate that would drop a view others
+ * depend on (`names`: the answer columns the view shows, in install order). A plan that aligns the
+ * side key's type drops the view whatever this says.
+ */
+export function sideViewDropsSql(source: SideTableSource, names: readonly string[]): string {
+  return sideConditions(source, names).viewDrops;
+}
+
+/** The side table's lock as `sideTableLocks` takes it; `run` knows a busy side table by it. */
+export function sideTableNowait(source: Pick<SideTableSource, "table">): string {
+  return `lock table ${quoteTable({ schema: SIDE_TABLE_SCHEMA, name: sideTableName(source.table) })} in access exclusive mode nowait`;
+}
+
+/** The view's lock as `sideTableLocks` takes it; `run` knows a busy view by it. */
+export function sideViewNowait(source: Pick<SideTableSource, "table" | "schema">): string {
+  return `lock table ${quoteTable({ schema: source.schema, name: sideViewName(source.table) })} in access exclusive mode nowait`;
+}
+
 /**
  * The side table and its view. The table carries the key and exactly the columns inline mode adds
- * to the source table (`columns`, same definitions, same order); `add column if not exists` keeps a
- * later install, with more questions, idempotent. No constraint on it references the source (an
- * earlier version's foreign key is gone), so the customer's TRUNCATE succeeds while it stands. Two
- * FacetDB objects still hold the customer's table: the view is `select t.*`, so while it stands a
- * change of type or a drop of ANY column of the table is refused, and so is a plain drop of the
- * table; the side table's read policy reads the key and the table, so it holds the key's type and a
- * plain drop too, and so does the re-key trigger's `update of <key>` (side-triggers.ts). Its mark
- * and that policy tie it to its source (side-mark.ts: the source's schema and table in its comment,
- * the table's oid in the policy's dependency). The view reads `source.*` plus the answer columns; a
- * record without a side row (never answered, or inserted without the trigger) reads as pending and
- * unreviewed, the defaults inline mode gives. It runs with the caller's rights (`security_invoker`,
- * Postgres 15), so the source's row-level security applies to whoever reads it; a Supabase REST
- * role sees through it exactly what it sees in the table. It is dropped and created, not replaced:
- * `t.*` is expanded at creation, and `create or replace` would refuse the next run after the
- * application added a column. Both relations carry a mark (the view the bare one); `migrate`
- * refuses to touch a relation of these names that does not. `whileViewDropped` runs between the
- * drop and the create: `migrate --prune` drops the side table's columns of removed questions there,
- * since the view reads them by name.
+ * to the source table (`columns`, same definitions, same order), each added only when it is missing
+ * and the mark written only when it differs, so a run with nothing to change takes no lock on the
+ * side table (`add column if not exists` alone takes access exclusive even when every column is
+ * there). No constraint on it references the source (an earlier version's foreign key is gone), so
+ * the customer's TRUNCATE succeeds while it stands. Two FacetDB objects still hold the customer's
+ * table: the view is `select t.*`, so while it stands a change of type or a drop of ANY column of
+ * the table is refused, and so is a plain drop of the table; the side table's read policy reads the
+ * key and the table, so it holds the key's type and a plain drop too, and so does the re-key
+ * trigger's `update of <key>` (side-triggers.ts). Its mark and that policy tie it to its source
+ * (side-mark.ts: the source's schema and table in its comment, the table's oid in the policy's
+ * dependency). The view reads `source.*` plus the answer columns; a record without a side row
+ * (never answered, or inserted without the trigger) reads as pending and unreviewed, the defaults
+ * inline mode gives. It runs with the caller's rights (`security_invoker`, Postgres 15), so the
+ * source's row-level security applies to whoever reads it; a Supabase REST role sees through it
+ * exactly what it sees in the table. It is dropped and created, not replaced: `t.*` is expanded at
+ * creation, and `create or replace` would refuse the next run after the application added a column.
+ * It is dropped only when it differs from the view this script makes (its columns, its mark,
+ * `security_invoker`), and made only when it is not there, so a run that changes nothing takes no
+ * lock on it. Both relations carry a mark (the view the bare one); `migrate` refuses to touch a
+ * relation of these names that does not. `whileViewDropped` runs between the drop and the create,
+ * the view dropped whatever it reads: `migrate --prune` drops the side table's columns of removed
+ * questions there, since the view reads them by name, and the install aligns the side key's type
+ * there.
  */
 export function sideTableStatements(
   source: SideTableSource,
@@ -183,13 +338,26 @@ export function sideTableStatements(
       ? column
       : `coalesce(${column}, ${fallback}) as ${quoteIdent(name)}`;
   });
+  bodySafe(source);
+  const conditions = sideConditions(
+    source,
+    columns.map(([name]) => name),
+  );
+  // Prune's dropped columns and the side key's new type need the view gone whatever it reads.
+  const rebuild = (options.whileViewDropped ?? []).length > 0;
   return [
     `create table if not exists ${side} (\n  ${key} ${source.keyType} primary key\n)`,
-    `alter table ${side}\n${columns
-      .map(([name, definition]) => `  add column if not exists ${quoteIdent(name)} ${definition}`)
-      .join(",\n")}`,
-    // The names reach the mark as a quoted literal (outside any `do` body, so `quoteLiteral` is enough).
-    `comment on table ${side} is ${quoteLiteral(sideTableMark({ schema: source.schema ?? "public", table: source.table }))}`,
+    onlyWhen(conditions.columnsMissing, [
+      `alter table ${side}\n${columns
+        .map(
+          ([name, definition]) =>
+            `      add column if not exists ${quoteIdent(name)} ${definition}`,
+        )
+        .join(",\n")}`,
+    ]),
+    onlyWhen(conditions.markStale, [
+      `comment on table ${side} is ${quoteLiteral(sideTableMark({ schema: source.schema ?? "public", table: source.table }))}`,
+    ]),
     // The customer's grants on the view (an app reader, a REST role) outlive the drop: saved from
     // the catalog into a temp table that lives for the transaction, re-applied after the create.
     // The owner's own rights are implicit and skipped. Names come from the settings, not the text.
@@ -206,24 +374,29 @@ begin
      where n.nspname = current_setting('${VIEW_SCHEMA_SETTING}') and c.relname = current_setting('${VIEW_NAME_SETTING}')
        and a.grantee <> c.relowner;
 end $$`,
-    `drop view if exists ${view}`,
+    // Dropped only when it is not the view this script makes (`sideConditions`), so a run with
+    // nothing to change leaves it, and its readers, alone.
+    rebuild ? `drop view if exists ${view}` : onlyWhen(conditions.viewDrops, [`drop view ${view}`]),
     ...(options.whileViewDropped ?? []),
-    `create view ${view} with (security_invoker = true) as
-select t.*,
-  ${selected.join(",\n  ")}
-  from ${sourceTable} t
-  left join ${side} a on a.${key} = t.${key}`,
-    `comment on view ${view} is '${SIDE_MARK}'`,
-    `do $$
+    // Made, marked and given back its grants only when it is not there (just dropped, or never made).
+    `do ${BODY_TAG}
 declare
   g record;
 begin
-  for g in select * from facetdb_view_grants loop
-    execute format('grant %s on %I.%I to %s%s', g.privilege, current_setting('${VIEW_SCHEMA_SETTING}'),
-                   current_setting('${VIEW_NAME_SETTING}'), g.grantee_sql,
-                   case when g.grantable then ' with grant option' else '' end);
-  end loop;
-end $$`,
+  if ${conditions.view} is null then
+    create view ${view} with (security_invoker = true) as
+    select t.*,
+      ${selected.join(",\n      ")}
+      from ${sourceTable} t
+      left join ${side} a on a.${key} = t.${key};
+    comment on view ${view} is '${SIDE_MARK}';
+    for g in select * from facetdb_view_grants loop
+      execute format('grant %s on %I.%I to %s%s', g.privilege, current_setting('${VIEW_SCHEMA_SETTING}'),
+                     current_setting('${VIEW_NAME_SETTING}'), g.grantee_sql,
+                     case when g.grantable then ' with grant option' else '' end);
+    end loop;
+  end if;
+end ${BODY_TAG}`,
   ];
 }
 
@@ -321,8 +494,12 @@ export function sideTableSecurityStatements(
   workerRole: string,
   enqueueRole: string,
 ): readonly string[] {
+  bodySafe(source);
   return [
-    `alter table ${sideTableRelation(source)} enable row level security`,
+    // Only while it is off: `enable row level security` takes access exclusive even when it is on.
+    onlyWhen(sideConditions(source, []).securityOff, [
+      `alter table ${sideTableRelation(source)} enable row level security`,
+    ]),
     `do ${BODY_TAG}
 begin
   if not exists (select 1 from pg_catalog.pg_policies where schemaname = '${SIDE_TABLE_SCHEMA}'

@@ -185,10 +185,12 @@ const PASSED_ON: Readonly<Record<string, readonly [sites: number, why: string]>>
   ],
 };
 
-/** Codes one engine group gives today that are placed by name in a shared area, and why. */
-const PLACED_BY_NAME: Readonly<Record<string, string>> = {
-  "table-busy": "Oracle's today; Postgres, MySQL and SQL Server add it later",
-};
+/**
+ * Codes one engine group gives today that are placed by name in a shared area, and why. None now:
+ * `table-busy`, Oracle's first, is Postgres's too (MySQL and SQL Server add it later), so the
+ * shared rule places it.
+ */
+const PLACED_BY_NAME: Readonly<Record<string, string>> = {};
 
 type Source = { readonly path: string; readonly file: ts.SourceFile };
 type Made = {

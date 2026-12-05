@@ -160,6 +160,8 @@ async function install(config: ProjectConfig): Promise<void> {
       loadConfig: () => Promise.resolve(readingDatabaseUrl(config)),
       engines: postgresEngines(world.connect),
       connect: world.connect,
+      // A side-table install times its lock on the table with the command's clock.
+      clock,
     },
     COMMANDS,
   );
