@@ -264,6 +264,7 @@ describe("the CockroachDB plans", () => {
     expect(plan.statements[0]).toEqual({
       database: "source",
       purpose: "marker",
+      claim: true,
       text: `begin;\nset local autocommit_before_ddl = off;\nalter table "public"."listings"\n  add column "facetdb_state_hash" text;\ncomment on column "public"."listings"."facetdb_state_hash" is 'facetdb:proj_listings';\ncommit`,
     });
     expect(plan.statements[1]?.text).toBe(

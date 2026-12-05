@@ -232,6 +232,15 @@ describe("CockroachDB's grants line as the rights read", () => {
     "facetdb_state_hash",
   ];
 
+  /** The columns that are not text, as the node's catalog prints their types (8-byte numbers). */
+  const types: Readonly<Record<string, string>> = {
+    updated_at: "timestamp with time zone",
+    is_scam: "boolean",
+    is_scam_probability: "double precision",
+    facetdb_updated_at: "timestamp with time zone",
+    facetdb_reviewed: "boolean",
+  };
+
   /**
    * The polling engine's doctor over the CockroachDB dialect on recording clients: the listings
    * table installed for the project (or with no table at all), and the worker's rights on it as
@@ -254,7 +263,7 @@ describe("CockroachDB's grants line as the rights read", () => {
           const app = ["id", "title", "updated_at"];
           return [...app, ...owned].map((name) => ({
             name,
-            type: name === "updated_at" ? "timestamp with time zone" : "text",
+            type: types[name] ?? "text",
             comment: app.includes(name)
               ? null
               : name === "facetdb_state_hash"

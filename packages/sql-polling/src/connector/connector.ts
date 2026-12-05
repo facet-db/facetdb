@@ -133,10 +133,10 @@ const RESTART_STATE = "40001";
  */
 export const RESTART_RETRIES = 3;
 
-const RESTART_BACKOFF_MS = 25;
+export const RESTART_BACKOFF_MS = 25;
 
 /** Whether the driver's error is the server's restart: postgres.js carries the SQLSTATE as `code`. */
-function isRestart(error: unknown): boolean {
+export function isRestart(error: unknown): boolean {
   return (
     typeof error === "object" && error !== null && "code" in error && error.code === RESTART_STATE
   );

@@ -189,6 +189,14 @@ const LISTINGS_OWNED = [
   "facetdb_state_hash",
 ];
 
+/** FacetDB's columns that are not text, as the node's catalog prints their types. */
+const LISTINGS_TYPES: Readonly<Record<string, string>> = {
+  is_scam: "boolean",
+  is_scam_probability: "double precision",
+  facetdb_updated_at: "timestamp with time zone",
+  facetdb_reviewed: "boolean",
+};
+
 const listings: QuestionSet = {
   questions: [
     { type: "noul", name: "is_scam", instructions: "Is this listing a scam?", stakes: "high" },
@@ -238,7 +246,8 @@ function cockroachConnect(options: {
         const app = ["id", "title", "description", "updated_at"];
         return [...app, ...(options.installedTable ? LISTINGS_OWNED : [])].map((name) => ({
           name,
-          type: name === "updated_at" ? "timestamp with time zone" : "text",
+          type:
+            LISTINGS_TYPES[name] ?? (name === "updated_at" ? "timestamp with time zone" : "text"),
           comment: app.includes(name)
             ? null
             : name === "facetdb_state_hash"

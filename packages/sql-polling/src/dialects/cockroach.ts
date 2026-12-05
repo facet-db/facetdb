@@ -475,12 +475,23 @@ export const cockroachDialect: SqlDialect = {
   // As on Postgres: 100 bounds how many statements of different lengths each connection prepares.
   maxInList: 100,
 
+  // An answer's numbers are 8-byte floats, so a written 0.02 reads back 0.02 (as Postgres's).
   types: {
     boolean: "boolean",
     text: "text",
-    real: "real",
+    real: "double precision",
     json: "jsonb",
     timestamp: "timestamptz",
+    hash: "text",
+  },
+  // `format_type` as the node prints each one: an install whose numbers are `real` (FLOAT4, made in
+  // an earlier version) is refused by migrate and doctor in Postgres's words, never left mixed.
+  catalogTypes: {
+    boolean: "boolean",
+    text: "text",
+    real: "double precision",
+    json: "jsonb",
+    timestamp: "timestamp with time zone",
     hash: "text",
   },
   falseValue: "false",

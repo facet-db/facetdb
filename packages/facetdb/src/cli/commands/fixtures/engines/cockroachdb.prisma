@@ -4,13 +4,13 @@
 // For a Prisma schema whose datasource has provider = "cockroachdb" (CockroachDB):
 model SupportMessages {
   urgency String? @map("urgency")
-  urgencyConfidence Float? @map("urgency_confidence") @db.Float4
-  urgencyExpected Float? @map("urgency_expected") @db.Float4
+  urgencyConfidence Float? @map("urgency_confidence") @db.Float8
+  urgencyExpected Float? @map("urgency_expected") @db.Float8
   team String? @map("team")
-  teamConfidence Float? @map("team_confidence") @db.Float4
+  teamConfidence Float? @map("team_confidence") @db.Float8
   teamProbabilities Json? @map("team_probabilities")
   wantsRefund Boolean? @map("wants_refund")
-  wantsRefundProbability Float? @map("wants_refund_probability") @db.Float4
+  wantsRefundProbability Float? @map("wants_refund_probability") @db.Float8
   facetdbStatus String? @map("facetdb_status")
   facetdbUpdatedAt DateTime? @map("facetdb_updated_at") @db.Timestamptz(6)
   facetdbReviewed Boolean? @default(false) @map("facetdb_reviewed")

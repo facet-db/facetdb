@@ -115,7 +115,7 @@ export function columnStatements(
  * table first: `facetdb_state_hash` added with the project's mark in one group that fails when the
  * column exists (or the mark alone on a table that has it), then each other column in a group
  * with its own mark, so neither a second project's install nor a run stopped half-way can leave a
- * table carrying FacetDB columns that no mark explains.
+ * table carrying FacetDB columns that no mark explains. The claim's statements carry `claim`.
  */
 export function installStatements(
   dialect: SqlDialect,
@@ -139,7 +139,8 @@ export function installStatements(
       ? claimMark
       : [atomic.group([atomic.addStrict(table, hash[0], hash[1]), ...claimMark])];
   return [
-    ...claim.map(of("marker")),
+    // `run` reads the mark again after the claim by this flag, never by its purpose.
+    ...claim.map((text): Statement => ({ purpose: "marker", text, claim: true })),
     ...columns
       .filter(([name]) => name !== STATE_HASH_COLUMN)
       .flatMap(([name, definition]) =>

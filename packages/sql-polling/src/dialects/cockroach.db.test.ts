@@ -22,6 +22,7 @@ import type { PollingClient, PollingConnect, PollingQuery, SqlDialect } from "..
 import { pollingEngine } from "../engine/index.ts";
 import { memoryCursors, plainDialect, serverUrl, skipUnless } from "../testing/index.ts";
 import { cockroachDialect, connectCockroach, postgresWireEngine } from "./cockroach.ts";
+import { securedNode } from "./cockroach-node.ts";
 
 /**
  * The CockroachDB dialect on a real node: the CockroachDB 24.3 container of
@@ -36,7 +37,10 @@ import { cockroachDialect, connectCockroach, postgresWireEngine } from "./cockro
  *
  * The node runs without TLS and without passwords, so the URLs are this machine's (the loopback
  * rule) and the calls pass `allowInsecure` as the CLI's --allow-insecure would; a login is made
- * without a password there, which the install's own login statement cannot do (it binds one).
+ * without a password there, which the install's own login statement cannot do (it binds one). Where
+ * COCKROACH_URL asks for TLS with a password (`securedNode`: a CockroachDB Cloud cluster), no call
+ * passes `allowInsecure`, the install's own login statement makes the worker with its password, and
+ * the worker connects over TLS with it; the insecure container keeps the path above.
  */
 
 const SCRATCH = "facetdb_t076";
@@ -83,12 +87,18 @@ class TurningClock extends FakeClock {
   }
 }
 
-/** The server's URL with the scratch database as its path, as the given login. */
-function urlOf(server: string, login?: string, scheme = "cockroachdb"): string {
+/**
+ * The server's URL with the scratch database as its path, as the given login, with `password` in
+ * place of the server's where one is given (the worker's, on a secure node).
+ */
+function urlOf(server: string, login?: string, scheme = "cockroachdb", password?: string): string {
   const url = new URL(server);
   url.pathname = `/${SCRATCH}`;
   if (login !== undefined) {
     url.username = login;
+  }
+  if (password !== undefined) {
+    url.password = password;
   }
   return `${scheme}:${url.toString().slice(url.protocol.length)}`;
 }
@@ -173,22 +183,42 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     cursors: store.open,
   });
   const clock = new TurningClock(START);
+  // Whether COCKROACH_URL asks for TLS with a password, read before any case runs.
+  let secure = false;
   // The engine warns through `open`'s warn, never one of its own.
-  const deps: OpenOptions = {
-    clock,
-    allowInsecure: true,
-    storeShared: false,
-    warn: (message) => {
-      warnings.push(message);
-    },
-    note: () => undefined,
-  };
+  let deps: OpenOptions;
   const opened: OpenConnector[] = [];
+
+  /**
+   * What `facetdb migrate` is given: on a secure node the worker's password too, which the
+   * install's own login statement creates the login with when it is missing.
+   */
+  const withPassword = (): OpenOptions & { readonly workerPassword?: string } =>
+    secure ? { ...deps, workerPassword: PASSWORD } : deps;
+
+  /** The worker login an --insecure node can hold, made by hand; on a secure node the install makes it. */
+  async function ensureLogin(): Promise<void> {
+    if (!secure) {
+      await root.query("create user if not exists facetdb_worker");
+    }
+  }
 
   beforeAll(async () => {
     server = serverUrl("COCKROACH_URL");
+    secure = securedNode(server);
+    deps = {
+      clock,
+      allowInsecure: !secure,
+      storeShared: false,
+      warn: (message) => {
+        warnings.push(message);
+      },
+      note: () => undefined,
+    };
     adminUrl = urlOf(server);
-    workerUrl = urlOf(server, "facetdb_worker");
+    workerUrl = secure
+      ? urlOf(server, "facetdb_worker", "cockroachdb", PASSWORD)
+      : urlOf(server, "facetdb_worker");
     root = connectCockroach(server);
     // A run that stopped half-way leaves its database; the login goes once nothing grants to it.
     await root.query(`drop database if exists ${SCRATCH} cascade`);
@@ -251,10 +281,10 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     return rows.map((row) => String(row["privilege_type"]));
   }
 
-  /** `facetdb migrate`'s two calls, the worker login already there. */
-  async function migrate(): Promise<EnginePlan> {
-    const plan = planned(await engine.planInstall(target, adminUrl, deps));
-    const ran = await engine.run(target, plan, adminUrl, deps);
+  /** `facetdb migrate`'s two calls, the worker login already there (or made by them, on a secure node). */
+  async function migrate(at: EngineTarget = target): Promise<EnginePlan> {
+    const plan = planned(await engine.planInstall(at, adminUrl, withPassword()));
+    const ran = await engine.run(at, plan, adminUrl, withPassword());
     expect(ran.stopped).toBeUndefined();
     return plan;
   }
@@ -262,7 +292,7 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
   /** The listings fixture installed as migrate installs it, with the login an --insecure node can hold. */
   async function installListings(updatedAt: "not null" | "none" = "not null") {
     await createListings(updatedAt);
-    await root.query("create user if not exists facetdb_worker");
+    await ensureLogin();
     return migrate();
   }
 
@@ -335,7 +365,7 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     // case after it (the first install's, which needs the login missing) finds the node as before.
     const loginWasThere =
       (await root.query("select 1 from [show users] where username = 'facetdb_worker'")).length > 0;
-    await root.query("create user if not exists facetdb_worker");
+    await ensureLogin();
     try {
       await answerWithProbabilities(kinds, options, keyed);
     } finally {
@@ -360,8 +390,8 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     options: readonly { readonly name: string }[],
     keyed: Readonly<Record<string, number>>,
   ): Promise<void> {
-    const plan = planned(await engine.planInstall(kinds, adminUrl, deps));
-    expect((await engine.run(kinds, plan, adminUrl, deps)).stopped).toBeUndefined();
+    const plan = planned(await engine.planInstall(kinds, adminUrl, withPassword()));
+    expect((await engine.run(kinds, plan, adminUrl, withPassword())).stopped).toBeUndefined();
     await edit("1", "Puppy for sale", 1_700_000_001);
 
     const connector = await workerConnector(kinds);
@@ -418,12 +448,17 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
       // As printed it cannot run: the placeholder is never set as the password.
       await expect(root.query(printed)).rejects.toMatchObject({ code: "42601" });
       // With a quoted password in its place it parses and finds the login: only the password is
-      // refused, as an --insecure node refuses every one (an unknown login would be 42704).
+      // refused, as an --insecure node refuses every one (an unknown login would be 42704); a
+      // secure node sets it.
       quoted = printed.replace("<the password in LISTINGS_URL>", "'a-long-random-password'");
-      await expect(root.query(quoted)).rejects.toMatchObject({
-        code: "28P01",
-        message: "setting or updating a password is not supported in insecure mode",
-      });
+      if (secure) {
+        await root.query(quoted);
+      } else {
+        await expect(root.query(quoted)).rejects.toMatchObject({
+          code: "28P01",
+          message: "setting or updating a password is not supported in insecure mode",
+        });
+      }
     } finally {
       await root.query("drop user if exists facetdb_worker");
     }
@@ -435,7 +470,7 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     expect(await users()).toHaveLength(0);
   });
 
-  it("installs the listings fixture by the polling engine's plan: on the --insecure node the login's statement is refused for its password after the columns ran, and a fresh plan, once the login is made by hand, completes it", async () => {
+  it("installs the listings fixture by the polling engine's plan: on the --insecure node the login's statement is refused for its password after the columns ran, and a fresh plan, once the login is made by hand, completes it; on a secure node the install makes the login", async () => {
     await createListings();
     const plan = planned(
       await engine.planInstall(target, adminUrl, { ...deps, workerPassword: PASSWORD }),
@@ -447,6 +482,21 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     );
     const stopped = await engine.run(target, plan, adminUrl, { ...deps, workerPassword: PASSWORD });
     const at = plan.statements.findIndex((statement) => statement.secret === true);
+    if (secure) {
+      // A secure node takes the password: the install's own statement made the login, and the
+      // worker connects over TLS with it.
+      expect(stopped.stopped).toBeUndefined();
+      expect(JSON.stringify(stopped)).not.toContain(PASSWORD);
+      const worker = await workerConnector();
+      expect(await worker.read(["none"])).toMatchObject({ rows: [] });
+      const fresh = planned(await engine.planInstall(target, adminUrl, deps));
+      expect(fresh.statements.some((statement) => statement.purpose === "login")).toBe(false);
+      const before = { columns: await columns(), marks: await marks() };
+      await migrate();
+      expect({ columns: await columns(), marks: await marks() }).toEqual(before);
+      expect(await workerRights()).toEqual(["SELECT", "UPDATE"]);
+      return;
+    }
     // The statement's purpose in plain words, then the node's.
     expect(stopped.stopped).toEqual({
       at,
@@ -494,12 +544,12 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
 
   it("lets one of two projects' installs claim a table: the second, planned before the first ran, stops at its claim with the ownership refusal, and its plan and its worker are refused after", async () => {
     await createListings();
-    await root.query("create user if not exists facetdb_worker");
+    await ensureLogin();
     const other: EngineTarget = { ...target, project: { id: "proj_other", name: "Other" } };
     // Both plans read the table before either ran: neither sees a mark.
-    const second = planned(await engine.planInstall(other, adminUrl, deps));
+    const second = planned(await engine.planInstall(other, adminUrl, withPassword()));
     await migrate();
-    const lost = await engine.run(other, second, adminUrl, deps);
+    const lost = await engine.run(other, second, adminUrl, withPassword());
     expect(lost.stopped).toEqual({
       at: 0,
       refusal: {
@@ -517,6 +567,227 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     await expect(engine.open(other, workerUrl, deps)).rejects.toMatchObject({
       refusal: { code: "another-project" },
     });
+  });
+
+  /** FacetDB's columns of the listings with their types, as the node's catalog has them. */
+  async function ownedTypes(): Promise<Record<string, string>> {
+    const rows = await admin.query(
+      `select column_name, data_type, crdb_sql_type from information_schema.columns
+        where table_schema = 'public' and table_name = 'listings' order by ordinal_position`,
+    );
+    return Object.fromEntries(
+      rows
+        .filter((row) => OWNED.includes(String(row["column_name"])))
+        .map((row) => [
+          String(row["column_name"]),
+          `${String(row["data_type"])} (${String(row["crdb_sql_type"])})`,
+        ]),
+    );
+  }
+
+  /** What a new install's columns are on the node (the numbers 8-byte floats). */
+  const NEW_TYPES = {
+    facetdb_state_hash: "text (STRING)",
+    is_scam: "boolean (BOOL)",
+    is_scam_probability: "double precision (FLOAT8)",
+    facetdb_status: "text (STRING)",
+    facetdb_updated_at: "timestamp with time zone (TIMESTAMPTZ)",
+    facetdb_reviewed: "boolean (BOOL)",
+  };
+
+  it("makes a new install's answer numbers 8-byte floats: FLOAT8 on the node, a written 0.02 reads back 0.02, and a second and a third migrate refuse nothing and change nothing", async () => {
+    await installListings();
+    expect(await ownedTypes()).toEqual(NEW_TYPES);
+    await edit("r1", "one", 1_700_000_000);
+    const connector = await workerConnector();
+    const iterator = connector.watch()[Symbol.asyncIterator]();
+    expect(await yieldedWithin(iterator.next(), clock, 1)).toEqual(["r1"]);
+    const [claimed] = await connector.claim(1);
+    expect(claimed).toBe("r1");
+    const { rows } = await connector.read(["r1"]);
+    const low: RecordDecision = {
+      decisions: { is_scam: { kind: "decided", value: false, probabilityOrConfidence: 0.02 } },
+      status: "done",
+    };
+    expect(await connector.write("r1", low, rows[0]?.hash ?? "")).toEqual({ written: true });
+    await connector.ack(["r1"]);
+    // As the node keeps it: the double 0.02 itself, which a `real` would not equal.
+    const [stored] = await admin.query(
+      "select is_scam_probability::text as text, is_scam_probability = 0.02::float8 as exact from listings where id = 'r1'",
+    );
+    expect(stored).toEqual({ text: "0.02", exact: true });
+    expect((await connector.current(["r1"])).get("r1")).toMatchObject({
+      decisions: { is_scam: { kind: "decided", value: false, probabilityOrConfidence: 0.02 } },
+    });
+
+    // The catalog's spelling of each type is the one the install's check expects: no drift seen.
+    const before = { columns: await columns(), marks: await marks(), types: await ownedTypes() };
+    for (const _ of [2, 3]) {
+      const plan = await migrate();
+      expect(plan.statements.filter((statement) => /\badd column\b/.test(statement.text))).toEqual(
+        [],
+      );
+      expect({ columns: await columns(), marks: await marks(), types: await ownedTypes() }).toEqual(
+        before,
+      );
+    }
+    const checks = await engine.doctor(target, workerUrl, deps);
+    expect(checks.find((check) => check.name === "install")?.status).toBe("ok");
+  });
+
+  it("refuses an install whose answer numbers are real (FLOAT4, made by an earlier version) in Postgres's words and fix, changing nothing; uninstall without --purge, then migrate, makes them 8-byte", async () => {
+    await createListings();
+    await ensureLogin();
+    // The install as it was in an earlier version: the same plan, its numbers `real`.
+    const before277: SqlDialect = {
+      ...cockroachDialect,
+      types: { ...cockroachDialect.types, real: "real" },
+    };
+    const old = pollingEngine(before277, recording.connect, { cursors: undefined });
+    const oldPlan = planned(await old.planInstall(target, adminUrl, withPassword()));
+    expect((await old.run(target, oldPlan, adminUrl, withPassword())).stopped).toBeUndefined();
+    const installed = { columns: await columns(), marks: await marks(), types: await ownedTypes() };
+    expect(installed.types).toEqual({ ...NEW_TYPES, is_scam_probability: "real (FLOAT4)" });
+
+    const refused = await engine.planInstall(target, adminUrl, withPassword());
+    expect(refused).toEqual({
+      ok: false,
+      refusal: {
+        code: "migrate-refused",
+        message:
+          "public.listings: is_scam_probability is real; FacetDB now installs an answer's numbers as double precision and never changes a column's type in place. These columns come from an install made before FacetDB 0.1.0: run facetdb uninstall without --purge, which keeps the decision log; then facetdb migrate; then facetdb backfill --from-log, which writes the logged decisions back.",
+        fix: "change the table or the config as the message says, then run the command again; nothing was changed",
+      },
+    });
+    const checks = await engine.doctor(target, workerUrl, deps);
+    expect(checks.find((check) => check.name === "install")).toMatchObject({
+      status: "fail",
+      fix: "run facetdb uninstall without --purge, which keeps the decision log; then facetdb migrate; then facetdb backfill --from-log, which writes the logged decisions back",
+    });
+    expect(checks.find((check) => check.name === "install")?.detail).toContain(
+      "public.listings: is_scam_probability is real; FacetDB now installs an answer's numbers as double precision and never changes a column's type in place",
+    );
+    expect({ columns: await columns(), marks: await marks(), types: await ownedTypes() }).toEqual(
+      installed,
+    );
+
+    // The fix's first two steps (the third is the store's): no column of FacetDB's left, then a
+    // new install's.
+    const uninstall = planned(
+      await engine.planUninstall(target, adminUrl, { ...deps, purge: false, alsoUninstalling: [] }),
+    );
+    expect((await engine.run(target, uninstall, adminUrl, deps)).stopped).toBeUndefined();
+    expect(await ownedTypes()).toEqual({});
+    await migrate();
+    expect(await ownedTypes()).toEqual(NEW_TYPES);
+  });
+
+  /**
+   * The engine on a connect whose transactions, once each, ask the node to restart right after the
+   * statement `restarts` matches ran in them (`crdb_internal.force_retry`: SQLSTATE 40001 while
+   * the transaction is younger than the interval; asked after a statement whose results the client
+   * already has, so the node cannot retry it on its own), counting each 40001 the run met.
+   */
+  function restartingEngine(restarts: (text: string) => boolean) {
+    const forced = new Set<string>();
+    const met = { count: 0 };
+    const connect: PollingConnect = (url, options) => {
+      const client = recording.connect(url, options);
+      return {
+        query: client.query,
+        transaction: (work) =>
+          client
+            .transaction((query) =>
+              work(async (text, params) => {
+                const rows = await query(text, params);
+                if (restarts(text) && !forced.has(text)) {
+                  forced.add(text);
+                  await query("select crdb_internal.force_retry('5s'::interval)");
+                }
+                return rows;
+              }),
+            )
+            .catch((error: unknown) => {
+              if ((error as { code?: unknown }).code === "40001") {
+                met.count += 1;
+              }
+              throw error;
+            }),
+        close: () => client.close(),
+      };
+    };
+    return {
+      engine: pollingEngine(cockroachDialect, connect, { cursors: undefined }),
+      met,
+    };
+  }
+
+  it("runs again, on the node, a group it restarted, the claim's and a column's: the install is whole, each column added once with its mark", async () => {
+    await createListings();
+    await ensureLogin();
+    const { engine: restarting, met } = restartingEngine(
+      (text) =>
+        text.includes(`add column "facetdb_state_hash"`) ||
+        text.includes(`add column if not exists "is_scam_probability"`),
+    );
+    const sleeps = clock.sleeps.length;
+    const plan = planned(await restarting.planInstall(target, adminUrl, withPassword()));
+    const ran = await restarting.run(target, plan, adminUrl, withPassword());
+    expect(ran.stopped).toBeUndefined();
+    expect(met.count).toBe(2);
+    expect(clock.sleeps.slice(sleeps)).toEqual([25, 25]);
+    expect(await ownedTypes()).toEqual(NEW_TYPES);
+    expect(await marks()).toEqual({
+      ...Object.fromEntries(OWNED.map((name) => [name, "facetdb"])),
+      facetdb_state_hash: "facetdb:proj_listings",
+    });
+    expect(await workerRights()).toEqual(["SELECT", "UPDATE"]);
+    // The next migrate finds the install whole.
+    const before = { columns: await columns(), marks: await marks() };
+    await migrate();
+    expect({ columns: await columns(), marks: await marks() }).toEqual(before);
+  });
+
+  it(`polls by the column lastChanged names whatever its case: modified_at finds one created as "Modified_At", quoted as the catalog spells it in every poll; with both, the exact spelling`, async () => {
+    await admin.query(
+      `create table listings (id text primary key, title text, description text, "Modified_At" timestamptz not null default now())`,
+    );
+    await ensureLogin();
+    const named: EngineTarget = { ...target, lastChanged: "modified_at" };
+    const plan = await migrate(named);
+    expect(plan.notes[0]).toBe(
+      "FacetDB polls public.listings every 10 seconds by Modified_At, the column lastChanged names: the application must set Modified_At on every insert and every update, or a change it makes is never noticed",
+    );
+    const from = recording.sent.length;
+    await admin.query(
+      `insert into listings (id, title, description, "Modified_At") values ('r1', 'one', 'd', to_timestamp(1700000000::float8))`,
+    );
+    const connector = await workerConnector(named);
+    const iterator = connector.watch()[Symbol.asyncIterator]();
+    expect(await yieldedWithin(iterator.next(), clock, 1)).toEqual(["r1"]);
+    await answer(connector, "r1");
+    await admin.query(
+      `update listings set title = 'two', "Modified_At" = to_timestamp(1700000100::float8) where id = 'r1'`,
+    );
+    expect(await yieldedWithin(iterator.next(), clock, 3)).toEqual(["r1"]);
+    // Every poll names the column as the catalog has it, quoted; never the config's spelling.
+    const polls = recording.sent
+      .slice(from)
+      .filter((text) => text.includes(" as h, ") && text.includes(" as x"));
+    expect(polls.length).toBeGreaterThan(0);
+    for (const text of polls) {
+      expect(text).toContain(`"Modified_At"::text as c`);
+      expect(text).not.toContain(`"modified_at"`);
+    }
+
+    // Both spellings on the table: the exact one is the column lastChanged names.
+    await admin.query(
+      "alter table listings add column modified_at timestamptz not null default now()",
+    );
+    const exact = planned(await engine.planInstall(named, adminUrl, withPassword()));
+    expect(exact.notes[0]).toBe(
+      "FacetDB polls public.listings every 10 seconds by modified_at, the column lastChanged names: the application must set modified_at on every insert and every update, or a change it makes is never noticed",
+    );
   });
 
   it("refuses a table whose only key is CockroachDB's hidden rowid, as one with no primary key", async () => {
@@ -921,23 +1192,30 @@ describe.skipIf(skipUnless("COCKROACH_URL"))("the CockroachDB dialect on COCKROA
     await installListings();
     // The composition root's Postgres dialect, stood in for by one with Postgres's schemes and a
     // loopback rule: this package cannot load @facetdb/postgres, which loads it.
+    // On a secure node it reads sslmode as Postgres's own rule does (libpq's), as CockroachDB's.
     const postgresStandIn: SqlDialect = {
       ...plainDialect,
       name: "Postgres",
       schemes: ["postgres", "postgresql"],
+      ...(secure ? { tls: cockroachDialect.tls } : {}),
     };
     const wire = postgresWireEngine({
       postgres: postgresStandIn,
       connect: recording.connect,
       cursors: undefined,
     });
-    const url = urlOf(server, "facetdb_worker", "postgres");
+    const url = secure
+      ? urlOf(server, "facetdb_worker", "postgres", PASSWORD)
+      : urlOf(server, "facetdb_worker", "postgres");
     const checks = await wire.doctor(target, url, deps);
+    const host = new URL(server).host.replaceAll(".", "\\.");
     expect(checks[0]).toEqual({
       name: "dialect",
       status: "ok",
       detail: expect.stringMatching(
-        /^"listings" on 127\.0\.0\.1:26257\/facetdb_t076 answers version\(\) as CockroachDB \S+ v\d+\.\d+\.\d+, so FacetDB polls it with the CockroachDB dialect$/,
+        new RegExp(
+          `^"listings" on ${host}/facetdb_t076 answers version\\(\\) as CockroachDB \\S+ v\\d+\\.\\d+\\.\\d+, so FacetDB polls it with the CockroachDB dialect$`,
+        ),
       ),
     });
     expect(checks.slice(1).map((check) => [check.name, check.status])).toEqual([

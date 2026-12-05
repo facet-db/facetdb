@@ -146,6 +146,14 @@ export type PlanStatement = {
    * (the Postgres engine's test asserts it).
    */
   readonly secret?: true;
+  /**
+   * The statement that claims the table for the plan's project, where nothing locks a table
+   * (CockroachDB's polling install: `facetdb_state_hash` added with the project's mark, or the mark
+   * alone): `run` reads the table's mark again right after it, and after it fails, and stops with
+   * the ownership refusal when another project's is there (told by this flag, never by the
+   * statement's purpose).
+   */
+  readonly claim?: true;
 };
 
 /** The kinds of thing an install adds, and an uninstall or a prune removes or keeps. */

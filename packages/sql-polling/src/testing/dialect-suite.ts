@@ -502,6 +502,31 @@ export function runDialectConformance({ dialect, fixture }: DialectConformance):
       }
     });
 
+    it("flags as the claim exactly the install statements the run read the mark after when it went by purpose, and nothing of an uninstall or a prune", async () => {
+      const lock = dialect.lock?.(tableOf(dialect, targetOf(LISTINGS)));
+      for (const [title, plan] of await plans(dialect)) {
+        const flagged = plan.statements.flatMap((statement, index) =>
+          statement.claim === true ? [index] : [],
+        );
+        // As an earlier version went by purpose: every `marker` statement, where the dialect groups
+        // DDL and no lock statement holds the table.
+        const locks = plan.statements.some((statement) => statement.text === lock);
+        const byPurpose =
+          title.startsWith("install:") && dialect.atomic !== undefined && !locks
+            ? plan.statements.flatMap((statement, index) =>
+                statement.purpose === "marker" ? [index] : [],
+              )
+            : [];
+        expect(flagged, title).toEqual(byPurpose);
+      }
+      // Where the dialect claims a table, a fresh install's first statement is the one claim.
+      const fresh = await planTitled(dialect, FRESH_INSTALL);
+      const claims = fresh.statements.filter((statement) => statement.claim === true);
+      expect(claims).toEqual(
+        dialect.atomic !== undefined && dialect.lock === undefined ? [fresh.statements[0]] : [],
+      );
+    });
+
     it("uninstalls every column the install added, and the table's mark with them", async () => {
       const uninstall = await planTitled(dialect, UNINSTALL);
       const removed = uninstall.removes

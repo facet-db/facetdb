@@ -238,7 +238,7 @@ export const DATABASES: readonly KnownDatabase[] = [
       drizzle: "pg-core",
       prisma: "cockroachdb",
       boolean: { stored: "boolean", read: "boolean" },
-      real: "real",
+      real: "double precision",
       json: { stored: "jsonb", read: "object" },
       answersIn: "columns",
       ...POLLED_COLUMNS,

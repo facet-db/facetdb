@@ -11,7 +11,8 @@ import { renderDeclaration, renderDrizzle, renderPrisma } from "./types.ts";
  * @db.DoublePrecision`, Drizzle's `doublePrecision`, and the engine's words where a declaration
  * names the stored types (a polled Postgres table). Every Postgres answer column's type in the
  * snippets is the one the install's SQL gives it, trigger and polling install alike. CockroachDB's
- * Drizzle builder is Postgres's, so its output changes with it; its Prisma row stays as it was.
+ * Drizzle builder is Postgres's, so its output changes with it; its Prisma row is `Float
+ * @db.Float8` and its words double precision, as its install writes them.
  */
 
 const NUMBER_COLUMNS = [
@@ -175,7 +176,7 @@ describe("facetdb types for a Postgres source: an answer's numbers are double pr
     expect(declaration).not.toMatch(/\breal\b|double precision/);
   });
 
-  it("gives CockroachDB the same Drizzle builder, and leaves its Prisma row as it was", () => {
+  it("gives CockroachDB the same Drizzle builder, Prisma's Float @db.Float8 and the words double precision", () => {
     const drizzle = renderDrizzle(onEngine("cockroachdb"));
     for (const name of NUMBER_COLUMNS) {
       expect(drizzle).toContain(`: doublePrecision("${name}"),\n`);
@@ -183,7 +184,13 @@ describe("facetdb types for a Postgres source: an answer's numbers are double pr
     expect(drizzle).not.toMatch(/\breal\b/);
     const prisma = renderPrisma(onEngine("cockroachdb"));
     for (const name of NUMBER_COLUMNS) {
-      expect(prisma).toContain(`Float? @map("${name}") @db.Float4\n`);
+      expect(prisma).toContain(`Float? @map("${name}") @db.Float8\n`);
     }
+    expect(prisma).not.toContain("@db.Float4");
+    expect(renderDeclaration(onEngine("cockroachdb"))).toContain(
+      "a probability, confidence or expected value is double precision;",
+    );
+    // Postgres's own Prisma type is not CockroachDB's.
+    expect(renderPrisma(onEngine("postgres"))).not.toContain("@db.Float8");
   });
 });

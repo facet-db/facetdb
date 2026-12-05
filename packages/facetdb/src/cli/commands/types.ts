@@ -445,7 +445,7 @@ const PRISMA_TYPES: Readonly<
   },
   cockroachdb: {
     boolean: ["Boolean"],
-    real: ["Float", "@db.Float4"],
+    real: ["Float", "@db.Float8"],
     text: ["String"],
     status: ["String"],
     json: ["Json"],

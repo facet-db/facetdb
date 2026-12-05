@@ -17,7 +17,7 @@ commit;
 begin;
 set local autocommit_before_ddl = off;
 alter table "public"."listings"
-  add column if not exists "is_scam_probability" real;
+  add column if not exists "is_scam_probability" double precision;
 comment on column "public"."listings"."is_scam_probability" is 'facetdb';
 commit;
 
@@ -69,7 +69,7 @@ commit;
 begin;
 set local autocommit_before_ddl = off;
 alter table "public"."listings"
-  add column if not exists "is_scam_probability" real;
+  add column if not exists "is_scam_probability" double precision;
 comment on column "public"."listings"."is_scam_probability" is 'facetdb';
 commit;
 

@@ -1,4 +1,5 @@
 import {
+  type Clock,
   driverWords,
   type EnginePlan,
   type EngineTarget,
@@ -7,6 +8,7 @@ import {
   type RunOptions,
   type RunResult,
 } from "@facetdb/core";
+import { isRestart, RESTART_BACKOFF_MS, RESTART_RETRIES } from "../connector/index.ts";
 import type { PollingClient, PollingConnect, PollingQuery, SqlDialect } from "../dialect/index.ts";
 import { labelOf, purposeWords, readTable, tableOf } from "../install/index.ts";
 import { anotherProject, REFUSED_FIX } from "./plans.ts";
@@ -26,11 +28,12 @@ import { adminUrlRefusal, plainMessage } from "./urls.ts";
  * read before it"): right after the plan's lock statement, as the trigger engine checks right after
  * its claim, so another install of the table has either committed its mark (and stops this run) or
  * waits for this one; before anything where the dialect locks nothing, and, where it groups DDL
- * instead (`SqlDialect.atomic`), again right after the claim that opens its install. A dialect's
- * group runs inside the client's own transaction, so the driver rolls a failure back and no
- * connection is left in an aborted transaction. An empty plan that asks for the source's name back
- * (a log-only purge) reads the table too: an install made since it was planned makes the log live
- * again, and the store's purge must not follow.
+ * instead (`SqlDialect.atomic`), again right after the claim that opens its install (the statement
+ * the plan flags `claim`). A dialect's group runs inside the client's own transaction, so the
+ * driver rolls a failure back and no connection is left in an aborted transaction, and a group the
+ * server restarted runs again whole (`restartable`); no other statement is run twice. An empty plan
+ * that asks for the source's name back (a log-only purge) reads the table too: an install made
+ * since it was planned makes the log live again, and the store's purge must not follow.
  */
 
 /** What a run says when it reaches the plan's `secret` statement without a password. */
@@ -62,6 +65,30 @@ class Stop extends Error {
     super(refusal.message);
     this.name = "Stop";
     this.refusal = refusal;
+  }
+}
+
+/**
+ * A dialect's group, run again when the server restarted its transaction (SQLSTATE 40001,
+ * CockroachDB's "restart transaction"), after the connector's backoff (25, 50, 100 ms by `clock`),
+ * up to `RESTART_RETRIES` times; the count is the group's own. A 40001 means the server rolled the
+ * transaction back, at a statement or at its commit, and the driver rolled back after it (were that
+ * rollback to fail, its own error would arrive instead): nothing of the attempt was committed, and
+ * the next one runs the whole group from its first statement in a fresh transaction. Any other
+ * error is the run's, an ambiguous commit's above all (CockroachDB's 40003 "result is ambiguous",
+ * or a connection lost during the commit), since such a group may have committed.
+ */
+async function restartable(clock: Clock, group: () => Promise<unknown>): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await group();
+      return;
+    } catch (error) {
+      if (!isRestart(error) || attempt >= RESTART_RETRIES) {
+        throw error;
+      }
+      await clock.sleep(RESTART_BACKOFF_MS * 2 ** attempt);
+    }
   }
 }
 
@@ -133,10 +160,6 @@ export async function runPlan(
   const done: PlanStatement[] = [];
   const lock = dialect.lock?.(tableOf(dialect, target));
   const locks = lock !== undefined && plan.statements.some((statement) => statement.text === lock);
-  // Where nothing locks the table and the dialect groups DDL (CockroachDB), the install's first
-  // statement claims it: the mark is read again right after the claim, and after a claim that
-  // failed (another run added facetdb_state_hash first), so the loser stops with the refusal.
-  const claims = !locks && dialect.atomic !== undefined;
   let at = 0;
   // The statement being sent, until it is done: a failure then is that statement's, named by
   // its purpose; one of the run's own reads around it is not.
@@ -149,7 +172,10 @@ export async function runPlan(
     for (const [index, statement] of plan.statements.entries()) {
       at = index;
       running = statement;
-      const claim = claims && statement.purpose === "marker";
+      // Where nothing locks the table (CockroachDB), the install's first statement claims it: the
+      // mark is read again right after the claim, and after a claim that failed (another run added
+      // facetdb_state_hash first), so the loser stops with the refusal.
+      const claim = statement.claim === true;
       try {
         if (statement.secret === true) {
           const login = dialect.login;
@@ -165,9 +191,10 @@ export async function runPlan(
           await query(secret.text, secret.params);
         } else {
           const inner = dialect.atomic?.inner(statement.text);
-          await (inner === undefined || client === undefined
+          const grouping = client;
+          await (inner === undefined || grouping === undefined
             ? query(statement.text)
-            : client.transaction((grouped) => grouped(inner)));
+            : restartable(options.clock, () => grouping.transaction((grouped) => grouped(inner))));
         }
       } catch (error) {
         if (claim && !(error instanceof Stop)) {
