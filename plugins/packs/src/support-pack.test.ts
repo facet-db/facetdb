@@ -1,7 +1,7 @@
 import { facetdb, judgeDraftSource, noul, VERSION, wordingWarnings } from "facetdb";
 import { loadPlugin, type PackDefinition, type Plugin } from "facetdb/plugin";
 import { describe, expect, it } from "vitest";
-import plugin, { marketplace, support } from "./index.ts";
+import plugin, { leads, marketplace, support } from "./index.ts";
 import {
   contactProblems,
   readSample,
@@ -17,8 +17,8 @@ import {
  * The support inbox triage pack: it parses through the SDK's own checks with no wording warning,
  * its stakes and thresholds are the documented ones, it reads `subject` and `body` alone, its
  * option and level names describe content, its sample holds 50 complete labelled messages spread
- * over every answer with the refund and cancellation cases apart, and the plugin loads with both
- * packs. Nothing here calls a model: the live run is not built yet.
+ * over every answer with the refund and cancellation cases apart, and the plugin loads with the
+ * three packs. Nothing here calls a model: the live run is not built yet.
  */
 
 const QUESTIONS = [
@@ -364,14 +364,15 @@ describe("the support pack's sample", () => {
 });
 
 describe("the packs plugin with the support pack", () => {
-  it("passes loadPlugin's checks and provides both packs", async () => {
+  it("passes loadPlugin's checks and provides the three packs", async () => {
     const loaded = await loadPlugin("packs", {
       coreVersion: VERSION,
       importModule: installed(plugin),
     });
     expect(loaded.manifest.kinds).toEqual(["pack"]);
-    expect(Object.keys(loaded.packs)).toEqual(["marketplace", "support"]);
+    expect(Object.keys(loaded.packs)).toEqual(["marketplace", "support", "leads"]);
     expect(loaded.packs["marketplace"]).toBe(marketplace);
     expect(loaded.packs["support"]).toBe(support);
+    expect(loaded.packs["leads"]).toBe(leads);
   });
 });

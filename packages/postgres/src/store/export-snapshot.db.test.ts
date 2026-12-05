@@ -173,11 +173,16 @@ async function sessionsOf(app: string): Promise<Session[]> {
   return rows as unknown as Session[];
 }
 
-/** Every session of this database inside a transaction, the observer's own statement aside. */
+/**
+ * Every client session of this database inside a transaction, the observer's own statement aside.
+ * Client backends only: an autovacuum worker analysing the new scratch tables is in a transaction
+ * too, and is no session of ours.
+ */
 async function inTransaction(): Promise<string[]> {
   const rows = await observer.query(
     `select application_name || ': ' || state as session from pg_stat_activity
-      where datname = current_database() and pid <> pg_backend_pid() and xact_start is not null`,
+      where datname = current_database() and pid <> pg_backend_pid() and xact_start is not null
+        and backend_type = 'client backend'`,
   );
   return rows.map((row) => String(row["session"]));
 }

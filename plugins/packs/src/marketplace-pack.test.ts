@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { facetdb, judgeDraftSource, noul, VERSION, wordingWarnings } from "facetdb";
 import { loadPlugin, type PackDefinition, type Plugin } from "facetdb/plugin";
 import { describe, expect, it } from "vitest";
-import plugin, { marketplace, support } from "./index.ts";
+import plugin, { leads, marketplace, support } from "./index.ts";
 import {
   contactProblems,
   readSample,
@@ -250,9 +250,10 @@ describe("the packs plugin", () => {
     expect(loaded.manifest.name).toBe("packs");
     expect(loaded.manifest.kinds).toEqual(["pack"]);
     expect(loaded.manifest.secrets).toEqual([]);
-    expect(Object.keys(loaded.packs)).toEqual(["marketplace", "support"]);
+    expect(Object.keys(loaded.packs)).toEqual(["marketplace", "support", "leads"]);
     expect(loaded.packs["marketplace"]).toBe(marketplace);
     expect(loaded.packs["support"]).toBe(support);
+    expect(loaded.packs["leads"]).toBe(leads);
     for (const kind of [loaded.sources, loaded.actions, loaded.channels, loaded.providers]) {
       expect(kind).toEqual({});
     }

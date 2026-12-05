@@ -539,20 +539,37 @@ describe("Start from a pack: the empty case", () => {
       ),
     ).toBeInTheDocument();
     const rows = within(dialog).getAllByRole("listitem");
-    expect(rows.map((row) => within(row).getByText(/^(marketplace|triage)$/).textContent)).toEqual([
-      "marketplace",
-      "triage",
-    ]);
-    expect(rows[0]).toHaveTextContent("Trust and safety for listings");
-    expect(rows[1]).toHaveTextContent("GitHub issue triage");
-    expect(within(dialog).getByText("facetdb add packs", { selector: "code" })).toBeInTheDocument();
+    // One row per plugin: its packs' names, what each is for, and the one command that installs it.
     expect(
-      within(dialog).getByText("facetdb add github", { selector: "code" }),
+      rows.map((row) => [
+        within(row).getByText(/./, { selector: "strong" }).textContent,
+        within(row).getByText(/^facetdb add /, { selector: "code" }).textContent,
+      ]),
+    ).toEqual([
+      ["marketplace · support · leads", "facetdb add packs"],
+      ["triage", "facetdb add github"],
+    ]);
+    const [packsRow, triageRow] = rows;
+    if (packsRow === undefined || triageRow === undefined) {
+      throw new Error("the offer lists fewer than two plugins");
+    }
+    expect(packsRow).toHaveTextContent(
+      "Trust and safety for listings · Support inbox triage · Lead qualification",
+    );
+    expect(triageRow).toHaveTextContent("GitHub issue triage");
+    // `facetdb add packs` appears once, with one Copy, and Copy copies it.
+    expect(within(dialog).getAllByText("facetdb add packs", { selector: "code" })).toHaveLength(1);
+    await studio.user.click(
+      within(packsRow).getByRole("button", { name: "Copy facetdb add packs" }),
+    );
+    expect(studio.copied).toEqual(["facetdb add packs"]);
+    expect(
+      await within(packsRow).findByRole("button", { name: "Copied facetdb add packs" }),
     ).toBeInTheDocument();
     await studio.user.click(
-      within(dialog).getByRole("button", { name: "Copy facetdb add github" }),
+      within(triageRow).getByRole("button", { name: "Copy facetdb add github" }),
     );
-    expect(studio.copied).toEqual(["facetdb add github"]);
+    expect(studio.copied).toEqual(["facetdb add packs", "facetdb add github"]);
     // Nothing installs from the page, and there is nothing to add.
     expect(within(dialog).queryByRole("radio")).toBeNull();
     expect(confirmIn(dialog, "Add to the draft")).toBeDisabled();

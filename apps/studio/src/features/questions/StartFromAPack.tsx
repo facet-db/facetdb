@@ -24,10 +24,17 @@ import { plural, TYPE_WORDS } from "./words.ts";
  * only. Nothing is written before Apply's own diff and confirm.
  */
 
-/** The first-party plugins that bring a pack, for a project that has none installed. */
+/**
+ * The first-party plugins that bring a pack, for a project that has none installed: one row per
+ * plugin, its packs' names and what each is for, in the same order.
+ */
 const PACK_PLUGINS = [
-  { pack: "marketplace", words: "Trust and safety for listings", command: "facetdb add packs" },
-  { pack: "triage", words: "GitHub issue triage", command: "facetdb add github" },
+  {
+    packs: "marketplace · support · leads",
+    words: "Trust and safety for listings · Support inbox triage · Lead qualification",
+    command: "facetdb add packs",
+  },
+  { packs: "triage", words: "GitHub issue triage", command: "facetdb add github" },
 ] as const;
 
 const percent = (figure: number): string => `${String(Math.round(figure * 100))}%`;
@@ -242,9 +249,9 @@ function NoPack() {
       </p>
       <ul className="m-0 grid list-none p-0">
         {PACK_PLUGINS.map((entry) => (
-          <li key={entry.pack} className={`${ROW} ${FIRST_ROW}`}>
+          <li key={entry.command} className={`${ROW} ${FIRST_ROW}`}>
             <span className="grid min-w-0 flex-[1_1_200px] gap-1">
-              <strong className="font-semibold">{entry.pack}</strong>
+              <strong className="font-semibold">{entry.packs}</strong>
               <span className="text-[12.5px] text-text-2">{entry.words}</span>
             </span>
             <div className="min-w-0 flex-[1_1_240px]">

@@ -1,0 +1,607 @@
+{
+  "pack": "leads",
+  "fields": ["company", "role", "message"],
+  "about": "50 enquiries from a contact or demo-request form, written for this sample: companies with coined names on the reserved .example domain, which never resolves, invented roles, and invented messages to the maker of an unnamed business software product. No real person or company appears, no record holds a person's name, an email address, a street address or a phone number, and amounts are made up. The enquiries were written beside the pack's wording by the same hand, so the sample is no blind test of it. Each enquiry carries the answer a sales lead would give to each question from the enquiry alone, read by the words of the pack's questions and nothing else: for buying_stage the name of one of its levels, for buyer_inquiry, decision_maker and budget_stated yes or no, and for any question \"unsure\". \"unsure\" means that lead would not decide from the enquiry alone and would send it to review. A live run counts agreement this way. A level agrees when the model's top answer is that one at confidence 0.50 or above, and unsure agrees when the confidence is below 0.50 (buying_stage is low stakes). For the three yes-or-no questions, all low stakes, unsure agrees with a probability strictly between 0.30 and 0.70, and yes and no agree with an automatic yes and an automatic no. The evidence reports a review on a labelled enquiry, and an automatic answer on an unsure enquiry, apart from the answers that are wrong. How the words were read where a reader could hesitate: a question about the price is evaluating, and ready_to_buy is a sender who means to buy now; a reseller and a consultant buying for a client are yes on buyer_inquiry; a role that neither controls spending nor only uses or assesses tools, with a message about buying that is silent on who decides, is unsure on decision_maker; and money that may or may not cover this purchase is unsure on budget_stated. The criteria describe kinds of situations and share no quoted phrase and no run of four words with any enquiry.",
+  "records": [
+    {
+      "id": "e01",
+      "company": "Quillonvey Dental Group (quillonvey-dental.example)",
+      "role": "Practice manager",
+      "message": "Hello, we run four dental practices and your name keeps coming up at conferences. What exactly does your platform do, and what kinds of practices use it? Is there somewhere I can read more?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e02",
+      "company": "Zorvane Content Studio (zorvane.example)",
+      "role": "Business development representative",
+      "message": "Hi there, I came across your site and noticed your blog hasn't been updated in a while. Our agency writes long-form articles for software companies, and we can deliver eight posts a month for a flat $1,200. Would you be open to a quick call next week to go over some samples?",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e03",
+      "company": "Ambrevik Home Goods (ambrevik.example)",
+      "role": "Owner",
+      "message": "We'd like to get started. Can you send a quote for 15 seats on the annual plan, and let me know how soon we could begin?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e04",
+      "company": "Tolvenmark Recruitment (tolvenmark.example)",
+      "role": "Head of Operations",
+      "message": "We're comparing you with two other platforms. What matters most to us is whether you connect to our applicant tracking system and how reporting works across our branches. Spending on this was signed off in our spring planning round. Could we see a demo?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "yes",
+        "budget_stated": "yes"
+      }
+    },
+    {
+      "id": "e05",
+      "company": "Rankzorro Max SEO (rankzorro.example)",
+      "role": "SEO expert",
+      "message": "GUARANTEED first page ranking!!! We noticed your website is losing traffic. Reply YES for a free audit worth $500. Limited slots this month only.",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e06",
+      "company": "Ferliquo Furniture (ferliquo.example)",
+      "role": "Marketing coordinator",
+      "message": "My manager asked me to look into tools like yours. Could you send a brochure or an overview I can pass along to her?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e07",
+      "company": "Pellumine Insurance Brokers (pellumine.example)",
+      "role": "IT manager",
+      "message": "Could you send a formal quote for 40 users with single sign-on? I'll take it to our finance director.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e08",
+      "company": "University of Varnholme (varnholme-uni.example)",
+      "role": "MSc student",
+      "message": "Hi, I'm writing my thesis on how small companies adopt workflow software. Would someone from your team be willing to fill in a short questionnaire, about 15 minutes, for my research? It would help me a lot.",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e09",
+      "company": "Brauxley Orchard Farms (brauxley.example)",
+      "role": "General manager",
+      "message": "We've narrowed it down to you and one other provider. Can you walk me through how your offline mode works out in the fields? I make the final call here, and we can put up to $300 a month towards this.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "yes",
+        "budget_stated": "yes"
+      }
+    },
+    {
+      "id": "e10",
+      "company": "Kittewynd Events (kittewynd.example)",
+      "role": "Founder",
+      "message": "Roughly what does it cost? Just curious, we're nowhere near deciding anything.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e11",
+      "company": "Quenvarro Veterinary Clinic (quenvarro.example)",
+      "role": "Practice administrator",
+      "message": "We've used your software for about a year. Since yesterday the weekly reports come out empty for our second location, though the data shows fine in the app. Can someone take a look today?",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e12",
+      "company": "Nyxolde IT Services (nyxolde.example)",
+      "role": "Partnerships manager",
+      "message": "We're a managed IT provider looking after about 200 small business clients. Do you have a reseller or partner programme, and what margins do partners usually get?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "unsure",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e13",
+      "company": "Saltquist Brewing Co (saltquist.example)",
+      "role": "Co-owner",
+      "message": "We're a small brewery with a taproom and about 20 staff. Just curious what kinds of businesses use you. No plans yet, only learning.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e14",
+      "company": "Brindlevox Veterinary Group (brindlevox.example)",
+      "role": "Finance director",
+      "message": "We have £12,000 earmarked for this. Could you put together a proposal and a contract covering our three practices?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "yes",
+        "budget_stated": "yes"
+      }
+    },
+    {
+      "id": "e15",
+      "company": "Not currently employed",
+      "role": "Frontend developer",
+      "message": "Hello, I'm very interested in joining your engineering team. I have four years of experience with React and TypeScript, and I used your product at my previous job. Is there a careers page, or someone I can send my CV to?",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e16",
+      "company": "Larquenne Legal (larquenne.example)",
+      "role": "Paralegal",
+      "message": "The partners asked me to find out whether your tool supports single sign-on and where client data is stored. We're trialling a couple of options this month. The firm has a line for software in its budget, but I'd have to check whether it covers this.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "no",
+        "budget_stated": "unsure"
+      }
+    },
+    {
+      "id": "e17",
+      "company": "Crumbravel Bakery (crumbravel.example)",
+      "role": "Manager",
+      "message": "How much is it for a single shop?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e18",
+      "company": "Personal project",
+      "role": "Hobbyist",
+      "message": "Could I use this to keep track of my model railway club's meets and exhibitions? It's just for fun, we're about a dozen members.",
+      "expected": {
+        "buyer_inquiry": "unsure",
+        "buying_stage": "evaluating",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e19",
+      "company": "Marrowquay District Council (marrowquay-council.example)",
+      "role": "Digital services analyst",
+      "message": "Our department is starting to look at this kind of software for next year. Do you work with local government at all, and do you have any case studies?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e20",
+      "company": "Ferruvane Engineering (ferruvane.example)",
+      "role": "CTO",
+      "message": "We're running a proof of concept with a competitor of yours right now. What would make your platform a better fit for a team of 60 engineers? Funding for a tool here is already approved.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "yes",
+        "budget_stated": "yes"
+      }
+    },
+    {
+      "id": "e21",
+      "company": "Bracknoth College (bracknoth.example)",
+      "role": "Student",
+      "message": "For a class project we have to analyse a software company's pricing strategy. Could you tell us how you decided on your plan tiers and whether they have changed over time? Thanks in advance!",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e22",
+      "company": "Thrumcoyle Primary (thrumcoyle.example)",
+      "role": "School business manager",
+      "message": "We'd like a quote for the education plan, please. The governors have agreed spending of up to £2,500 on this for the academic year.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "unsure",
+        "budget_stated": "yes"
+      }
+    },
+    {
+      "id": "e23",
+      "company": "Fenquill & Ashvary Accountants (fenquillashvary.example)",
+      "role": "IT assistant",
+      "message": "Our exports to the accounting system keep failing with a timeout. If this is a limit of our current plan, would the higher plan fix it? We'd rather pay more than keep doing these by hand.",
+      "expected": {
+        "buyer_inquiry": "unsure",
+        "buying_stage": "unsure",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e24",
+      "company": "Brevelloch Housing Association (brevelloch-ha.example)",
+      "role": "Data lead",
+      "message": "We're a non-profit housing provider. What sort of organisations are your typical customers, and do you have any case studies from the housing sector?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e25",
+      "company": "Cobaltrix Finchworks (cobaltrix.example)",
+      "role": "Support engineer",
+      "message": "Our sync with your API has been failing since Monday with rate-limit errors. Could someone check our account? Also, our sister company keeps asking what we use: is there someone they could talk to?",
+      "expected": {
+        "buyer_inquiry": "unsure",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e26",
+      "company": "Crallixby Paving (crallixby.example)",
+      "role": "Owner-operator",
+      "message": "Price please. Just me and two crews.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e27",
+      "company": "n/a",
+      "role": "Manager",
+      "message": "Congratulations, your domain has been selected for our premium business directory listing. Confirm your details to activate your listing before it expires.",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e28",
+      "company": "Rookvantle Hotels (rookvantle.example)",
+      "role": "Revenue manager",
+      "message": "We spend a fair amount on our current reporting tool and aren't happy with it. Can you show us how yours compares on forecasting?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "unsure",
+        "budget_stated": "unsure"
+      }
+    },
+    {
+      "id": "e29",
+      "company": "Ashquorne Dental Lab (ashquorne.example)",
+      "role": "Lab director",
+      "message": "We've decided to go with you. What do I need to sign, and can we start on the first of next month?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e30",
+      "company": "Quaylombe Learning Trust (quaylombe.example)",
+      "role": "Head of IT",
+      "message": "Do you work with schools at all? I'm only gathering information at this stage.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e31",
+      "company": "Marlyth Advisory (marlyth.example)",
+      "role": "Independent consultant",
+      "message": "I advise a mid-sized retailer on their systems and I'm shortlisting tools for them. Can you share how you compare with the bigger names, so I can include you in my recommendation?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e32",
+      "company": "Tessaroon Design Studio (tessaroon.example)",
+      "role": "Senior designer",
+      "message": "Is there a free trial? We'd want to test it on one project with the whole team before switching from what we use now. There's some money for tooling this year, though I don't know whether this would fit in it.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "no",
+        "budget_stated": "unsure"
+      }
+    },
+    {
+      "id": "e33",
+      "company": "Self-employed",
+      "role": "Sales professional",
+      "message": "I saw you're growing and wanted to ask whether you're hiring account managers. I've spent six years selling business software to logistics firms and would love to talk about joining.",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e34",
+      "company": "Fairquill Community Trust (fairquill.example)",
+      "role": "Founder and trustee",
+      "message": "We're a small charity with limited funds, so cost matters a lot to us. If you have a charity rate, what would it come to for five volunteers?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "yes",
+        "budget_stated": "unsure"
+      }
+    },
+    {
+      "id": "e35",
+      "company": "Hartovex Precision (hartovex.example)",
+      "role": "Plant manager",
+      "message": "Saw your talk at a trade fair and would like to learn more about what you offer manufacturers. We have money set aside for new software this year, but we're early in the process.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "unsure",
+        "budget_stated": "yes"
+      }
+    },
+    {
+      "id": "e36",
+      "company": "Pinzarro Clinics (pinzarro.example)",
+      "role": "Clinical systems lead",
+      "message": "We use your platform at our main clinic and have agreed to roll it out to our other three sites. Can you send an order form for the extra clinics?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e37",
+      "company": "Vossquell Holdings (vossquell.example)",
+      "role": "Manager",
+      "message": "Interested. Please call me back.",
+      "expected": {
+        "buyer_inquiry": "unsure",
+        "buying_stage": "unsure",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e38",
+      "company": "Grislovar Freight (grislovar.example)",
+      "role": "Procurement officer",
+      "message": "Please send your standard contract and a price for 120 users. We need it in place for the start of our financial year. Our approved budget is between 25 and 30 thousand.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "unsure",
+        "budget_stated": "yes"
+      }
+    },
+    {
+      "id": "e39",
+      "company": "Garnequin Architects (garnequin.example)",
+      "role": "Office manager",
+      "message": "One of our users got locked out after too many password attempts, and the reset email never arrives. We're on the Team plan. How do we get her back in?",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e40",
+      "company": "Sundravel Opticians (sundravel.example)",
+      "role": "Receptionist",
+      "message": "Can I book a demo for my boss? She wants to see how the booking side works before she decides.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e41",
+      "company": "Gallowquin Foods (gallowquin.example)",
+      "role": "Head of Finance",
+      "message": "Next year's budget hasn't been confirmed, but software like yours is on our list. Could you send a short overview so I can plan for it?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e42",
+      "company": "Lumbrattix Staffing (lumbrattix.example)",
+      "role": "Account executive",
+      "message": "We place offshore QA engineers with software teams. Many of our clients halve their testing costs in the first quarter. Can I send over a short deck on how we could support your release cycle?",
+      "expected": {
+        "buyer_inquiry": "no",
+        "buying_stage": "not_buying",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e43",
+      "company": "Meadovance Care Homes (meadovance.example)",
+      "role": "Regional manager",
+      "message": "We currently pay for a tool that does about half of this, and that contract ends in spring. I'd like to understand how yours handles shift handovers and whether it runs on tablets. We've allowed around £8,000 a year for the replacement.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "unsure",
+        "budget_stated": "yes"
+      }
+    },
+    {
+      "id": "e44",
+      "company": "Quorrindel Architects (quorrindel.example)",
+      "role": "Studio manager",
+      "message": "We already use your platform and need six more seats for new hires starting in March. Can you send an updated invoice?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e45",
+      "company": "Kelvardine University Enterprise Society (kelvardine-uni.example)",
+      "role": "Student founder",
+      "message": "Three of us are building a small delivery startup on campus. Is there a free or discounted plan for something like us?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e46",
+      "company": "Corvanthe Logistics (corvanthe.example)",
+      "role": "Operations analyst",
+      "message": "Can you send me some general material about the product? I'm putting together an overview of tools in this space for our team.",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "no",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e47",
+      "company": "Stellquorn Robotics (stellquorn.example)",
+      "role": "Head of Customer Success",
+      "message": "Ready to move forward once legal has reviewed the terms. Can you send the order form and your data processing agreement?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "ready_to_buy",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e48",
+      "company": "Pellvinne Physio (pellvinne.example)",
+      "role": "Physiotherapist and owner",
+      "message": "Hi! What size of business is this usually for?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "researching",
+        "decision_maker": "yes",
+        "budget_stated": "no"
+      }
+    },
+    {
+      "id": "e49",
+      "company": "Selwarrow Print Works (selwarrow.example)",
+      "role": "Production manager",
+      "message": "Any spend needs sign-off from head office, though I've heard there might be some money left in this year's improvement fund. Can we set up a trial for my team?",
+      "expected": {
+        "buyer_inquiry": "yes",
+        "buying_stage": "evaluating",
+        "decision_maker": "no",
+        "budget_stated": "unsure"
+      }
+    },
+    {
+      "id": "e50",
+      "company": "Ondrevalt Group (ondrevalt.example)",
+      "role": "Project coordinator",
+      "message": "Saw your stand at the trade fair last week. Can someone call me about what you do?",
+      "expected": {
+        "buyer_inquiry": "unsure",
+        "buying_stage": "researching",
+        "decision_maker": "unsure",
+        "budget_stated": "no"
+      }
+    }
+  ]
+}

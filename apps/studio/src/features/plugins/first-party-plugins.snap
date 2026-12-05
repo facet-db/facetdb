@@ -291,7 +291,8 @@
         "provider": [],
         "pack": [
           "marketplace",
-          "support"
+          "support",
+          "leads"
         ]
       },
       "core": {

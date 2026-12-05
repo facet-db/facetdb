@@ -1,7 +1,7 @@
 {
   "name": "packs",
   "package": "@facetdb/packs",
-  "description": "The marketplace trust and safety question pack: scams, banned items, payment outside the platform and counterfeits.",
+  "description": "Question packs: marketplace trust and safety, support inbox triage and lead qualification.",
   "kinds": ["pack"],
   "facetdb": ">=0.0.0 <1.0.0",
   "verified": true

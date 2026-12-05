@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "generatedAt": "2026-11-13T07:21:16.151Z",
+  "generatedAt": "2026-11-20T03:24:15.128Z",
   "plugins": [
     {
       "name": "email",
@@ -23,7 +23,7 @@
     {
       "name": "packs",
       "package": "@facetdb/packs",
-      "description": "The marketplace trust and safety question pack: scams, banned items, payment outside the platform and counterfeits.",
+      "description": "Question packs: marketplace trust and safety, support inbox triage and lead qualification.",
       "kinds": ["pack"],
       "facetdb": ">=0.0.0 <1.0.0",
       "verified": true,
