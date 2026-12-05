@@ -1,4 +1,4 @@
-import type { EngineTarget, PlanResult } from "@facetdb/core";
+import type { EngineTarget, PlanResult, Refusal } from "@facetdb/core";
 import { FakeClock, FakeEngine } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createApp } from "../app.ts";
@@ -638,7 +638,7 @@ describe("the admin connection string reaches no response and no log line", () =
 });
 
 describe("a table facetdb.config.ts already names", () => {
-  const TAKEN = {
+  const TAKEN: Refusal = {
     code: "table-taken",
     message:
       'public.listings is already the table of the source "listings" in facetdb.config.ts, so it is not set up again under another name',

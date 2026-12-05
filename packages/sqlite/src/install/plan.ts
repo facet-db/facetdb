@@ -1,4 +1,4 @@
-import type { EnginePlan, PlanResult, Refusal } from "@facetdb/core";
+import type { EnginePlan, FixCode, PlanResult, Refusal } from "@facetdb/core";
 
 /**
  * The words every SQLite plan shares with Postgres's for the same situations (the engine plans), so
@@ -17,11 +17,11 @@ export const REFUSED_FIX =
 export const REFUSED_AFTER_WAL_FIX =
   "change the table or the config as the message says, then run the command again; the file was put in WAL mode, which stays, and nothing else was changed";
 
-export function refusal(code: string, message: string): Refusal {
+export function refusal(code: FixCode, message: string): Refusal {
   return { code, message, fix: REFUSED_FIX };
 }
 
-export function refused(code: string, message: string): PlanResult {
+export function refused(code: FixCode, message: string): PlanResult {
   return { ok: false, refusal: refusal(code, message) };
 }
 

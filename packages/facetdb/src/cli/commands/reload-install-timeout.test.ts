@@ -1,4 +1,10 @@
-import { type DoctorCheck, type QuestionSet, type Worker, whenUtc } from "@facetdb/core";
+import {
+  type DoctorCheck,
+  type DoctorCheckName,
+  type QuestionSet,
+  type Worker,
+  whenUtc,
+} from "@facetdb/core";
 import { FakeConnector, FakeDatabase, freshHeldModel } from "@facetdb/core/testing";
 import type { Asker, ReloadSummary } from "@facetdb/server";
 import { describe, expect, it } from "vitest";
@@ -60,7 +66,11 @@ const LISTINGS = project([{ name: "listings" }]);
 const WITH_ORDERS = project([{ name: "listings" }, { name: "orders" }]);
 const ADDED = project([{ name: "listings", questions: { is_scam: SCAM, is_vehicle: VEHICLE } }]);
 
-const ok = (name: string): DoctorCheck => ({ name, status: "ok", detail: `${name} is fine` });
+const ok = (name: DoctorCheckName): DoctorCheck => ({
+  name,
+  status: "ok",
+  detail: `${name} is fine`,
+});
 /** A doctor that read the columns and the worker login's rights itself (MySQL's, SQL Server's). */
 const HOLDS: readonly DoctorCheck[] = [ok("database"), ok("install"), ok("grants")];
 /** PostgreSQL's: no rights check, so only a finished install run lets the reading hold. */

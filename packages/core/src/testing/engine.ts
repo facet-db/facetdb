@@ -171,7 +171,7 @@ function plaintextRefusal(
     return undefined;
   }
   return {
-    code: "insecure-url",
+    code: "database-url-tls",
     message: `the URL would send the password to ${hostname} in the clear; nothing was connected`,
     fix: "add tls=true to the URL, or pass --allow-insecure for a network you trust",
   };
@@ -460,7 +460,7 @@ export class FakeEngine implements DatabaseEngine {
   ): Promise<readonly DoctorCheck[]> {
     const insecure = plaintextRefusal(url, deps);
     if (insecure !== undefined) {
-      return [{ name: "connection", status: "fail", detail: insecure.message, fix: insecure.fix }];
+      return [{ name: "database", status: "fail", detail: insecure.message, fix: insecure.fix }];
     }
     return this.#doctor(target, deps);
   }

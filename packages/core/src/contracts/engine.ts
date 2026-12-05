@@ -2,6 +2,7 @@ import type { QuestionSet } from "../questions/index.ts";
 import type { OnChange } from "../records/index.ts";
 import type { Clock } from "./clock.ts";
 import type { Capabilities, Connector, ReadRow, RecordKey } from "./connector.ts";
+import type { DoctorCheckName, FixCode } from "./fix-pages.ts";
 
 /**
  * The database engine contract (anyone can add a database by implementing it): what one database
@@ -344,8 +345,8 @@ export type EnginePlan = {
  * and the docs page of its code.
  */
 export type Refusal = {
-  /** A short kebab-case id: `no-primary-key`, `another-project`, `no-replica-set`. */
-  readonly code: string;
+  /** A code of the docs table (fix-pages.ts): `primary-key`, `another-project`, `no-replica-set`. */
+  readonly code: FixCode;
   readonly message: string;
   readonly fix: string;
 };
@@ -403,7 +404,7 @@ export type RunResult = {
  */
 export type DoctorCheck = {
   /** What was checked: `database`, `pooler`, `install`; doctor's error code is `doctor-<name>`. */
-  readonly name: string;
+  readonly name: DoctorCheckName;
   /**
    * `fail` counts, and doctor exits 1 naming the first; `skip` is a check an earlier failure left
    * nothing to look at; `warn` is worth knowing and never a failure (the database is 190 ms away),
@@ -693,7 +694,7 @@ export type DatabaseEngine = {
     deps: Pick<EngineDeps, "allowInsecure"> & Pick<EngineVoice, "warn">,
   ): Promise<KeyText>;
   /** The checks `doctor` runs, in order, and what each looks at: `doctor --dry-run` lists them. */
-  readonly checks: readonly { readonly name: string; readonly looksAt: string }[];
+  readonly checks: readonly { readonly name: DoctorCheckName; readonly looksAt: string }[];
   /**
    * The source's table as the engine's words name it: what every command's headers and
    * confirmations say (migrate, uninstall, preview, backfill, explain, dev). `url` is a connection

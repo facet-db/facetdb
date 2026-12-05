@@ -1,4 +1,4 @@
-import { EngineRefusal, type EngineTarget, type QuestionSet } from "@facetdb/core";
+import { EngineRefusal, type EngineTarget, type QuestionSet, type Refusal } from "@facetdb/core";
 import { FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createPollingConnector } from "../connector/index.ts";
@@ -256,7 +256,7 @@ describe("Oracle's own rules", () => {
   it.each(["BLOB", "LONG", "LONG RAW", "RAW", "XMLTYPE", "ROWID"])(
     "refuses a %s state field with the same words at migrate, at the worker's open, at doctor and in a connector made without columns",
     async (type) => {
-      const words = {
+      const words: Refusal = {
         code: "state-field",
         message: `APP.listings's state field description (${type}) holds nothing Oracle can read as text, so FacetDB can neither notice its changes nor ask a question about it`,
         fix: "take description out of read, which names text, number and date columns; to ask about what it holds, keep a description in a text column and read that one",

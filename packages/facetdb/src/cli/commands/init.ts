@@ -14,6 +14,7 @@ import {
   CliError,
   databaseLabel,
   defineCommand,
+  docsPage,
   type EngineEntry,
   EXIT_USAGE,
   type Workspace,
@@ -234,7 +235,7 @@ export function configTemplate(
 ): string {
   return [
     "// facetdb.config.ts: one project, one source per table, one question set per source.",
-    "// What each setting means: https://docs.facetdb.dev/config",
+    `// What each setting means: ${docsPage("config")}`,
     'import { env, facetdb, noul } from "facetdb";',
     "",
     "export default facetdb({",

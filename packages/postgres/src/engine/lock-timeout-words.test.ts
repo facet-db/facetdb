@@ -2,6 +2,7 @@ import type {
   EngineDeps,
   EnginePlan,
   EngineTarget,
+  FixCode,
   PlanResult,
   QuestionSet,
   RunResult,
@@ -146,7 +147,7 @@ function only(plan: EnginePlan, matches: (text: string) => boolean): number {
   return found[0] as number;
 }
 
-function stopped(at: number, code: string, message: string, fix: string): RunResult {
+function stopped(at: number, code: FixCode, message: string, fix: string): RunResult {
   return { ran: [], stopped: { at, refusal: { code, message, fix } }, removed: [], notes: [] };
 }
 

@@ -357,7 +357,7 @@ describe("the setup door's inspection", () => {
         `postgres://${MARK_USER}:${MARK_PASSWORD}@db.example.com/app`,
         undefined,
       ),
-    ).toMatchObject({ kind: "refused", code: "insecure-url" });
+    ).toMatchObject({ kind: "refused", code: "database-url-tls" });
     expect(t.engine.inspected).toEqual([]);
   });
 });

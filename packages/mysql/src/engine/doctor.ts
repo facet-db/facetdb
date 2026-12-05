@@ -1,6 +1,7 @@
 import {
   type Clock,
   type DoctorCheck,
+  type DoctorCheckName,
   type DoctorDeps,
   driverWords,
   type EngineTarget,
@@ -52,7 +53,10 @@ import {
 export const MINIMUM_MYSQL = [8, 0] as const;
 export const MINIMUM_MARIADB = [10, 5] as const;
 
-export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: string }[] = [
+export const DOCTOR_CHECKS: readonly {
+  readonly name: DoctorCheckName;
+  readonly looksAt: string;
+}[] = [
   {
     name: "database",
     looksAt:
@@ -87,15 +91,23 @@ const ROUND_TRIPS = 3;
 /** Above this many milliseconds a round trip is a warning: the 1 second target assumes a near database. */
 const FAR_MS = 100;
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string, fix: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
   fix,
 });
-const skip = (name: string, detail: string): DoctorCheck => ({ name, status: "skip", detail });
-const warn = (name: string, detail: string): DoctorCheck => ({ name, status: "warn", detail });
+const skip = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "skip",
+  detail,
+});
+const warn = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "warn",
+  detail,
+});
 
 /** The middle of three numbers, so a single slow or fast trip does not decide. */
 function median(a: number, b: number, c: number): number {

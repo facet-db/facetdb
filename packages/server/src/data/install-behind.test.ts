@@ -1,4 +1,4 @@
-import type { DoctorCheck } from "@facetdb/core";
+import type { DoctorCheck, DoctorCheckName } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createDoctors } from "./doctor.ts";
@@ -32,14 +32,14 @@ const reads: DashboardReads = {
   backfillFinishedAt: () => Promise.resolve(undefined),
 };
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
   fix: "run facetdb migrate",
 });
-const skip = (name: string): DoctorCheck => ({
+const skip = (name: DoctorCheckName): DoctorCheck => ({
   name,
   status: "skip",
   detail: "not checked: the database check did not pass",

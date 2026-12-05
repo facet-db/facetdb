@@ -1,4 +1,4 @@
-import type { DoctorCheck } from "@facetdb/core";
+import type { DoctorCheck, DoctorCheckName } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
 import { describe, expect, it } from "vitest";
 import { createDoctors } from "./doctor.ts";
@@ -32,7 +32,7 @@ const reads: DashboardReads = {
   backfillFinishedAt: () => Promise.resolve(undefined),
 };
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
 
 /** A table source whose doctor answers the checks given. */
 function source(name: string, checks: readonly DoctorCheck[]): SourceFacts {

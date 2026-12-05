@@ -2,6 +2,7 @@ import type {
   EngineObject,
   EnginePlan,
   EngineTarget,
+  FixCode,
   PlanStatement,
   Refusal,
   RunOptions,
@@ -240,7 +241,11 @@ function scriptRefusal(
   target: EngineTarget,
   plan: EnginePlan,
 ): Refusal | undefined {
-  const refusal = (code: string, message: string): Refusal => ({ code, message, fix: REFUSED_FIX });
+  const refusal = (code: FixCode, message: string): Refusal => ({
+    code,
+    message,
+    fix: REFUSED_FIX,
+  });
   if (error instanceof Error && sqlState(error) === RAISED && error.message.startsWith(FACETDB)) {
     const message = error.message.slice(FACETDB.length);
     const table = `${target.schema ?? "public"}.${target.table}`;

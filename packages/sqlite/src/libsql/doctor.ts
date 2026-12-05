@@ -1,4 +1,10 @@
-import { type DoctorCheck, type DoctorDeps, driverWords, type EngineTarget } from "@facetdb/core";
+import {
+  type DoctorCheck,
+  type DoctorCheckName,
+  type DoctorDeps,
+  driverWords,
+  type EngineTarget,
+} from "@facetdb/core";
 import type { SqliteClient } from "../connector/index.ts";
 import {
   CAPTURE_LOOKS_AT,
@@ -28,41 +34,47 @@ import {
  * changed. No word holds the token or the URL.
  */
 
-export const LIBSQL_DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: string }[] =
-  [
-    {
-      name: "server",
-      looksAt:
-        "checks that the URL names a libSQL server reached with TLS (or on this machine) and that it answers a query",
-    },
-    {
-      name: "token",
-      looksAt: `reads the auth token from the source's variable with _AUTH_TOKEN appended, else ${LIBSQL_TOKEN_VARIABLE}, and checks the server accepts it (a server on this machine may need none)`,
-    },
-    {
-      name: "sqlite",
-      looksAt: "reads the version of the SQLite the server runs (3.35 or later)",
-    },
-    { name: "capture", looksAt: CAPTURE_LOOKS_AT },
-    { name: "install", looksAt: INSTALL_LOOKS_AT },
-    { name: "marks", looksAt: MARKS_LOOKS_AT },
-    {
-      name: "lock",
-      looksAt: "reads which worker holds the database's one worker lock, and when it renewed it",
-    },
-  ];
+export const LIBSQL_DOCTOR_CHECKS: readonly {
+  readonly name: DoctorCheckName;
+  readonly looksAt: string;
+}[] = [
+  {
+    name: "server",
+    looksAt:
+      "checks that the URL names a libSQL server reached with TLS (or on this machine) and that it answers a query",
+  },
+  {
+    name: "token",
+    looksAt: `reads the auth token from the source's variable with _AUTH_TOKEN appended, else ${LIBSQL_TOKEN_VARIABLE}, and checks the server accepts it (a server on this machine may need none)`,
+  },
+  {
+    name: "sqlite",
+    looksAt: "reads the version of the SQLite the server runs (3.35 or later)",
+  },
+  { name: "capture", looksAt: CAPTURE_LOOKS_AT },
+  { name: "install", looksAt: INSTALL_LOOKS_AT },
+  { name: "marks", looksAt: MARKS_LOOKS_AT },
+  {
+    name: "lock",
+    looksAt: "reads which worker holds the database's one worker lock, and when it renewed it",
+  },
+];
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string, fix: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
   fix,
 });
-const skip = (name: string, detail: string): DoctorCheck => ({ name, status: "skip", detail });
+const skip = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "skip",
+  detail,
+});
 
 /** The checks after `from`, skipped for `why`. */
-function skipped(from: string, why: string): readonly DoctorCheck[] {
+function skipped(from: DoctorCheckName, why: string): readonly DoctorCheck[] {
   const at = LIBSQL_DOCTOR_CHECKS.findIndex((check) => check.name === from);
   return LIBSQL_DOCTOR_CHECKS.slice(at).map(({ name }) => skip(name, why));
 }

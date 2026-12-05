@@ -2,6 +2,7 @@ import {
   type Clock,
   type DatabaseEngine,
   type DoctorCheck,
+  type DoctorCheckName,
   driverWords,
   modelNameWords,
   type Question,
@@ -117,7 +118,7 @@ export type CheckResult = {
 };
 
 export type CheckLine = CheckResult & {
-  readonly id: string;
+  readonly id: DoctorCheckName;
   readonly label: string;
   /** The group it is printed under: `source <name>` or `store`; none in the one-list report. */
   readonly group?: string;
@@ -380,7 +381,7 @@ function engineLine(
 }
 
 function line(
-  entry: { readonly id: string; readonly label: string },
+  entry: { readonly id: DoctorCheckName; readonly label: string },
   result: CheckResult,
   group?: string,
 ): CheckLine {
@@ -897,7 +898,7 @@ async function sourceLines(
     lines: [
       line({ id: "database", label: "database" }, result, group),
       ...(engine === undefined
-        ? ["pooler", "capture", "install"]
+        ? (["pooler", "capture", "install"] satisfies DoctorCheckName[])
         : engine.checks
             .map((check) => check.name)
             .filter((name) => name !== "database" && name !== "worker")
@@ -1172,7 +1173,7 @@ async function storeLines(environment: Run, shared: boolean): Promise<readonly C
 }
 
 /** A store check whose step ended before the store's server answered anything. */
-function storeNotAnswered(run: Run, name: string, url: string | undefined): DoctorCheck {
+function storeNotAnswered(run: Run, name: DoctorCheckName, url: string | undefined): DoctorCheck {
   return {
     name,
     status: "fail",
@@ -1182,7 +1183,7 @@ function storeNotAnswered(run: Run, name: string, url: string | undefined): Doct
 }
 
 /** A store check whose step ended after the store had answered the check before it. */
-function storeNotFinished(run: Run, name: string): DoctorCheck {
+function storeNotFinished(run: Run, name: DoctorCheckName): DoctorCheck {
   return {
     name,
     status: "fail",
@@ -1198,7 +1199,7 @@ function storeNotFinished(run: Run, name: string): DoctorCheck {
  */
 async function storeStep(
   run: Run,
-  name: string,
+  name: DoctorCheckName,
   check: (connect: CliDeps["connect"]) => Promise<DoctorCheck>,
 ): Promise<DoctorCheck> {
   const store = storeUrlOf(run.deps.env);
@@ -1361,7 +1362,15 @@ async function checkAll(
   }
   if (config === undefined) {
     const notChecked = skip("not checked: the config did not load");
-    for (const id of ["database", "pooler", "capture", "install", "worker", "clock"]) {
+    const unrun: readonly DoctorCheckName[] = [
+      "database",
+      "pooler",
+      "capture",
+      "install",
+      "worker",
+      "clock",
+    ];
+    for (const id of unrun) {
       lines.push(line({ id, label: labelOf(id) }, notChecked));
     }
     lines.push(line(MODEL_KEY, notChecked), line(MODEL_REACHABLE, notChecked));
@@ -1437,12 +1446,12 @@ function render(entry: CheckLine): string {
  */
 async function planned(entries: readonly EngineEntry[]): Promise<
   readonly {
-    readonly id: string;
+    readonly id: DoctorCheckName;
     readonly label: string;
     readonly looksAt: string;
   }[]
 > {
-  const checks = new Map<string, string>();
+  const checks = new Map<DoctorCheckName, string>();
   for (const entry of entries) {
     const engine = await entry.load();
     for (const check of engine.checks) {

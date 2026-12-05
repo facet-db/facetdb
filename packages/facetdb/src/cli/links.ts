@@ -1,4 +1,4 @@
-import type { AlertScope } from "@facetdb/core";
+import type { AlertScope, FixCode } from "@facetdb/core";
 import { docsLink } from "./program.ts";
 
 /**
@@ -124,7 +124,7 @@ export function createLinks(base: StudioBase): Links {
     return address === undefined ? undefined : new URL(address).origin;
   };
   /** A studio page, or the docs fix page of `code` when there is no studio. */
-  const page = (path: string, code: string): string => {
+  const page = (path: string, code: FixCode): string => {
     const address = studio();
     return address === undefined ? docsLink(code) : `${address}${path}`;
   };

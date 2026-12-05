@@ -159,7 +159,7 @@ export function namedLastChanged(
 ): { readonly column: string } | { readonly refusal: Refusal } {
   const label = labelOf(table);
   const otherwise = "or write lastChanged: false to read the whole table every hour on purpose";
-  const refused = (message: string, fix: string) => ({
+  const refused = (message: string, fix: string): { readonly refusal: Refusal } => ({
     refusal: { code: LAST_CHANGED_CODE, message, fix },
   });
   const anyCase = columns.filter((column) => column.name.toLowerCase() === name.toLowerCase());

@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { DoctorCheck, EngineDeps, EngineTarget } from "@facetdb/core";
+import type { DoctorCheck, DoctorCheckName, EngineDeps, EngineTarget } from "@facetdb/core";
 import { LOCK_FRESH_MS } from "../connector/index.ts";
 import {
   absentColumns,
@@ -48,7 +48,10 @@ export const MARKS_LOOKS_AT =
 /** The SQLite FacetDB needs: 3.35 brought `drop column` (uninstall, prune) and `returning` (claims). */
 export const MINIMUM_SQLITE = [3, 35, 0] as const;
 
-export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: string }[] = [
+export const DOCTOR_CHECKS: readonly {
+  readonly name: DoctorCheckName;
+  readonly looksAt: string;
+}[] = [
   {
     name: "file",
     looksAt: "checks that the SQLite file exists and that it and its directory are writable",
@@ -64,14 +67,18 @@ export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: 
   },
 ];
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string, fix: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
   fix,
 });
-const skip = (name: string, detail: string): DoctorCheck => ({ name, status: "skip", detail });
+const skip = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "skip",
+  detail,
+});
 
 function writable(path: string): boolean {
   try {

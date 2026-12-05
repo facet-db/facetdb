@@ -4,7 +4,9 @@ import type {
   Clock,
   DatabaseEngine,
   EngineVoice,
+  FixCode,
   ModelProvider,
+  OtherDocsPage,
 } from "@facetdb/core";
 import type { LogSnapshot, SqlConnect, Store } from "@facetdb/postgres";
 import type { Peer, StudioFiles, WebhookFetch } from "@facetdb/server";
@@ -35,14 +37,14 @@ export type ExitCode = typeof EXIT_OK | typeof EXIT_SETUP | typeof EXIT_USAGE;
  * `exit` is 1 for a problem in the setup (the default) and 2 for a bad invocation.
  */
 export class CliError extends Error {
-  readonly code: string;
+  readonly code: FixCode;
   readonly fix: string;
   readonly exit: typeof EXIT_SETUP | typeof EXIT_USAGE;
   /** Plain data a piped command still wants on failure (`doctor --json` lists every check). */
   readonly details: unknown;
 
   constructor(
-    code: string,
+    code: FixCode,
     message: string,
     fix: string,
     exit: typeof EXIT_SETUP | typeof EXIT_USAGE = EXIT_SETUP,
@@ -57,8 +59,13 @@ export class CliError extends Error {
   }
 }
 
-export function docsLink(code: string): string {
+export function docsLink(code: FixCode): string {
   return `${DOCS_FIX_URL}${code}`;
+}
+
+/** A docs page that is not a fix page, by its name in the table (`OTHER_DOCS_PAGES`). */
+export function docsPage(page: OtherDocsPage): string {
+  return `https://docs.facetdb.dev/${page}`;
 }
 
 // How a probability reads is core's (the explain history shares it with the HTTP surface).

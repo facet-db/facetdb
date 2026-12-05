@@ -1,6 +1,7 @@
 import {
   type AnswerEntry,
   chosenWords,
+  type FixCode,
   type HumanDecisionEntry,
   type HumanValue,
   type LogEntry,
@@ -172,7 +173,7 @@ function issuesOf(error: z.ZodError): string {
     .join("; ");
 }
 
-function usage(code: string, message: string, fix: string): CliError {
+function usage(code: FixCode, message: string, fix: string): CliError {
   return new CliError(code, message, fix, EXIT_USAGE);
 }
 

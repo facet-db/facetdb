@@ -534,14 +534,17 @@ export function createSetupDoor(deps: SetupDoorDeps): SetupDoor {
 
   /**
    * The newest rows of the draft source through its engine's bounded read (one read-only
-   * transaction with a statement timeout, nothing set on the session), or why there are none.
+   * transaction with a statement timeout, nothing set on the session), or why there are none: the
+   * engine's refusal, or the door's own `no-inspect`, which prints no docs link.
    */
   async function rowsOf(
     engine: DatabaseEngine,
     target: EngineTarget,
     admin: string,
     limit: number,
-  ): Promise<ReadRowsResult> {
+  ): Promise<
+    ReadRowsResult | { readonly ok: false; readonly refusal: Omit<SetupRefused, "kind"> }
+  > {
     if (engine.readRows === undefined) {
       return {
         ok: false,

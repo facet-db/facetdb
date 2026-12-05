@@ -2,6 +2,7 @@ import { access, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { FixCode } from "@facetdb/core";
 import {
   channelAddressOf,
   formatPath,
@@ -93,8 +94,11 @@ export type PluginHost = {
   contextFor(name: string, signal: AbortSignal): PluginContext<unknown>;
 };
 
+/** Codes of the docs table (fix-pages.ts) by name: one the table lacks does not compile. */
+type TableCodes<Codes extends FixCode> = Codes;
+
 /** Each refusal's code, the docs page that fixes it (`CliError`'s code once the CLI maps it). */
-export type PluginRefusal =
+export type PluginRefusal = TableCodes<
   | "plugin-not-installed"
   | "plugin-invalid"
   | "plugin-core-version"
@@ -115,7 +119,8 @@ export type PluginRefusal =
   /** A source the config names that its plugin does not provide (source-host.ts). */
   | "plugin-no-source"
   /** A plugin source's settings that the source's own schema refuses (source-host.ts). */
-  | "source-settings";
+  | "source-settings"
+>;
 
 /** A plugin the config names cannot run: what is wrong and what to do, never a secret's value. */
 export class PluginHostError extends Error {

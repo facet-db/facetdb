@@ -1,6 +1,7 @@
 import {
   type EnginePlan,
   type EngineTarget,
+  type FixCode,
   type InstallOptions,
   type PlanResult,
   type PlanStatement,
@@ -362,7 +363,7 @@ function check(
   read: InstallCatalog,
   options: InstallOptions,
 ): Checked {
-  const refuse = (code: string, message: string, fix: string): Checked => ({
+  const refuse = (code: FixCode, message: string, fix: string): Checked => ({
     refusal: { code, message, fix },
   });
   const { server } = read;

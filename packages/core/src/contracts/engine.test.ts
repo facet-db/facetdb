@@ -2,6 +2,7 @@
 import { FakeClock, FakeDatabase, FakeEngine, SILENT_VOICE } from "@facetdb/core/testing";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import {
+  type DatabaseEngine,
   type DoctorCheck,
   type EnginePlan,
   EngineRefusal,
@@ -175,7 +176,7 @@ const mysqlInstall: EnginePlan = {
 };
 
 const noKey: Refusal = {
-  code: "no-primary-key",
+  code: "primary-key",
   message: "public.listings has no primary key; FacetDB keys its jobs and decisions by it.",
   fix: "add a primary key to public.listings, then run facetdb migrate again",
 };
@@ -395,12 +396,12 @@ describe("the fake engine", () => {
     const refused = await engine.planInstall(target, plaintext, shared);
     expect(refused).toEqual({
       ok: false,
-      refusal: expect.objectContaining({ code: "insecure-url" }),
+      refusal: expect.objectContaining({ code: "database-url-tls" }),
     });
     const run = await engine.run(target, install, plaintext, { ...shared, workerPassword: "x" });
     expect(run).toEqual({
       ran: [],
-      stopped: { at: 0, refusal: expect.objectContaining({ code: "insecure-url" }) },
+      stopped: { at: 0, refusal: expect.objectContaining({ code: "database-url-tls" }) },
       removed: [],
       notes: [],
     });
@@ -409,7 +410,7 @@ describe("the fake engine", () => {
     // `checkUrl` says the same without connecting, and `open` throws it as the one type the CLI
     // catches across engines.
     const checked = engine.checkUrl(target, plaintext, shared);
-    expect(checked).toEqual(expect.objectContaining({ code: "insecure-url" }));
+    expect(checked).toEqual(expect.objectContaining({ code: "database-url-tls" }));
     const thrown = await engine.open(target, plaintext, shared).catch((error: unknown) => error);
     expect(thrown).toBeInstanceOf(EngineRefusal);
     expect(thrown instanceof EngineRefusal && thrown.refusal).toEqual(checked);
@@ -434,7 +435,9 @@ describe("the fake engine", () => {
       fields: target.questionSet.read,
       clock: new FakeClock(1_700_000_000_000),
     });
-    const listed = [{ name: "database", looksAt: "logs in as the worker and times a round trip" }];
+    const listed: DatabaseEngine["checks"] = [
+      { name: "database", looksAt: "logs in as the worker and times a round trip" },
+    ];
     const checks: readonly DoctorCheck[] = [
       { name: "database", status: "ok", detail: "logged in as facetdb_worker" },
     ];

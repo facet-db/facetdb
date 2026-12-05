@@ -6,6 +6,7 @@ import {
   contentHash,
   createReviewService,
   type DecisionLog,
+  type FixCode,
   likelyYes,
   type OpenConnector,
   parseQuestionSet,
@@ -121,7 +122,7 @@ export type ReviewDoor = {
   cards(input: ReviewInput): Promise<CardsRead>;
 };
 
-function usage(code: string, message: string, fix: string): CliError {
+function usage(code: FixCode, message: string, fix: string): CliError {
   return new CliError(code, message, fix, EXIT_USAGE);
 }
 

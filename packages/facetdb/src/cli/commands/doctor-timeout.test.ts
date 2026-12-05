@@ -1,5 +1,12 @@
 import { createServer, type Server, type Socket } from "node:net";
-import type { Clock, DoctorCheck, DoctorDeps, EngineDeps, EngineTarget } from "@facetdb/core";
+import type {
+  Clock,
+  DoctorCheck,
+  DoctorCheckName,
+  DoctorDeps,
+  EngineDeps,
+  EngineTarget,
+} from "@facetdb/core";
 import { FakeClock, FakeEngine } from "@facetdb/core/testing";
 import { createFakeProvider, type FakeProvider } from "@facetdb/model";
 import { describe, expect, it } from "vitest";
@@ -30,10 +37,8 @@ const MODEL_KEY = "tsk-s3cret-model-key";
 const SECRETS = [SOURCE_PASSWORD, STORE_PASSWORD, SECRET, MODEL_KEY];
 
 /** The Postgres engine's check names, so a source's lines read as they do on Postgres. */
-const CHECKS = ["database", "pooler", "capture", "install", "worker"].map((name) => ({
-  name,
-  looksAt: `checks ${name}`,
-}));
+const NAMES: readonly DoctorCheckName[] = ["database", "pooler", "capture", "install", "worker"];
+const CHECKS = NAMES.map((name) => ({ name, looksAt: `checks ${name}` }));
 
 const OK: readonly DoctorCheck[] = [
   { name: "database", status: "ok", detail: "logged in as facetdb_worker" },
@@ -205,9 +210,10 @@ describe("a source whose server never answers (doctor-timeout)", () => {
     const result = await running;
 
     const words = `"listings": the server at db.example.com:5432 did not answer within 10 seconds`;
-    for (const label of ["database", "pooler", "capture", "install", "worker heartbeat"]) {
+    for (const name of NAMES) {
+      const label = name === "worker" ? "worker heartbeat" : name;
       expect(lineOf(result.stdout, label)).toBe(
-        `FAIL  ${label}: ${words} Fix: ${NOT_ANSWERED_FIX}. See ${docsLink(`doctor-${label === "worker heartbeat" ? "worker" : label}`)}`,
+        `FAIL  ${label}: ${words} Fix: ${NOT_ANSWERED_FIX}. See ${docsLink(`doctor-${name}`)}`,
       );
     }
     // The checks of the other steps answered, and say what they found.
@@ -477,7 +483,7 @@ describe("a source whose database answers and whose later check never ends (doct
     expect(lines.filter((text) => text.slice(6).startsWith("database:"))).toEqual([
       "ok    database: logged in as facetdb_worker",
     ]);
-    for (const label of ["pooler", "capture", "install"]) {
+    for (const label of ["pooler", "capture", "install"] satisfies DoctorCheckName[]) {
       expect(lines.find((text) => text.startsWith(`FAIL  ${label}: "listings"`))).toBe(
         `FAIL  ${label}: "listings": the ${label} check did not finish within 10 seconds Fix: ${SLOW_FIX}. See ${docsLink(`doctor-${label}`)}`,
       );

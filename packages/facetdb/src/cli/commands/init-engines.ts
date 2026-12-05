@@ -1,3 +1,4 @@
+import type { FixCode } from "@facetdb/core";
 import { type KnownDatabase, schemeOf } from "../engines.ts";
 import { CliError, EXIT_USAGE } from "../program.ts";
 
@@ -97,7 +98,7 @@ const DATABASE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 /** An Oracle service name as the Oracle dialect reads it: no `?`, `(` or `/`, and no space. */
 const SERVICE = /^[A-Za-z0-9_.$#-]+$/;
 
-function named(answer: string, rule: RegExp, code: string, what: string, fix: string): string {
+function named(answer: string, rule: RegExp, code: FixCode, what: string, fix: string): string {
   const name = answer.trim();
   if (!rule.test(name)) {
     throw new CliError(code, `"${name}" is not ${what}`, fix, EXIT_USAGE);

@@ -4,6 +4,7 @@ import {
   createAlerts,
   type DatabaseEngine,
   type DoctorCheck,
+  type DoctorCheckName,
   EngineRefusal,
   eventKey,
   type PassReport,
@@ -85,7 +86,7 @@ function setOf(questions: SourceConfig["questions"]) {
   return questionSetOf(project, sourceOf(project));
 }
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
 
 const HEALTHY: readonly DoctorCheck[] = [
   ok("database", "logged in as facetdb_worker: listings on db.internal/app (round trip 3 ms)"),

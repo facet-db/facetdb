@@ -1,3 +1,4 @@
+import type { DoctorCheckName } from "@facetdb/core";
 import { FakeEngine } from "@facetdb/core/testing";
 import { createFakeProvider } from "@facetdb/model";
 import { describe, expect, it, vi } from "vitest";
@@ -40,10 +41,14 @@ const STORE_URL =
 const DOCTOR_SECRET = "a-long-random-secret-for-doctor-tests";
 const MODEL_KEY = "tsk-s3cret-model-key";
 
-const ENGINE_CHECKS = ["database", "pooler", "capture", "install", "worker"].map((name) => ({
-  name,
-  looksAt: `checks ${name}`,
-}));
+const ENGINE_NAMES: readonly DoctorCheckName[] = [
+  "database",
+  "pooler",
+  "capture",
+  "install",
+  "worker",
+];
+const ENGINE_CHECKS = ENGINE_NAMES.map((name) => ({ name, looksAt: `checks ${name}` }));
 
 /**
  * A Postgres engine whose checks pass. Its `worker` line is the heartbeat as the engine reads it in

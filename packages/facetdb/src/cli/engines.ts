@@ -11,7 +11,7 @@ import {
   type RunResult,
 } from "@facetdb/core";
 import type { ConnectorChoice, SourceConfig } from "../config/index.ts";
-import { CliError, type EngineEntry } from "./program.ts";
+import { CliError, docsPage, type EngineEntry } from "./program.ts";
 
 /**
  * Which engine serves a source: the scheme of its connection string names an engine key in the
@@ -275,7 +275,7 @@ export const DATABASES: readonly KnownDatabase[] = [
 const POLLING = "polling";
 
 /** The page that lists the databases FacetDB connects to and the scheme of each one's string. */
-export const DATABASES_PAGE = "https://docs.facetdb.dev/databases";
+export const DATABASES_PAGE = docsPage("databases");
 
 /** `scheme:` at the start of a connection string (a URL's, per RFC 3986). */
 const SCHEME = /^([a-z][a-z0-9+.-]*):/i;

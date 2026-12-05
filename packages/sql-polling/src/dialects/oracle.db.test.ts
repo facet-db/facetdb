@@ -6,6 +6,7 @@ import {
   type PlanResult,
   type QuestionSet,
   type RecordDecision,
+  type Refusal,
   stateHash,
 } from "@facetdb/core";
 import {
@@ -424,7 +425,7 @@ describe.skipIf(skipUnless("ORACLE_URL"))("Oracle as a polling dialect", { timeo
       ...LOWER_SET,
       read: ["title", "image", "thumb", "notes", "layout", "origin"],
     };
-    const words = {
+    const words: Refusal = {
       code: "state-field",
       message: `${OWNER}.photos's state fields image (BLOB), thumb (RAW), notes (LONG), layout (XMLTYPE), origin (ROWID) hold nothing Oracle can read as text, so FacetDB can neither notice their changes nor ask a question about them`,
       fix: "take image, thumb, notes, layout, origin out of read, which names text, number and date columns; to ask about what they hold, keep a description in a text column and read that one",

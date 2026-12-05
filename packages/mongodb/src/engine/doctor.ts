@@ -1,5 +1,6 @@
 import {
   type DoctorCheck,
+  type DoctorCheckName,
   type DoctorDeps,
   driverWords,
   type EngineDeps,
@@ -61,7 +62,10 @@ import type { ReadStoreCursor } from "./engine.ts";
 /** The oldest MongoDB FacetDB runs on: the pinned driver's floor. */
 export const MINIMUM_MONGODB = SERVER_FLOOR.split(".").map(Number);
 
-export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: string }[] = [
+export const DOCTOR_CHECKS: readonly {
+  readonly name: DoctorCheckName;
+  readonly looksAt: string;
+}[] = [
   {
     name: "database",
     looksAt:
@@ -150,15 +154,23 @@ function refusedPasswordFix(subject: string, url: string): string {
   return `check the worker password in ${subject}, and its authSource if ${WORKER_USER} is a user of another database; if ${WORKER_USER} does not exist yet, run facetdb migrate; to give ${WORKER_USER} the password in ${subject} instead, ${changePasswordStep(database, onAtlas(url))}; every other source that logs in as ${WORKER_USER} of ${database} then needs that password in its connection string`;
 }
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string, fix: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
   fix,
 });
-const skip = (name: string, detail: string): DoctorCheck => ({ name, status: "skip", detail });
-const warn = (name: string, detail: string): DoctorCheck => ({ name, status: "warn", detail });
+const skip = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "skip",
+  detail,
+});
+const warn = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "warn",
+  detail,
+});
 
 const isRecord = (value: unknown): value is ServerDocument =>
   typeof value === "object" && value !== null && !Array.isArray(value);

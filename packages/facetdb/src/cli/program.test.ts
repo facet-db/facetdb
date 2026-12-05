@@ -92,7 +92,7 @@ const failing = defineCommand<{ readonly why?: string }>("fail", {
   run: ({ options }) =>
     Promise.reject(
       new CliError(
-        "example-problem",
+        "config",
         options.why ?? "something in the setup is wrong",
         "do the one thing that fixes it",
       ),
@@ -230,7 +230,7 @@ describe("the facetdb program", () => {
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe(
-      "error: something in the setup is wrong\nfix: do the one thing that fixes it\nsee: https://docs.facetdb.dev/fix/example-problem\n",
+      "error: something in the setup is wrong\nfix: do the one thing that fixes it\nsee: https://docs.facetdb.dev/fix/config\n",
     );
   });
 
@@ -268,10 +268,10 @@ describe("the facetdb program", () => {
     expect(JSON.parse(failed.stdout)).toEqual({
       ok: false,
       error: {
-        code: "example-problem",
+        code: "config",
         message: "something in the setup is wrong",
         fix: "do the one thing that fixes it",
-        docs: "https://docs.facetdb.dev/fix/example-problem",
+        docs: "https://docs.facetdb.dev/fix/config",
       },
     });
   });

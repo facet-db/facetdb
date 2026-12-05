@@ -1,4 +1,4 @@
-import type { EngineTarget, Refusal } from "@facetdb/core";
+import type { EngineTarget, FixCode, Refusal } from "@facetdb/core";
 import type { SqlDialect, TlsVerdict } from "../dialect/index.ts";
 
 /**
@@ -94,7 +94,7 @@ export function urlProblem(
   url: string,
   subject: string,
   allowInsecure: boolean,
-): { readonly code: string; readonly problem: string; readonly fix: string } | undefined {
+): { readonly code: FixCode; readonly problem: string; readonly fix: string } | undefined {
   const scheme = otherScheme(dialect, url);
   if (scheme !== undefined) {
     return {

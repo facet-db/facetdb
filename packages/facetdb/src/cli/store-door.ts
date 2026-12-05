@@ -2,6 +2,7 @@ import {
   type BackfillProgress,
   type Clock,
   type DoctorCheck,
+  type DoctorCheckName,
   driverWords,
   HEARTBEAT_LOSS_MS,
   type PlanLocks,
@@ -1383,8 +1384,8 @@ export async function runStoreUninstall(
   }
 }
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string, fix: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,

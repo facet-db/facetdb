@@ -1,6 +1,7 @@
 import type {
   EngineObject,
   EnginePlan,
+  FixCode,
   KeptObject,
   ObjectKind,
   PlanResult,
@@ -33,7 +34,7 @@ export const REFUSED_FIX =
   "change the table or the config as the message says, then run the command again; nothing was changed";
 
 /** A refusal with today's code (`migrate-refused`, `uninstall-refused`, `prune-refused`) and words. */
-export function refusedPlan(code: string, message: string): PlanResult {
+export function refusedPlan(code: FixCode, message: string): PlanResult {
   return { ok: false, refusal: { code, message, fix: REFUSED_FIX } };
 }
 

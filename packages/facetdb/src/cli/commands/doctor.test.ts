@@ -361,7 +361,7 @@ describe("facetdb doctor names the first failing check and says how to fix it", 
   it("database: a connection that fails, with the password left out", async () => {
     const result = await doctor([], {
       connect: () => {
-        throw new CliError("x", `connect ECONNREFUSED using ${WORKER_URL}`, "n/a");
+        throw new CliError("database-url", `connect ECONNREFUSED using ${WORKER_URL}`, "n/a");
       },
     });
     expect(result.code).toBe(1);
@@ -1435,15 +1435,16 @@ describe("facetdb doctor names each source's engine, then its checks under their
 
   it("--json carries the one source's engine, and a failing check's fix ends with its page", async () => {
     await beat(0);
-    const failing = MONGO_CHECKS.map((check) =>
-      check.name === "replica-set"
-        ? {
-            name: "replica-set",
-            status: "fail" as const,
-            detail: "the server is a standalone mongod, and change streams need a replica set",
-            fix: "restart mongod with --replSet rs0 and run rs.initiate() once",
-          }
-        : check,
+    const failing = MONGO_CHECKS.map(
+      (check): DoctorCheck =>
+        check.name === "replica-set"
+          ? {
+              name: "replica-set",
+              status: "fail" as const,
+              detail: "the server is a standalone mongod, and change streams need a replica set",
+              fix: "restart mongod with --replSet rs0 and run rs.initiate() once",
+            }
+          : check,
     );
     const moreEngines = [fakeEngine("mongodb", ["mongodb", "mongodb+srv"], failing)];
     const result = await doctor(["--offline"], { config: events, moreEngines });

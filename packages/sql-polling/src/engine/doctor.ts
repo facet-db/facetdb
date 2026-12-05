@@ -1,6 +1,7 @@
 import {
   type Clock,
   type DoctorCheck,
+  type DoctorCheckName,
   type DoctorDeps,
   driverWords,
   type EngineTarget,
@@ -51,10 +52,11 @@ function said(error: unknown, url: string, hide: Hide): string {
  * the store, which the CLI's store door checks. Nothing is changed.
  */
 
+/** A check `doctor --dry-run` lists, and what it looks at. */
+type ListedCheck = { readonly name: DoctorCheckName; readonly looksAt: string };
+
 /** The checks, in order, and what each looks at: what `doctor --dry-run` lists. */
-export function doctorChecksOf(
-  dialect: SqlDialect,
-): readonly { readonly name: string; readonly looksAt: string }[] {
+export function doctorChecksOf(dialect: SqlDialect): readonly ListedCheck[] {
   return [
     {
       name: "database",
@@ -68,7 +70,7 @@ export function doctorChecksOf(
             name: "pooler",
             looksAt:
               "holds two connections open at once and runs a prepared statement on each, to find a transaction-mode pooler",
-          },
+          } satisfies ListedCheck,
         ]),
     {
       name: "install",
@@ -81,14 +83,14 @@ export function doctorChecksOf(
           {
             name: "grants",
             looksAt: `reads whether the worker login may read and update the table, which ${dialect.name} grants whole`,
-          },
+          } satisfies ListedCheck,
         ]),
     { name: "worker", looksAt: "reads the worker's last heartbeat from the FacetDB store" },
   ];
 }
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string, fix: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
@@ -406,7 +408,7 @@ export async function doctorChecks(
 ): Promise<readonly DoctorCheck[]> {
   const database = await databaseCheck(dialect, connect, target, url, deps);
   const reached = database.check.status === "ok";
-  const skipped = (name: string): DoctorCheck => ({
+  const skipped = (name: DoctorCheckName): DoctorCheck => ({
     name,
     status: "skip",
     detail: "not checked: the database check did not pass",

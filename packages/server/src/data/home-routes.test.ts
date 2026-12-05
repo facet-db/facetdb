@@ -1,4 +1,4 @@
-import type { AlertEvent, AlertRecord, DoctorCheck } from "@facetdb/core";
+import type { AlertEvent, AlertRecord, DoctorCheck, DoctorCheckName } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
 import { sourceIdOf } from "@facetdb/postgres";
 import { describe, expect, it } from "vitest";
@@ -82,7 +82,7 @@ const NO_CONFIG: ConfigService = {
   reload: () => Promise.reject(new Error("these tests reload nothing")),
 };
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
 
 const INSTALLED = "facetdb schema, jobs table, trigger and answer columns are in place";
 /** The Postgres doctor's distance warning, as it words it (packages/postgres, engine/doctor.ts). */

@@ -56,8 +56,25 @@ export type MigrateDoorDeps = InstallDeps & {
   readonly serial: FileQueue;
 };
 
+/**
+ * The door's own refusal: its code is the studio page's, which prints no docs link, so it keeps
+ * `SetupRefused`'s `code: string` and never becomes a `CliError`.
+ */
+class DoorRefusal extends Error {
+  readonly refused: SetupRefused;
+
+  constructor(code: string, message: string, fix: string) {
+    super(message);
+    this.name = "DoorRefusal";
+    this.refused = { kind: "refused", code, message, fix };
+  }
+}
+
 /** What the CLI has to say: its own refusals and the engine's; anything else is thrown on. */
 function asRefusal(error: unknown): SetupRefused {
+  if (error instanceof DoorRefusal) {
+    return error.refused;
+  }
   if (error instanceof CliError) {
     return { kind: "refused", code: error.code, message: error.message, fix: error.fix };
   }
@@ -69,7 +86,7 @@ function asRefusal(error: unknown): SetupRefused {
 
 /** A refusal before anything connects, with the commands that do it from a terminal. */
 function refusal(code: string, message: string, fix: string): never {
-  throw new CliError(code, message, fix);
+  throw new DoorRefusal(code, message, fix);
 }
 
 /**

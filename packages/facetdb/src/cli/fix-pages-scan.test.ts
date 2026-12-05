@@ -21,7 +21,8 @@ import { describe, expect, it } from "vitest";
  * followed to its every call, in its file and in each file importing it; and `doctor-${…}` is a
  * check's code. Anything else, a helper or carrier handed on as a value, and a namespace import of
  * a module of the package, is a value the scan cannot read: it must be counted in `PASSED_ON` with
- * where its codes are made.
+ * where its codes are made. A docs page that is not a fix page is a written address, or the name
+ * `docsPage(…)` is called with.
  */
 
 /** The repository root, four levels above this file (packages/facetdb/src/cli). */
@@ -350,6 +351,40 @@ function usedAsValue(identifier: ts.Identifier): boolean {
   );
 }
 
+/** Where `docsPage` is declared: the one place an address may end at the site's root. */
+const DOCS_PAGE_HOME = "packages/facetdb/src/cli/program.ts";
+
+/**
+ * The docs pages a string or a piece of a template names, by their path after the site's root.
+ * The root alone before a `${…}` is skipped only in the body of `docsPage` in program.ts, whose
+ * names are collected at each call; anywhere else it stays a page "" the table has not.
+ */
+function pagesNamedBy(
+  path: string,
+  node: ts.StringLiteralLike | ts.TemplateLiteralToken,
+): string[] {
+  const inDocsPage = (): boolean => {
+    for (let at: ts.Node = node.parent; !ts.isSourceFile(at); at = at.parent) {
+      if (ts.isFunctionLike(at)) {
+        return ts.isFunctionDeclaration(at) && at.name?.text === "docsPage";
+      }
+    }
+    return false;
+  };
+  return [...node.text.matchAll(/https:\/\/docs\.facetdb\.dev\/([a-z0-9/-]*)/g)].flatMap(
+    (match) => {
+      const page = match[1] ?? "";
+      const root =
+        page === "" &&
+        ts.isTemplateHead(node) &&
+        node.text.endsWith(match[0]) &&
+        path === DOCS_PAGE_HOME &&
+        inDocsPage();
+      return root ? [] : [page];
+    },
+  );
+}
+
 function scan() {
   const sources = SCANNED.flatMap(sourcesUnder);
   const byPath = new Map(sources.map((source) => [source.path, source]));
@@ -572,13 +607,31 @@ function scan() {
     }
   }
   const links = reachersOf("docsLink");
-  watched.push(...heirs, ...links);
+  const pagers = reachersOf("docsPage");
+  watched.push(...heirs, ...links, ...pagers);
 
   for (const source of sources) {
     const constructs = localsIn(carriers, source);
     const linksHere = localsIn(links, source);
+    const pagersHere = localsIn(pagers, source);
     const checksHere = /\bDoctorCheck\b/.test(source.file.text);
     const visit = (node: ts.Node) => {
+      // A page that is not a fix page, by its name: `docsPage("databases")`.
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        pagersHere.has(node.expression.text)
+      ) {
+        const first = node.arguments[0];
+        if (first !== undefined && ts.isStringLiteralLike(first)) {
+          pages.push(first.text);
+        } else {
+          unread.push({
+            key: `${source.path} ${node.getText(source.file)}`,
+            at: `${source.path}:${lineOf(source, node)}`,
+          });
+        }
+      }
       if (
         ts.isNewExpression(node) &&
         ts.isIdentifier(node.expression) &&
@@ -638,12 +691,15 @@ function scan() {
           collect(source, id, "check");
         }
       }
-      if (
-        ts.isTypeAliasDeclaration(node) &&
-        node.name.text === "PluginRefusal" &&
-        ts.isUnionTypeNode(node.type)
-      ) {
-        for (const member of node.type.types) {
+      // The union is written bare, or as the one type argument of the check that each is the table's.
+      const refusals =
+        ts.isTypeAliasDeclaration(node) && node.name.text === "PluginRefusal"
+          ? ts.isTypeReferenceNode(node.type) && node.type.typeArguments?.length === 1
+            ? node.type.typeArguments[0]
+            : node.type
+          : undefined;
+      if (refusals !== undefined && ts.isUnionTypeNode(refusals)) {
+        for (const member of refusals.types) {
           if (ts.isLiteralTypeNode(member) && ts.isStringLiteral(member.literal)) {
             made.push({
               kind: "code",
@@ -655,9 +711,7 @@ function scan() {
         }
       }
       if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
-        for (const match of node.text.matchAll(/https:\/\/docs\.facetdb\.dev\/([a-z0-9/-]*)/g)) {
-          pages.push(match[1] ?? "");
-        }
+        pages.push(...pagesNamedBy(source.path, node));
       }
       ts.forEachChild(node, visit);
     };
@@ -833,6 +887,40 @@ describe("every code the CLI and the engines make (their sources, parsed)", () =
     expect([...new Set(found.pages)].sort()).toEqual(
       [...Object.keys(OTHER_DOCS_PAGES), "fix/"].sort(),
     );
+  });
+
+  it("lets only docsPage's own body in program.ts end an address at the site's root", () => {
+    const pagesOf = (path: string, text: string): string[] => {
+      const file = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+      const out: string[] = [];
+      const visit = (node: ts.Node) => {
+        if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
+          out.push(...pagesNamedBy(path, node));
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(file);
+      return out;
+    };
+    /** The source text of a template: the site's root, then `name` as its one hole. */
+    const rootThen = (name: string) => `\`https://docs.facetdb.dev/\${${name}}\``;
+    const docsPage = `export function docsPage(page: string): string {\n  return ${rootThen("page")};\n}\n`;
+    expect(pagesOf(DOCS_PAGE_HOME, docsPage)).toEqual([]);
+    // The same body anywhere else, or another function in program.ts, is a page the table has not.
+    expect(pagesOf("packages/facetdb/src/cli/engines.ts", docsPage)).toEqual([""]);
+    expect(
+      pagesOf(DOCS_PAGE_HOME, `const page = (name: string) => ${rootThen("name")};\n`),
+    ).toEqual([""]);
+    expect(
+      pagesOf(
+        DOCS_PAGE_HOME,
+        `export function other(name: string): string {\n  return ${rootThen("name")};\n}\n`,
+      ),
+    ).toEqual([""]);
+    // A written address still names its page, in docsPage's file or not.
+    expect(pagesOf(DOCS_PAGE_HOME, 'const a = "https://docs.facetdb.dev/fix/";\n')).toEqual([
+      "fix/",
+    ]);
   });
 
   it("scans every package that makes or hands on a code, but the ones listed", () => {

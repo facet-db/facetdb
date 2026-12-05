@@ -7,6 +7,7 @@ import {
   type EnginePlan,
   EngineRefusal,
   type EngineTarget,
+  type FixCode,
   type OpenConnector,
   type PlanResult,
   type Refusal,
@@ -249,7 +250,7 @@ export function pollingEngine(
   function claimed(
     found: PollingTable,
     target: EngineTarget,
-    code: string,
+    code: FixCode,
   ): PlanResult | undefined {
     const label = labelOf(found.table);
     if (found.facts.triggers.length > 0) {

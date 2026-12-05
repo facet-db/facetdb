@@ -1,4 +1,4 @@
-import type { DoctorCheck } from "@facetdb/core";
+import type { DoctorCheck, DoctorCheckName } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
 import { cockroachDialect, pollingEngine } from "@facetdb/sql-polling";
 import { recordingClient } from "@facetdb/sql-polling/testing";
@@ -20,20 +20,24 @@ import {
  * that did tell says whether the rights were read or stood in for.
  */
 
-const ok = (name: string): DoctorCheck => ({ name, status: "ok", detail: `${name} is fine` });
-const fail = (name: string, detail: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName): DoctorCheck => ({
+  name,
+  status: "ok",
+  detail: `${name} is fine`,
+});
+const fail = (name: DoctorCheckName, detail: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
   fix: "check the connection",
 });
-const skipped = (name: string): DoctorCheck => ({
+const skipped = (name: DoctorCheckName): DoctorCheck => ({
   name,
   status: "skip",
   detail: "not checked: the database check did not pass",
 });
 /** A reach check that got no answer at all, as the engines mark one. */
-const unreachable = (name: string, detail: string): DoctorCheck => ({
+const unreachable = (name: DoctorCheckName, detail: string): DoctorCheck => ({
   ...fail(name, detail),
   unreachable: true,
 });

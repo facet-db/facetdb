@@ -1,6 +1,7 @@
 import {
   type Clock,
   type DoctorCheck,
+  type DoctorCheckName,
   type DoctorDeps,
   driverWords,
   type EngineTarget,
@@ -67,7 +68,10 @@ import type { OpenCursors } from "./engine.ts";
 /** SQL Server 2016 is version 13. */
 export const MINIMUM_MAJOR_VERSION = 13;
 
-export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: string }[] = [
+export const DOCTOR_CHECKS: readonly {
+  readonly name: DoctorCheckName;
+  readonly looksAt: string;
+}[] = [
   {
     name: "database",
     looksAt:
@@ -107,7 +111,7 @@ export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: 
  */
 export function checksOf(
   target: Pick<EngineTarget, "capture">,
-): readonly { readonly name: string; readonly looksAt: string }[] {
+): readonly { readonly name: DoctorCheckName; readonly looksAt: string }[] {
   const instead = target.capture === "change-tracking" ? "trigger" : CHANGE_TRACKING_CHECK.name;
   return DOCTOR_CHECKS.filter((check) => check.name !== instead);
 }
@@ -129,15 +133,23 @@ const RELEASES: Readonly<Record<number, string>> = {
   17: "2025",
 };
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string, fix: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
   fix,
 });
-const skip = (name: string, detail: string): DoctorCheck => ({ name, status: "skip", detail });
-const warn = (name: string, detail: string): DoctorCheck => ({ name, status: "warn", detail });
+const skip = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "skip",
+  detail,
+});
+const warn = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "warn",
+  detail,
+});
 
 /** The middle of three numbers, so a single slow or fast trip does not decide. */
 function median(a: number, b: number, c: number): number {

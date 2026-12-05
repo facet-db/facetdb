@@ -3,6 +3,7 @@ import {
   createWorker,
   DEFAULT_WORKER_LIMITS,
   type DoctorCheck,
+  type DoctorCheckName,
   HEARTBEAT_LOSS_MS,
   type ModelProvider,
   nextVersion,
@@ -575,8 +576,12 @@ describe("every other change to the install stays kept, and the check is never a
 });
 
 describe("which doctor checks stand for the install of the new set", () => {
-  const ok = (name: string): DoctorCheck => ({ name, status: "ok", detail: `${name} is fine` });
-  const fail = (name: string, detail: string): DoctorCheck => ({
+  const ok = (name: DoctorCheckName): DoctorCheck => ({
+    name,
+    status: "ok",
+    detail: `${name} is fine`,
+  });
+  const fail = (name: DoctorCheckName, detail: string): DoctorCheck => ({
     name,
     status: "fail",
     detail,

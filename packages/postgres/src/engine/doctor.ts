@@ -1,6 +1,7 @@
 import {
   type Clock,
   type DoctorCheck,
+  type DoctorCheckName,
   type DoctorDeps,
   driverWords,
   type EngineTarget,
@@ -35,7 +36,10 @@ import { databaseLabel, plainMessage, subjectOf, urlProblem } from "./urls.ts";
  */
 
 /** The checks, in order, and what each looks at: what `doctor --dry-run` lists today. */
-export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: string }[] = [
+export const DOCTOR_CHECKS: readonly {
+  readonly name: DoctorCheckName;
+  readonly looksAt: string;
+}[] = [
   {
     name: "database",
     looksAt:
@@ -59,14 +63,18 @@ export const DOCTOR_CHECKS: readonly { readonly name: string; readonly looksAt: 
   { name: "worker", looksAt: "reads the worker's last heartbeat from the FacetDB store" },
 ];
 
-const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
-const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
+const ok = (name: DoctorCheckName, detail: string): DoctorCheck => ({ name, status: "ok", detail });
+const fail = (name: DoctorCheckName, detail: string, fix: string): DoctorCheck => ({
   name,
   status: "fail",
   detail,
   fix,
 });
-const skip = (name: string, detail: string): DoctorCheck => ({ name, status: "skip", detail });
+const skip = (name: DoctorCheckName, detail: string): DoctorCheck => ({
+  name,
+  status: "skip",
+  detail,
+});
 
 const WORKER_URL_SHAPE = `postgres://${WORKER_ROLE}:<a long random password>@<host>/<database>`;
 
@@ -612,7 +620,7 @@ export async function doctorChecks(
     report({ name: "distance", status: "warn", detail: database.warning });
   }
   const reached = database.check.status === "ok";
-  const skipped = (name: string): DoctorCheck =>
+  const skipped = (name: DoctorCheckName): DoctorCheck =>
     skip(name, "not checked: the database check did not pass");
   const wording: Wording = { url, seconds, hide: deps.hide };
   report(reached ? await poolerCheck(timed, target, wording) : skipped("pooler"));
