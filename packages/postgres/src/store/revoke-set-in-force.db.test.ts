@@ -34,6 +34,11 @@ const questionSet = (...more: readonly string[]): QuestionSet => ({
 
 let scratch: ScratchDatabase;
 let admin: SqlClient;
+/**
+ * The server's superuser on the scratch database: the DBA's own session (`set role`) and a grant of
+ * a predefined role, which only a superuser makes, are the world around FacetDB, never its steps.
+ */
+let server: SqlClient;
 let owner: string;
 let grantor: string;
 const open: SqlClient[] = [];
@@ -56,7 +61,7 @@ function again(...more: readonly string[]) {
 
 /** One statement as the grantor (who holds delete on the table with grant option). */
 function asGrantor(statement: string): Promise<void> {
-  return admin.transaction(async (query) => {
+  return server.transaction(async (query) => {
     await query(`set local role ${grantor}`);
     await query(statement);
   });
@@ -102,6 +107,8 @@ beforeAll(async () => {
   scratch = await createScratchDatabase();
   admin = connectPostgres(scratch.url);
   open.push(admin);
+  server = connectPostgres(scratch.superuserUrl);
+  open.push(server);
   await admin.query(
     `create table public.listings (id serial primary key, title text, description text)`,
   );
@@ -273,7 +280,7 @@ describe("the worker's delete on the store's set in force, after the install's r
   });
 
   it("a delete held through a predefined role, with no grant on the table, stops it by the right itself", async () => {
-    await admin.query(`grant pg_write_all_data to ${scratch.workerRole}`);
+    await server.query(`grant pg_write_all_data to ${scratch.workerRole}`);
     try {
       // facetdb migrate refuses the membership before anything runs...
       const refused = await again("is_predefined");
@@ -293,7 +300,7 @@ describe("the worker's delete on the store's set in force, after the install's r
         message: `FacetDB: the worker login can still delete from ${SHORT} (it owns the table, is a superuser, or holds the right through a role it is a member of); give the table back to the store's owner, or take the superuser or that membership from the worker, then run facetdb migrate again; nothing was changed.`,
       });
     } finally {
-      await admin.query(`revoke pg_write_all_data from ${scratch.workerRole}`);
+      await server.query(`revoke pg_write_all_data from ${scratch.workerRole}`);
     }
     await admin.query(setInForceCheck());
     expect(await again("is_predefined")).toMatchObject({ ok: true, applied: true });

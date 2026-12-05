@@ -664,10 +664,34 @@ export async function planStoreAdminStep(
     };
   }
   const owned = objects.filter((object) => object.owner === login);
-  const joins = owned.length > 0 && !(await maySetRole(query, login));
+  const acts = await actsFor(query, login);
   const role = quoteIdent(login);
+  // The membership the hand-over takes, and how it gives it back: the admin's memberships are left
+  // exactly as the step found them. Since Postgres 16 a membership carries its own INHERIT, which a
+  // grant left to its defaults takes from the admin's role, so a NOINHERIT admin's would not let it
+  // own what it hands over ("must be owner of schema facetdb"): it is said, and an existing grant
+  // of the admin's own gets its options back at the end. Before 16 a membership has no options: one
+  // the admin holds already is neither granted again nor revoked.
+  const membership =
+    owned.length === 0 || acts.holds
+      ? { take: [], giveBack: [] }
+      : acts.options
+        ? {
+            take: [`grant ${role} to current_user with inherit true, set true`],
+            giveBack: [
+              acts.own === undefined
+                ? `revoke ${role} from current_user`
+                : `grant ${role} to current_user with inherit ${acts.own.inherit}, set ${acts.own.set}`,
+            ],
+          }
+        : acts.own === undefined
+          ? {
+              take: [`grant ${role} to current_user`],
+              giveBack: [`revoke ${role} from current_user`],
+            }
+          : { take: [], giveBack: [] };
   const handOver = [
-    ...(joins ? [`grant ${role} to current_user`] : []),
+    ...membership.take,
     ...owned.map((object) =>
       object.kind === "schema"
         ? `alter schema ${SCHEMA} owner to current_user`
@@ -690,7 +714,7 @@ export async function planStoreAdminStep(
     ...(behind ? storeStepBody() : []),
     ...(salted ? [] : [SALT_SQL]),
     ...(grants ? accessStatements(login, database) : []),
-    ...(joins ? [`revoke ${role} from current_user`] : []),
+    ...membership.giveBack,
   ];
   return {
     kind: "ready",
@@ -713,21 +737,46 @@ export async function planStoreAdminStep(
 }
 
 /**
- * Whether the connection's login may act as `login` to hand its objects over (`alter … owner`
- * needs it): `set role` to it, which Postgres 16 grants apart from membership (a login's creator
- * holds the admin option on it, not `set`), and membership alone before 16.
+ * Whether the connection's login acts for `login` to hand its objects over: `alter … owner to
+ * current_user` needs it to own each object, which is to hold `login`'s privileges (`USAGE` in
+ * `pg_has_role`'s words: a membership that inherits, the whole chain). Membership alone is not it,
+ * nor is SET, which Postgres 16 grants apart (a login's creator holds the admin option on it,
+ * neither SET nor INHERIT; a NOINHERIT admin's membership inherits nothing). `options`: the server
+ * takes a membership's options (Postgres 16 and later). `own`: the membership in `login` the
+ * connection's login already holds as the grant a `grant … to current_user` would change (its own
+ * grant, since 16; any, before), with its options, so the step gives it back as it was.
  */
-async function maySetRole(query: SqlQuery, login: string): Promise<boolean> {
-  const [version] = await query(
-    "select pg_catalog.current_setting('server_version_num')::int >= 160000 as split",
-  );
+async function actsFor(
+  query: SqlQuery,
+  login: string,
+): Promise<{
+  readonly holds: boolean;
+  readonly options: boolean;
+  readonly own: { readonly inherit: boolean; readonly set: boolean } | undefined;
+}> {
   const [row] = await query(
-    version?.["split"] === true
-      ? "select pg_catalog.pg_has_role(current_user, $1::name, 'SET') as may"
-      : "select pg_catalog.pg_has_role(current_user, $1::name, 'MEMBER') as may",
+    `select pg_catalog.pg_has_role(current_user, $1::name, 'USAGE') as holds,
+            pg_catalog.current_setting('server_version_num')::int >= 160000 as options`,
     [login],
   );
-  return row?.["may"] === true;
+  const options = row?.["options"] === true;
+  // `inherit_option` and `set_option` exist since 16 only: read apart, never named before it.
+  const [own] = await query(
+    options
+      ? `select m.inherit_option as inherit, m.set_option as set from pg_catalog.pg_auth_members m
+          where m.roleid = (select r.oid from pg_catalog.pg_roles r where r.rolname = $1::name)
+            and m.member = (select r.oid from pg_catalog.pg_roles r where r.rolname = current_user)
+            and m.grantor = m.member`
+      : `select true as inherit, true as set from pg_catalog.pg_auth_members m
+          where m.roleid = (select r.oid from pg_catalog.pg_roles r where r.rolname = $1::name)
+            and m.member = (select r.oid from pg_catalog.pg_roles r where r.rolname = current_user)`,
+    [login],
+  );
+  return {
+    holds: row?.["holds"] === true,
+    options,
+    own: own === undefined ? undefined : { inherit: flag(own, "inherit"), set: flag(own, "set") },
+  };
 }
 
 /** Whether the store holds its install's salt; false while it has no `facetdb.install`. */

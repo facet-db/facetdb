@@ -48,6 +48,12 @@ const deps: EngineDeps = { clock: realClock, allowInsecure: false, storeShared: 
 
 let scratch: ScratchDatabase;
 let admin: SqlClient;
+/**
+ * The server's superuser on the scratch database, for what the world around FacetDB does: the
+ * application's role acting (`set role`, which an admin that is not a superuser may not take for a
+ * role it did not make and take), a table given to it, replication's apply. Never a step of FacetDB's.
+ */
+let server: SqlClient;
 let engine: DatabaseEngine;
 /** The application's role: no right on any side table. Cluster-wide, so dropped in afterAll. */
 let app: string;
@@ -64,6 +70,8 @@ beforeAll(async () => {
   viewer = `viewer${scratch.roleSuffix}`;
   admin = connectPostgres(scratch.url);
   clients.push(admin);
+  server = connectPostgres(scratch.superuserUrl);
+  clients.push(server);
   engine = createPostgresEngine({
     connect: connectPostgres,
     pgHost: undefined,
@@ -179,7 +187,7 @@ async function answer(
 
 /** Statements run as the application's role, in one transaction. */
 async function asApp(...texts: readonly string[]): Promise<void> {
-  await admin.transaction(async (query) => {
+  await server.transaction(async (query) => {
     await query(`set local role ${quoteIdent(app)}`);
     for (const text of texts) {
       await query(text);
@@ -196,7 +204,8 @@ async function warned(
   ...texts: readonly string[]
 ): Promise<readonly string[]> {
   const notices: string[] = [];
-  const sql = postgres(scratch.url, {
+  // As the admin, or as `role` through the server's superuser (`server`'s reason).
+  const sql = postgres(role === undefined ? scratch.url : scratch.superuserUrl, {
     max: 1,
     onnotice: (notice) => notices.push(String(notice["message"])),
   });
@@ -250,7 +259,7 @@ async function sideScans(
 
 /** `copy … from stdin` as the application's role, with the rows given in COPY's text format. */
 async function copyAsApp(table: string, rows: string): Promise<void> {
-  const sql = postgres(scratch.url, { max: 1, onnotice: () => undefined });
+  const sql = postgres(scratch.superuserUrl, { max: 1, onnotice: () => undefined });
   try {
     await sql.unsafe(`set role ${quoteIdent(app)}`);
     const into = await sql
@@ -419,7 +428,7 @@ describe("a deleted or truncated record's answers go with it", () => {
     });
     await holds;
     try {
-      await admin.transaction(async (query) => {
+      await server.transaction(async (query) => {
         await query(`set local lock_timeout = '2s'`);
         await query(`set local role ${quoteIdent(app)}`);
         await query(`truncate public.t_held`);
@@ -752,7 +761,7 @@ describe("the functions are the enqueue role's and touch only the side table tie
          execute function facetdb.${fn}(${args})`;
     // The application's role, even owning the table and reaching the schema (a reader of an
     // installed table does), holds no right to execute them, so it cannot attach them.
-    await admin.query(`alter table public.s_other owner to ${quoteIdent(app)}`);
+    await server.query(`alter table public.s_other owner to ${quoteIdent(app)}`);
     await admin.query(`grant usage on schema facetdb to ${quoteIdent(app)}`);
     expect(
       await failure(() =>
@@ -760,7 +769,7 @@ describe("the functions are the enqueue role's and touch only the side table tie
       ),
     ).toBe("permission denied for function facetdb.side_delete");
     await admin.query(`revoke usage on schema facetdb from ${quoteIdent(app)}`);
-    await admin.query(`alter table public.s_other owner to current_user`);
+    await server.query(`alter table public.s_other owner to ${quoteIdent(scratch.adminRole)}`);
     // The installing admin can: the function finds the side table tied to another table, touches
     // nothing of it, and warns.
     await admin.query(attach("hostile", "side_delete", "'id', 'x', 'facetdb', 's_tied_answers'"));
@@ -840,7 +849,7 @@ describe("no trigger argument reaches SQL as text, and only the enqueue role's m
       await admin.query(`select has_schema_privilege($1, 'facetdb', 'usage') as usage`, [app]),
     ).toEqual([{ usage: true }]);
     await admin.query(`create table public.h_own (id integer primary key, title text)`);
-    await admin.query(`alter table public.h_own owner to ${quoteIdent(app)}`);
+    await server.query(`alter table public.h_own owner to ${quoteIdent(app)}`);
     const refusals: (string | undefined)[] = [];
     for (const fn of TRIGGER_FUNCTIONS) {
       refusals.push(
@@ -855,7 +864,7 @@ describe("no trigger argument reaches SQL as text, and only the enqueue role's m
     expect(refusals).toEqual(
       TRIGGER_FUNCTIONS.map((fn) => `permission denied for function facetdb.${fn}`),
     );
-    await admin.query(`drop table public.h_own`);
+    await server.query(`drop table public.h_own`);
   });
 
   it("an inline install made while public could execute the capture's functions keeps capturing, and the next migrate takes execute back, named in its plan", async () => {
@@ -1429,8 +1438,8 @@ describe("prune deletes what the triggers could not see", () => {
     await admin.query(`alter table public.p_off disable trigger facetdb_p_off_del`);
     await admin.query(`delete from public.p_off where id = 1`);
     await admin.query(`alter table public.p_off enable trigger facetdb_p_off_del`);
-    // As pg_restore --disable-triggers and logical replication's apply run.
-    await admin.transaction(async (query) => {
+    // As pg_restore --disable-triggers and logical replication's apply run (a superuser's setting).
+    await server.transaction(async (query) => {
       await query(`set local session_replication_role = replica`);
       await query(`delete from public.p_off where id = 2`);
     });
@@ -1459,7 +1468,7 @@ describe("prune deletes what the triggers could not see", () => {
 
   it("the limit: a record deleted and another inserted under its key while the triggers were off leave no orphan, and the new record shows the old one's answers", async () => {
     await answered("p_limit", 1);
-    await admin.transaction(async (query) => {
+    await server.transaction(async (query) => {
       await query(`set local session_replication_role = replica`);
       await query(`delete from public.p_limit where id = 1`);
       await query(`insert into public.p_limit (id, title) values (1, 'another record')`);

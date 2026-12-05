@@ -545,7 +545,14 @@ begin
   end if;
 end $$;
 
-grant "facetdb_enqueue" to current_user;
+do $$
+begin
+  if pg_catalog.current_setting('server_version_num')::int >= 160000 then
+    execute format('grant %I to current_user with inherit true, set true', 'facetdb_enqueue');
+  else
+    execute format('grant %I to current_user', 'facetdb_enqueue');
+  end if;
+end $$;
 
 grant usage on schema "facetdb" to "facetdb_enqueue";
 

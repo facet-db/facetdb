@@ -633,6 +633,16 @@ describe("two installs and two admins on a real Postgres", () => {
     const password = "a-long-random-password-for-admins";
     roles.push(owner, member, outsider);
     await admin.query(`create role ${owner} nologin`);
+    if (scratch.adminKind === "createrole") {
+      // An admin that is not a superuser installs on a table only as its owner or a member of the
+      // owner's role (Postgres's rule for `alter table`, whoever runs it), and gives a table only to
+      // a role it may SET: a managed service's admin makes the application's role and takes it,
+      // as install takes the enqueue role. Its grants are recorded as the owner's, as above. A
+      // table's new owner must also be able to create in its schema, which a superuser skips: the
+      // application's role made its table there.
+      await admin.query(`grant ${owner} to current_user`);
+      await admin.query(`grant create on schema public to ${owner}`);
+    }
     await admin.query(`create role ${member} login password '${password}' in role ${owner}`);
     await admin.query(`create role ${outsider} login password '${password}'`);
     await admin.query(
@@ -709,8 +719,12 @@ describe("two installs and two admins on a real Postgres", () => {
     await admin.query(`create role ${dba} nologin`);
     await admin.query(`grant usage on schema facetdb to ${dba}`);
     await admin.query(`grant update on facetdb.question_set_versions to ${dba} with grant option`);
+    // The DBA's own session, which the test takes through the server's superuser (`set role`): an
+    // admin that is not one may not become a role it made without taking it first.
+    const server = connectPostgres(scratch.superuserUrl);
+    open.push(server);
     const asDba = (statement: string) =>
-      admin.transaction(async (query) => {
+      server.transaction(async (query) => {
         await query(`set local role ${dba}`);
         await query(statement);
       });

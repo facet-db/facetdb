@@ -2,6 +2,15 @@ import type { PGlite } from "@electric-sql/pglite";
 import type { Clock } from "@facetdb/core";
 import { createStore, type Store } from "../store/index.ts";
 
+// The cases under a CREATEROLE admin that is not a superuser, on a given server.
+export {
+  type AdminShape,
+  leastPrivilegeLife,
+  leastPrivilegeStore,
+  leastPrivilegeStoreHandOver,
+  noInheritUpgrade,
+  type Storage,
+} from "./least-privilege.ts";
 export {
   createPgliteWorld,
   freshPglite,
@@ -11,7 +20,15 @@ export {
 } from "./pglite.ts";
 // A polling install as it was before the install marked a table's project (the pinned fixture's).
 export { pollingInstallSql } from "./polling.ts";
-export { createScratchDatabase, type ScratchDatabase, serverUrl } from "./postgres.ts";
+export {
+  createScratchDatabase,
+  SCRATCH_ADMIN_VARIABLE,
+  type ScratchAdmin,
+  type ScratchDatabase,
+  type ScratchOptions,
+  scratchAdmin,
+  serverUrl,
+} from "./postgres.ts";
 // A client answering doctor's pooler probe from a session of its own, as on a server.
 export { ownSession, sessionNumbers } from "./sessions.ts";
 // The world the uninstall and prune tests (install/) and the engine's tests (engine/) share.

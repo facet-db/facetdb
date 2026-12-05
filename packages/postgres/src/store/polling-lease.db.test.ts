@@ -30,6 +30,8 @@ const listings: QuestionSet = {
 let scratch: ScratchDatabase;
 const open: SqlClient[] = [];
 let admin: SqlClient;
+/** The server's superuser, which sees the worker login's waits (an admin that is not one sees none). */
+let observer: SqlClient;
 
 function workerLogin(): SqlClient {
   const client = connectPostgres(scratch.as(scratch.workerRole, PASSWORD), { max: 1 });
@@ -65,7 +67,7 @@ async function rowOf(
 /** Waits, by round trips alone, until a session of the database waits on a lock. */
 async function untilOneWaits(): Promise<void> {
   for (let attempt = 0; attempt < 2_000; attempt += 1) {
-    const [row] = await admin.query(
+    const [row] = await observer.query(
       `select count(*)::int as n from pg_stat_activity
         where datname = current_database() and wait_event_type = 'Lock'`,
     );
@@ -80,6 +82,8 @@ beforeAll(async () => {
   scratch = await createScratchDatabase();
   admin = connectPostgres(scratch.url);
   open.push(admin);
+  observer = connectPostgres(scratch.superuserUrl);
+  open.push(observer);
   // Two sources of one project, so the store outlives the first's uninstall.
   for (const table of ["listings", "orders"]) {
     await admin.query(`create table public.${table} (id serial primary key, title text)`);

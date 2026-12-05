@@ -32,6 +32,12 @@ const realClock: Clock = {
 
 let scratch: ScratchDatabase;
 let admin: SqlClient;
+/**
+ * The server's superuser on the scratch database: it watches the worker login's sessions and ends
+ * one, which an admin that is not a superuser cannot (`pg_stat_activity` hides another role's wait
+ * from it). What it watches is the test's, never a step of FacetDB's.
+ */
+let observer: SqlClient;
 const open: PostgresConnector[] = [];
 
 function worker(workerId: string, clock: Clock = realClock): PostgresConnector {
@@ -50,6 +56,7 @@ function worker(workerId: string, clock: Clock = realClock): PostgresConnector {
 beforeAll(async () => {
   scratch = await createScratchDatabase();
   admin = connectPostgres(scratch.url);
+  observer = connectPostgres(scratch.superuserUrl);
   await admin.query(`create table public.listings (id text primary key, title text, body text)`);
   const result = await migrate({
     adminUrl: scratch.url,
@@ -72,6 +79,7 @@ afterAll(async () => {
     await connector.close();
   }
   await admin.close();
+  await observer.close();
   await scratch.drop();
 });
 
@@ -94,7 +102,7 @@ async function drainQueue(): Promise<void> {
 /** Returns once the worker login waits for a lock, as its one-key statement does behind the open transaction. */
 async function waitForALockWait(): Promise<void> {
   await until("the worker never waited for the application's transaction", async () => {
-    const waiting = await admin.query(
+    const waiting = await observer.query(
       `select 1 from pg_stat_activity where datname = current_database() and usename = $1 and wait_event_type = 'Lock'`,
       [scratch.workerRole],
     );
@@ -157,7 +165,7 @@ function gate(): { opened: Promise<void>; open(): void } {
 
 /** How many sessions other than the worker login's wait for a lock right now. */
 async function applicationsWaiting(): Promise<number> {
-  const rows = await admin.query(
+  const rows = await observer.query(
     `select count(*)::int as n from pg_stat_activity
       where datname = current_database() and wait_event_type = 'Lock' and usename <> $1`,
     [scratch.workerRole],
@@ -575,7 +583,7 @@ describe("two workers on one queue", () => {
         await until("the pipeline never waited on the held key", async () => {
           // This database's backend only: another `test:db` run on the server has a pipeline of
           // the same name, and ending that one would leave this one waiting.
-          const rows = await admin.query(
+          const rows = await observer.query(
             `select pid from pg_stat_activity
               where datname = current_database() and application_name = $1 and wait_event_type = 'Lock'`,
             [name],
@@ -583,7 +591,7 @@ describe("two workers on one queue", () => {
           pid = rows[0]?.["pid"];
           return pid !== undefined;
         });
-        await admin.query(`select pg_terminate_backend($1)`, [pid]);
+        await observer.query(`select pg_terminate_backend($1)`, [pid]);
         const outcome = await within(5000, enqueued);
         expect(outcome).not.toBe("still waiting");
         expect(outcome).not.toHaveProperty("value");

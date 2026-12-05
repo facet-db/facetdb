@@ -675,7 +675,24 @@ begin
   end if;
 end $$`,
     ),
-    plain("capture", `grant ${enqueuer} to current_user`),
+    // Since Postgres 16 a membership carries its own INHERIT and SET, and a grant left to its
+    // defaults inherits only when the admin's role does. An admin with NOINHERIT then held none of
+    // the enqueue role's rights: the revokes of EXECUTE below took nothing back (the driver drops
+    // the warning), so PUBLIC could still attach the functions, and the next migrate's `create or
+    // replace` of them was refused ("must be owner of function enqueue"). Both options said, so
+    // every admin acts for the role it hands the functions to; before 16 a membership takes no
+    // options and inherits as the member's role says.
+    plain(
+      "capture",
+      `do $$
+begin
+  if pg_catalog.current_setting('server_version_num')::int >= 160000 then
+    execute format('grant %I to current_user with inherit true, set true', ${quoteLiteral(enqueueName)});
+  else
+    execute format('grant %I to current_user', ${quoteLiteral(enqueueName)});
+  end if;
+end $$`,
+    ),
     plain("grants", `grant usage on schema ${quoteIdent(SCHEMA)} to ${enqueuer}`),
     plain("grants", `grant insert on ${JOBS_TABLE} to ${enqueuer}`),
     // `on conflict (record_key)` reads the arbiter column, so the inserter needs select on it, and

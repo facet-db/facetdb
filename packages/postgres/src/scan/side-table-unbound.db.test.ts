@@ -44,6 +44,12 @@ const deps: EngineDeps = { clock: realClock, allowInsecure: false, storeShared: 
 
 let scratch: ScratchDatabase;
 let admin: SqlClient;
+/**
+ * The server's superuser on the scratch database: the application's role acting (`set role`, which
+ * an admin that is not a superuser may not take for a role it did not make and take). Never a step
+ * of FacetDB's.
+ */
+let server: SqlClient;
 let engine: DatabaseEngine;
 /** The application's role of the permission test: cluster-wide, so dropped in afterAll. */
 let appRole: string;
@@ -58,6 +64,8 @@ beforeAll(async () => {
   appRole = `app${scratch.roleSuffix}`;
   admin = connectPostgres(scratch.url);
   clients.push(admin);
+  server = connectPostgres(scratch.superuserUrl);
+  clients.push(server);
   engine = createPostgresEngine({
     connect: connectPostgres,
     pgHost: undefined,
@@ -242,7 +250,7 @@ describe("the side table holds no foreign key", () => {
         [appRole],
       ),
     ).toEqual([{ any: false }]);
-    await admin.transaction(async (query) => {
+    await server.transaction(async (query) => {
       await query(`set local role ${quoteIdent(appRole)}`);
       await query(`insert into public.t_app (id, title) values (3, 'c')`);
       // A change of the state with onChange: reset puts the side row back to pending, as the
@@ -256,7 +264,7 @@ describe("the side table holds no foreign key", () => {
       // The deleted record's answers went with it, as the trigger's owner.
       { id: 1, facetdb_status: "pending" },
     ]);
-    await admin.transaction(async (query) => {
+    await server.transaction(async (query) => {
       await query(`set local role ${quoteIdent(appRole)}`);
       await query(`truncate public.t_app`);
     });
@@ -624,7 +632,7 @@ describe("an install from an earlier version (the foreign key, the bare mark)", 
     }
     await scratch.admin(`create role ${quoteIdent(`${appRole}_none`)} nologin`);
     try {
-      const rows = await admin.transaction(async (query) => {
+      const rows = await server.transaction(async (query) => {
         await query(`set local role ${quoteIdent(`${appRole}_none`)}`);
         return query(read, ["facetdb", "t_read_answers"]);
       });

@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import {
   calibrateEstimate,
   DEFAULT_WORKER_LIMITS,
@@ -8,6 +7,7 @@ import {
 import { FakeClock } from "@facetdb/core/testing";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { connectPostgres, type SqlClient } from "../sql/index.ts";
+import { createScratchDatabase, type ScratchDatabase } from "../testing/index.ts";
 import { queuePrefix } from "./connector.ts";
 import { createStore, type Store } from "./store.ts";
 
@@ -21,31 +21,23 @@ import { createStore, type Store } from "./store.ts";
  *  - `claim` takes `for update skip locked`, so a worker passes over a job another connection holds
  *    instead of waiting for it or taking it twice (sql/jobs.ts).
  * DATABASE_URL names a server, never the database the tests run in: they create a scratch database of
- * their own (`facetdb_test_<random>`) on that server and drop it at the end, so a database that holds a
- * FacetDB install or store is never touched. The role needs `createdb` (the CI one is a superuser).
+ * their own (`createScratchDatabase`) on that server and drop it at the end, so a database that holds
+ * a FacetDB install or store is never touched.
  */
 
 const SECRET = "a-long-random-secret-for-tests-only";
 const MONTH = "2026-11";
 const FIELDS = ["title"];
 
-function serverUrl(): string {
-  const url = process.env["DATABASE_URL"];
-  if (url === undefined || url === "") {
-    throw new Error(
-      "environment, not code: DATABASE_URL is unset (point it at a Postgres 13+; the CI workflow starts one)",
-    );
-  }
-  return url;
-}
+/** The scratch database (testing/postgres.ts): under `FACETDB_TEST_ADMIN=createrole` its own admin's. */
+let scratch: ScratchDatabase | undefined;
 
-const scratchName = `facetdb_test_${randomBytes(6).toString("hex")}`;
-
-/** The URL of the scratch database: the server of DATABASE_URL with only the database name replaced. */
+/** The URL of the scratch database, as its admin: the store runs its own migrations through it. */
 function databaseUrl(): string {
-  const url = new URL(serverUrl());
-  url.pathname = `/${scratchName}`;
-  return url.toString();
+  if (scratch === undefined) {
+    throw new Error("beforeAll made no scratch database");
+  }
+  return scratch.url;
 }
 
 type Deferred = { readonly promise: Promise<void>; resolve(): void; reject(error: unknown): void };
@@ -84,21 +76,11 @@ async function newStore(): Promise<Store> {
 }
 
 beforeAll(async () => {
-  const server = connectPostgres(serverUrl());
-  try {
-    await server.query(`create database ${scratchName}`);
-  } finally {
-    await server.close();
-  }
+  scratch = await createScratchDatabase();
 });
 
 afterAll(async () => {
-  const server = connectPostgres(serverUrl());
-  try {
-    await server.query(`drop database if exists ${scratchName} with (force)`);
-  } finally {
-    await server.close();
-  }
+  await scratch?.drop();
 });
 
 // The schema is dropped in the scratch database only, so every test starts from an empty install.

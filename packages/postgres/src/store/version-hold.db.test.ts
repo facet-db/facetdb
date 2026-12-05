@@ -34,6 +34,8 @@ const listings: QuestionSet = {
 let scratch: ScratchDatabase;
 const open: SqlClient[] = [];
 let admin: SqlClient;
+/** The server's superuser, which sees the worker login's waits (an admin that is not one sees none). */
+let observer: SqlClient;
 
 function workerLogin(): SqlClient {
   const client = connectPostgres(scratch.as(scratch.workerRole, PASSWORD));
@@ -45,6 +47,8 @@ beforeAll(async () => {
   scratch = await createScratchDatabase();
   admin = connectPostgres(scratch.url);
   open.push(admin);
+  observer = connectPostgres(scratch.superuserUrl);
+  open.push(observer);
   await admin.query(`create table public.listings (id serial primary key, title text)`);
   const result = await migrate({
     adminUrl: scratch.url,
@@ -94,7 +98,7 @@ function deferred(): Deferred {
  */
 async function waitingOnALock(): Promise<void> {
   for (let look = 0; look < 400; look += 1) {
-    const [row] = await admin.query(
+    const [row] = await observer.query(
       `select count(*)::int as waiting from pg_stat_activity
         where datname = $1 and wait_event_type = 'Lock'`,
       [scratch.name],
