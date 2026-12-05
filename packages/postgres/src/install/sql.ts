@@ -198,8 +198,9 @@ export const TABLE_SETTING = "facetdb.install_table";
 export const PROJECT_SETTING = "facetdb.install_project";
 
 /**
- * The SQLSTATE the script raises when the worker still holds update or delete on the logs after
- * the revoke: `migrate` reports it as a refusal, not a failure.
+ * The SQLSTATE the script raises when the worker still holds update or delete on the logs, or
+ * delete on the set in force, after the revoke: `migrate` reports it as a refusal, not a failure
+ * (one code: the CLI words both as the same `migrate-refused`).
  */
 export const LOG_GRANTS_STATE = "FD052";
 
@@ -855,6 +856,63 @@ begin
     raise exception using errcode = ${quoteLiteral(LOG_GRANTS_STATE)}, message = format(${quoteLiteral(
       `FacetDB: the worker login still holds %s on the append-only logs after the revoke; Postgres takes back only grants made by the role that runs it. Run facetdb migrate as the owner of the store's tables (%s) or a member of its role, or have the role that granted it revoke it; nothing was changed.`,
     )}, held, owner);
+  end if;
+end $$`,
+      "store",
+    ),
+    // The same check for the set in force's revoke, worded per grant: the install's revoke runs as
+    // the table's owner (or as the admin), so a grant another role made, to the worker, to PUBLIC
+    // or to a role the worker is a member of, stays, and only that grantor's own revoke takes it
+    // back. The owner's own entry is left out, and a null access list is the owner's default, which
+    // grants no one else. Last, the right itself: ownership, superuser or a predefined role
+    // (pg_write_all_data) has no entry here (migrate refuses each before anything runs; the printed
+    // script run by hand meets it here).
+    plain(
+      "grants",
+      `do $$
+declare
+  held text;
+  revokes text;
+  through text;
+  fix text;
+  still text;
+begin
+  select string_agg(format('%s on %s, granted by %s', x.privilege_type, c.relname, pg_catalog.pg_get_userbyid(x.grantor)), '; '
+                    order by c.relname, x.grantor) filter (where x.grantee = w.oid),
+         string_agg(format('as %s: revoke %s on %I.%I from %s', pg_catalog.pg_get_userbyid(x.grantor), pg_catalog.lower(x.privilege_type), ${quoteLiteral(SCHEMA)}, c.relname, pg_catalog.quote_ident(w.rolname::text)), '; '
+                    order by c.relname, x.grantor) filter (where x.grantee = w.oid),
+         string_agg(format('%s on %s through %s, granted by %s', x.privilege_type, c.relname, coalesce(pg_catalog.pg_get_userbyid(nullif(x.grantee, 0::oid))::text, 'PUBLIC'), pg_catalog.pg_get_userbyid(x.grantor)), '; '
+                    order by c.relname, x.grantee, x.grantor) filter (where x.grantee <> w.oid),
+         string_agg(format('as %s: revoke %s on %I.%I from %s', pg_catalog.pg_get_userbyid(x.grantor), pg_catalog.lower(x.privilege_type), ${quoteLiteral(SCHEMA)}, c.relname, coalesce(pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(nullif(x.grantee, 0::oid))::text), 'public')), '; '
+                    order by c.relname, x.grantee, x.grantor) filter (where x.grantee <> w.oid)
+    into held, revokes, through, fix
+    from pg_catalog.pg_class c
+    cross join lateral pg_catalog.aclexplode(c.relacl) x
+    cross join (select oid, rolname from pg_catalog.pg_roles where rolname = ${quoteLiteral(workerName)}) w
+   where c.oid in (${STORE_WORKER_UPSERT_TABLES.map((name) => `${quoteLiteral(`${quoteIdent(SCHEMA)}.${quoteIdent(name)}`)}::regclass`).join(", ")})
+     and x.privilege_type = 'DELETE'
+     and x.grantee <> c.relowner
+     and (x.grantee = 0::oid
+          or x.grantee in (select b.oid from pg_catalog.pg_roles b where pg_catalog.pg_has_role(w.oid, b.oid, 'MEMBER')));
+  if held is not null then
+    raise exception using errcode = ${quoteLiteral(LOG_GRANTS_STATE)}, message = format(${quoteLiteral(
+      `FacetDB: the worker login still holds %s, after the revoke; Postgres takes back only grants made by the role that runs it. Run %s; then run facetdb migrate again; nothing was changed.`,
+    )}, held, revokes);
+  end if;
+  if through is not null then
+    raise exception using errcode = ${quoteLiteral(LOG_GRANTS_STATE)}, message = format(${quoteLiteral(
+      `FacetDB: the worker login holds %s, which no revoke from the worker takes back. Run %s; then run facetdb migrate again; nothing was changed.`,
+    )}, through, fix);
+  end if;
+  select string_agg(c.relname, ', ' order by c.relname)
+    into still
+    from pg_catalog.pg_class c
+   where c.oid in (${STORE_WORKER_UPSERT_TABLES.map((name) => `${quoteLiteral(`${quoteIdent(SCHEMA)}.${quoteIdent(name)}`)}::regclass`).join(", ")})
+     and pg_catalog.has_table_privilege((select oid from pg_catalog.pg_roles where rolname = ${quoteLiteral(workerName)}), c.oid, 'DELETE');
+  if still is not null then
+    raise exception using errcode = ${quoteLiteral(LOG_GRANTS_STATE)}, message = format(${quoteLiteral(
+      `FacetDB: the worker login can still delete from %s (it owns the table, is a superuser, or holds the right through a role it is a member of); give the table back to the store's owner, or take the superuser or that membership from the worker, then run facetdb migrate again; nothing was changed.`,
+    )}, still);
   end if;
 end $$`,
       "store",

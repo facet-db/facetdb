@@ -722,6 +722,47 @@ begin
   end if;
 end $$;
 
+do $$
+declare
+  held text;
+  revokes text;
+  through text;
+  fix text;
+  still text;
+begin
+  select string_agg(format('%s on %s, granted by %s', x.privilege_type, c.relname, pg_catalog.pg_get_userbyid(x.grantor)), '; '
+                    order by c.relname, x.grantor) filter (where x.grantee = w.oid),
+         string_agg(format('as %s: revoke %s on %I.%I from %s', pg_catalog.pg_get_userbyid(x.grantor), pg_catalog.lower(x.privilege_type), 'facetdb', c.relname, pg_catalog.quote_ident(w.rolname::text)), '; '
+                    order by c.relname, x.grantor) filter (where x.grantee = w.oid),
+         string_agg(format('%s on %s through %s, granted by %s', x.privilege_type, c.relname, coalesce(pg_catalog.pg_get_userbyid(nullif(x.grantee, 0::oid))::text, 'PUBLIC'), pg_catalog.pg_get_userbyid(x.grantor)), '; '
+                    order by c.relname, x.grantee, x.grantor) filter (where x.grantee <> w.oid),
+         string_agg(format('as %s: revoke %s on %I.%I from %s', pg_catalog.pg_get_userbyid(x.grantor), pg_catalog.lower(x.privilege_type), 'facetdb', c.relname, coalesce(pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(nullif(x.grantee, 0::oid))::text), 'public')), '; '
+                    order by c.relname, x.grantee, x.grantor) filter (where x.grantee <> w.oid)
+    into held, revokes, through, fix
+    from pg_catalog.pg_class c
+    cross join lateral pg_catalog.aclexplode(c.relacl) x
+    cross join (select oid, rolname from pg_catalog.pg_roles where rolname = 'facetdb_worker') w
+   where c.oid in ('"facetdb"."question_sets_in_force"'::regclass)
+     and x.privilege_type = 'DELETE'
+     and x.grantee <> c.relowner
+     and (x.grantee = 0::oid
+          or x.grantee in (select b.oid from pg_catalog.pg_roles b where pg_catalog.pg_has_role(w.oid, b.oid, 'MEMBER')));
+  if held is not null then
+    raise exception using errcode = 'FD052', message = format('FacetDB: the worker login still holds %s, after the revoke; Postgres takes back only grants made by the role that runs it. Run %s; then run facetdb migrate again; nothing was changed.', held, revokes);
+  end if;
+  if through is not null then
+    raise exception using errcode = 'FD052', message = format('FacetDB: the worker login holds %s, which no revoke from the worker takes back. Run %s; then run facetdb migrate again; nothing was changed.', through, fix);
+  end if;
+  select string_agg(c.relname, ', ' order by c.relname)
+    into still
+    from pg_catalog.pg_class c
+   where c.oid in ('"facetdb"."question_sets_in_force"'::regclass)
+     and pg_catalog.has_table_privilege((select oid from pg_catalog.pg_roles where rolname = 'facetdb_worker'), c.oid, 'DELETE');
+  if still is not null then
+    raise exception using errcode = 'FD052', message = format('FacetDB: the worker login can still delete from %s (it owns the table, is a superuser, or holds the right through a role it is a member of); give the table back to the store''s owner, or take the superuser or that membership from the worker, then run facetdb migrate again; nothing was changed.', still);
+  end if;
+end $$;
+
 grant update ("answered_by") on "facetdb"."question_set_versions" to "facetdb_worker";
 
 grant update ("held_by", "probe_at") on "facetdb"."question_set_versions" to "facetdb_worker";
