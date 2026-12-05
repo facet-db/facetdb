@@ -13,6 +13,7 @@ import {
 } from "../testing/index.ts";
 import {
   cockroachDialect,
+  cockroachDialectWithLogin,
   cockroachOnPostgresWire,
   driverOptions,
   isCockroachVersion,
@@ -293,6 +294,40 @@ describe("the CockroachDB plans", () => {
     expect(one?.params[0]).not.toBe(two?.params[0]);
     expect(JSON.stringify(one)).not.toContain("a-long-random-password");
     // The verifier is core's, the Postgres install's too: core's scram.test.ts pins its bytes.
+  });
+
+  it("names a db suite's own worker login everywhere the login is named, and refuses a suffix it could not quote alike", () => {
+    const login = cockroachDialectWithLogin("_e283_ab12").login;
+    const ref = { schema: "public", name: "listings" };
+    expect(login?.name).toBe("facetdb_worker_e283_ab12");
+    expect(login?.secret("a-long-random-password").text).toBe(
+      'create user if not exists "facetdb_worker_e283_ab12" with login password $1',
+    );
+    expect(login?.grants(ref, [], [])).toEqual([
+      'grant usage on schema "public" to "facetdb_worker_e283_ab12"',
+      'grant select on table "public"."listings" to "facetdb_worker_e283_ab12"',
+      'grant update on table "public"."listings" to "facetdb_worker_e283_ab12"',
+    ]);
+    expect(login?.revoke(ref, [])).toEqual([
+      'revoke all on table "public"."listings" from "facetdb_worker_e283_ab12"',
+    ]);
+    expect(login?.changePassword("<p>")).toBe(
+      'alter user "facetdb_worker_e283_ab12" with password <p>',
+    );
+    expect(login?.wholeTable?.note("public.listings")).toContain(
+      "so the worker login facetdb_worker_e283_ab12 may read",
+    );
+    // Everything else is the dialect's own; the dialect itself keeps facetdb_worker.
+    expect({ ...cockroachDialectWithLogin("_x"), login: undefined }).toEqual({
+      ...cockroachDialect,
+      login: undefined,
+    });
+    expect(cockroachDialect.login?.name).toBe("facetdb_worker");
+    for (const suffix of ["", "_X", '"; drop', "-a"]) {
+      expect(() => cockroachDialectWithLogin(suffix)).toThrow(
+        `a login suffix is lower-case letters, digits and _ only, not ${suffix}`,
+      );
+    }
   });
 });
 

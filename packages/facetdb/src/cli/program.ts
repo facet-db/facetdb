@@ -687,9 +687,8 @@ export async function runInProcess(
       osUser: () => {
         throw new Error("this test gave the command no operating system user");
       },
-      stopSignal: () => {
-        throw new Error("this test gave the command no stop signal");
-      },
+      // `worker --once` listens for a stop too; a test that gives none is never stopped.
+      stopSignal: () => new AbortController().signal,
       webhookFetch: () => Promise.reject(new Error("this test gave the command no webhook fetch")),
       fetch: () => Promise.reject(new Error("this test gave the command no network fetch")),
       abortAfter: () => {

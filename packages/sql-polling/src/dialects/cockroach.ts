@@ -137,16 +137,6 @@ async function tableFacts(query: PollingQuery, ref: TableRef): Promise<TableFact
 }
 
 const WORKER = "facetdb_worker";
-const worker = quoteIdent(WORKER);
-
-/**
- * The worker login in one statement (CockroachDB has no `do` block to branch in): created when
- * missing, with the verifier bound; `if not exists` keeps an existing login's password, as the
- * Postgres install does. A cluster started with `--insecure` refuses any password (SQLSTATE 28P01,
- * "setting or updating a password is not supported in insecure mode"), and logs anyone in without
- * one: there the login is made by hand, `create user facetdb_worker`, and the plan skips this.
- */
-const CREATE_LOGIN = `create user if not exists ${worker} with login password $1`;
 
 /** SQLSTATE `invalid_password`: the node refused the login's password. */
 const INVALID_PASSWORD = "28P01";
@@ -159,34 +149,68 @@ function sqlState(error: unknown): string | undefined {
   return typeof error.code === "string" ? error.code : undefined;
 }
 
-const LOGIN: LoginRule = {
-  name: WORKER,
-  exists: async (query) => (await query(ROLE_EXISTS, [WORKER])).length > 0,
-  secretText: `-- the worker login: facetdb migrate runs ${CREATE_LOGIN} here, with a SCRAM verifier of the password bound, never printed;\n-- run by hand, create it first: create user ${worker} with login password '<a long random password>'`,
-  // Core's verifier, the Postgres install's too: CockroachDB stores a pre-hashed password as given.
-  secret: (password) => ({ text: CREATE_LOGIN, params: [scramVerifier(password)] }),
-  create: () => [],
-  changePassword: (placeholder) => `alter user ${worker} with password ${placeholder}`,
-  refusedPassword: (error) => sqlState(error) === INVALID_PASSWORD,
-  // Table-level: `grant select (…)` does not parse on CockroachDB. The note below says so.
-  grants: (ref) => [
-    `grant usage on schema ${quoteIdent(ref.schema)} to ${worker}`,
-    `grant select on table ${table(ref)} to ${worker}`,
-    `grant update on table ${table(ref)} to ${worker}`,
-  ],
-  wholeTable: {
-    note: (label) =>
-      `CockroachDB has no column-level grants, so the worker login ${WORKER} may read and update every column of ${label}, not only its key, the state fields and FacetDB's own columns (FacetDB reads and writes only those); keep a column the worker must never read in another table`,
-    // The login's own rights as the node decides them, its roles' included.
-    rights: TABLE_RIGHTS,
-  },
-  schemaUsage: true,
-  revoke: (ref) => [`revoke all on table ${table(ref)} from ${worker}`],
-  // Nothing to take back column by column: the worker's read is the whole table's.
-  revokeSelect: () => [],
-  whoami: "select current_user::text as name",
-  urlShape: `cockroachdb://${WORKER}:<a long random password>@<host>:26257/<database>?sslmode=verify-full`,
-};
+/**
+ * The worker login's rule under `name`: `facetdb_worker`, or a db suite's own on a node it shares
+ * (`cockroachDialectWithLogin`).
+ */
+function loginRule(name: string): LoginRule {
+  const worker = quoteIdent(name);
+  /**
+   * The worker login in one statement (CockroachDB has no `do` block to branch in): created when
+   * missing, with the verifier bound; `if not exists` keeps an existing login's password, as the
+   * Postgres install does. A cluster started with `--insecure` refuses any password (SQLSTATE
+   * 28P01, "setting or updating a password is not supported in insecure mode"), and logs anyone in
+   * without one: there the login is made by hand, `create user facetdb_worker`, and the plan skips
+   * this.
+   */
+  const createLogin = `create user if not exists ${worker} with login password $1`;
+  return {
+    name,
+    exists: async (query) => (await query(ROLE_EXISTS, [name])).length > 0,
+    secretText: `-- the worker login: facetdb migrate runs ${createLogin} here, with a SCRAM verifier of the password bound, never printed;\n-- run by hand, create it first: create user ${worker} with login password '<a long random password>'`,
+    // Core's verifier, the Postgres install's too: CockroachDB stores a pre-hashed password as given.
+    secret: (password) => ({ text: createLogin, params: [scramVerifier(password)] }),
+    create: () => [],
+    changePassword: (placeholder) => `alter user ${worker} with password ${placeholder}`,
+    refusedPassword: (error) => sqlState(error) === INVALID_PASSWORD,
+    // Table-level: `grant select (…)` does not parse on CockroachDB. The note below says so.
+    grants: (ref) => [
+      `grant usage on schema ${quoteIdent(ref.schema)} to ${worker}`,
+      `grant select on table ${table(ref)} to ${worker}`,
+      `grant update on table ${table(ref)} to ${worker}`,
+    ],
+    wholeTable: {
+      note: (label) =>
+        `CockroachDB has no column-level grants, so the worker login ${name} may read and update every column of ${label}, not only its key, the state fields and FacetDB's own columns (FacetDB reads and writes only those); keep a column the worker must never read in another table`,
+      // The login's own rights as the node decides them, its roles' included.
+      rights: TABLE_RIGHTS,
+    },
+    schemaUsage: true,
+    revoke: (ref) => [`revoke all on table ${table(ref)} from ${worker}`],
+    // Nothing to take back column by column: the worker's read is the whole table's.
+    revokeSelect: () => [],
+    whoami: "select current_user::text as name",
+    urlShape: `cockroachdb://${name}:<a long random password>@<host>:26257/<database>?sslmode=verify-full`,
+  };
+}
+
+const LOGIN: LoginRule = loginRule(WORKER);
+
+/** Lower-case letters, digits and `_`: the Postgres install's `RoleSuffix` rule. */
+const LOGIN_SUFFIX = /^[a-z0-9_]+$/;
+
+/**
+ * The CockroachDB dialect whose worker login is `facetdb_worker<suffix>`, so a db suite on a node
+ * it shares with others keeps a login of its own, as the Postgres install's role suffix does. Only
+ * a test reaches it: the CLI's composition root takes it from `ProcessSystem.roleSuffix`, which no
+ * flag, variable or config key sets.
+ */
+export function cockroachDialectWithLogin(suffix: string): SqlDialect {
+  if (!LOGIN_SUFFIX.test(suffix)) {
+    throw new Error(`a login suffix is lower-case letters, digits and _ only, not ${suffix}`);
+  }
+  return { ...cockroachDialect, login: loginRule(`${WORKER}${suffix}`) };
+}
 
 /** A connection string cut into what the TLS rule and the driver read; undefined when it is none. */
 type UrlParts = {

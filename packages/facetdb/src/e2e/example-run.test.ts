@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { rewriteSourceVariable } from "./example-run.ts";
+import { rewriteConfigLine, rewriteSourceVariable } from "./example-run.ts";
 
 const made: string[] = [];
 
@@ -50,5 +50,30 @@ describe("rewriteSourceVariable", () => {
     expect(await readFile(join(directory, "facetdb.config.ts"), "utf8")).toContain(
       'database: env("LISTINGS_URL"),',
     );
+  });
+});
+
+describe("rewriteConfigLine", () => {
+  it("writes the Oracle example's table in the seed's schema, and changes nothing else", async () => {
+    const shipped = await readFile(
+      new URL("../../examples/listings-oracle/facetdb.config.ts", import.meta.url),
+      "utf8",
+    );
+    const directory = await project(shipped);
+    // A `$&` in the new text is written as it is, never read as a replacement pattern.
+    await rewriteConfigLine(directory, 'table: "APP.LISTINGS",', 'table: "OWNER_$&.LISTINGS",');
+    expect(await readFile(join(directory, "facetdb.config.ts"), "utf8")).toBe(
+      shipped.split('table: "APP.LISTINGS",').join('table: "OWNER_$&.LISTINGS",'),
+    );
+  });
+
+  it("refuses a text the config lacks, or holds twice, and leaves the file as it was", async () => {
+    for (const config of ["a\n", "x\nx\n"]) {
+      const directory = await project(config);
+      await expect(rewriteConfigLine(directory, "x", "y")).rejects.toThrow(
+        /holds x [02] times, not once, so it cannot be written as y/,
+      );
+      expect(await readFile(join(directory, "facetdb.config.ts"), "utf8")).toBe(config);
+    }
   });
 });

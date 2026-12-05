@@ -177,11 +177,12 @@ import { workerLog } from "./worker-log.ts";
  * reads. Next to the loops it delivers the webhook outbox and serves the HTTP surface (the check
  * API, the studio's endpoints and, once built, the studio itself) on `--port` unless `--no-http`.
  * SIGINT stops it after the pass in hand, so every claim is acked or released before it exits;
- * `--once` answers what is queued and exits. The sources run as a fleet (config-reload.ts): when
- * the studio's Apply has written facetdb.config.ts, the worker reloads it, a changed source
- * restarting after its batch in hand under its new question-set version, and a table source the
- * setup flow installed starting once the worker's own check of its database holds, its connection,
- * engine and key text made then with the checks the start makes.
+ * `--once` answers what is queued and exits (a polling source polled once first, under its lease).
+ * The sources run as a fleet (config-reload.ts): when the studio's Apply has written
+ * facetdb.config.ts, the worker reloads it, a changed source restarting after its batch in hand
+ * under its new question-set version, and a table source the setup flow installed starting once the
+ * worker's own check of its database holds, its connection, engine and key text made then with the
+ * checks the start makes.
  */
 
 /**
@@ -1472,14 +1473,35 @@ export async function runWorkers(
     await watch.start();
     if (options.once) {
       onceBeating = watch.run(onceBeats.signal);
+      // Ctrl+C or SIGTERM ends the run after the pass in hand, as it stops the running worker, so
+      // the connectors close below (a polling source's lease is let go at once).
+      const stopped = deps.stopSignal();
+      // Read through a call: TypeScript would narrow a bare `stopped.aborted` past the check below.
+      const isStopped = () => stopped.aborted;
       for (const loop of fleet.loops()) {
+        if (isStopped()) {
+          break;
+        }
         const onPass = tally(loop);
-        // Pass after pass until the queue is empty, or a pass settles nothing (a record that keeps
-        // failing goes back to the queue; it is not asked again in the same run). A beat that found
+        // A source whose queue is what its watch finds (a polling source) is polled once first, as
+        // the running worker's watch polls it; a failed poll is the source's failure.
+        let unpolled = loop.connector.poll !== undefined;
+        // Pass after pass until the queue is empty, or a pass settles nothing. A record whose model
+        // call failed goes back to the queue and is asked again in the next pass, on every engine,
+        // so one that keeps failing is asked once a pass: the run ends at the first pass that
+        // settles nothing, and each pass before it settled at least one record. A beat that found
         // the clock past 30 seconds ends the run after the pass in hand.
-        while (!clockWatch.stop.aborted) {
+        while (!clockWatch.stop.aborted && !isStopped()) {
           let report: PassReport;
           try {
+            if (unpolled) {
+              unpolled = false;
+              if ((await loop.connector.poll?.()) === false) {
+                // Another worker polls it (the engine's line says which): nothing is asked here.
+                tallyOf(loop.source.name);
+                break;
+              }
+            }
             report = await loop.worker.runOnce();
           } catch (error) {
             // A source that fails stops alone; the others finish their pass, and the command exits
@@ -1509,7 +1531,12 @@ export async function runWorkers(
       }
       // The passes are over; a look at the store's clock still on its way says nothing.
       clockWatch.end();
-      await deliverPass(() => outbox.deliverDue(clock.now()), print, hide);
+      if (isStopped()) {
+        // The running worker's words for a stop; the outbox waits for the next worker.
+        print("Stopped: every claim was settled.");
+      } else {
+        await deliverPass(() => outbox.deliverDue(clock.now()), print, hide);
+      }
     } else {
       // A loop that fails stops alone and is tried again; the fleet's run rejects only for a
       // failure of the fleet itself, which stops the rest.

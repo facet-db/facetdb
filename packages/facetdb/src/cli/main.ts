@@ -435,8 +435,8 @@ export type ProcessSystem = {
   readonly provider?: CliDeps["provider"];
   /**
    * The Postgres install's own role names (`RoleSuffix`): a real-Postgres suite shares one server
-   * with others, so its worker and enqueue logins carry its scratch database's suffix. Never set in
-   * `main`.
+   * with others, so its worker and enqueue logins carry its scratch database's suffix; the
+   * CockroachDB engine's worker login carries it too. Never set in `main`.
    */
   readonly roleSuffix?: string;
 };
@@ -587,11 +587,13 @@ export function processDeps(
       // CockroachDB (cockroachdb:) through the Postgres wire with the polling dialect of
       // @facetdb/sql-polling: postgres.js with TLS from the URL's sslmode, polling every
       // 10 seconds by a last-changed column; the queued mark lives in the store's cursors.
+      // A test's role suffix names its own worker login on a node it shares.
       lazyEngine("cockroachdb", async () => {
-        const { cockroachDialect, connectCockroach, pollingEngine } = await import(
-          "@facetdb/sql-polling"
-        );
-        return pollingEngine(cockroachDialect, connectCockroach, { cursors: storeCursors });
+        const { cockroachDialect, cockroachDialectWithLogin, connectCockroach, pollingEngine } =
+          await import("@facetdb/sql-polling");
+        const dialect =
+          roleSuffix === undefined ? cockroachDialect : cockroachDialectWithLogin(roleSuffix);
+        return pollingEngine(dialect, connectCockroach, { cursors: storeCursors });
       }),
     ],
     connect,

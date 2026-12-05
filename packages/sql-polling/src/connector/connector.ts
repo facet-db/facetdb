@@ -514,74 +514,94 @@ export function createPollingConnector(
     }
   }
 
+  /** What one turn of the watch leaves for the next (`turn`). */
+  type Turn = {
+    cursor: string | null;
+    /**
+     * The queued mark as read just before the last whole read of the table began (undefined before
+     * the first, or without a mark to read), and when the next whole read a new mark asks for may
+     * start, by this worker's own clock.
+     */
+    markSeen: string | null | undefined;
+    restUntil: number;
+    /**
+     * The lease's take count the cursor was read under; another count means this worker took the
+     * lease when it was not certainly its own, so the next poll reads the table whole.
+     */
+    leaseTaken: number;
+  };
+
+  /** A turn before any poll: its first poll reads the table whole. */
+  const firstTurn = (): Turn => ({
+    cursor: null,
+    markSeen: undefined,
+    restUntil: 0,
+    leaseTaken: lease?.taken() ?? 0,
+  });
+
+  /**
+   * One turn of the watch: the lease, then one poll, which queues here every key whose hash differs
+   * from the stored one. The keys it queued, or undefined when another worker holds the lease and
+   * nothing of the table was read. A store or a table that cannot be reached rejects. `once`: the
+   * turn of `worker --once`, which says a lease it cannot take in words of its own.
+   */
+  async function turn(state: Turn, once = false): Promise<readonly RecordKey[] | undefined> {
+    // No poll without the lease. A store that cannot be reached is a failed poll.
+    if (lease !== undefined && !(await lease.hold({ once }))) {
+      return undefined;
+    }
+    if (lease !== undefined && lease.taken() !== state.leaseTaken) {
+      state.leaseTaken = lease.taken();
+      state.cursor = null;
+    }
+    // One store read per poll, before the table's: a mark saved after an `enqueue`'s updates
+    // committed is read here only by a poll whose whole read starts after it, so the whole read
+    // sees those rows. A failed read is a failed poll, as a failed select is.
+    const mark =
+      queuedMark === undefined ? undefined : markOf(await queuedMark.cursors.load(queuedMark.run));
+    const whole =
+      state.cursor === null ||
+      (mark !== undefined && mark !== state.markSeen && clock.now() >= state.restUntil);
+    const began = clock.now();
+    const polled = await detect(whole ? null : state.cursor);
+    if (whole) {
+      // The value read before this read began, never one read after: a mark saved while it ran
+      // differs from it, and the next poll after the rest reads the table whole again.
+      state.markSeen = mark;
+      state.restUntil =
+        clock.now() +
+        Math.min(MARK_PASS_REST_FACTOR * (clock.now() - began), MARK_PASS_REST_MAX_MS);
+    }
+    state.cursor = polled.cursor;
+    return polled.keys;
+  }
+
   async function* watch(): AsyncGenerator<readonly RecordKey[], void, undefined> {
     if (changedColumn === undefined && !fullScanChosen) {
       warn(
         `${labelOf(ref)} has no last-changed column, so FacetDB reads the whole table every ${fullScanIntervalMs / 60_000} minutes; give it an updated_at the application sets on every insert and every update (NOT NULL) to notice changes within ${intervalMs / 1000} seconds`,
       );
     }
-    let cursor: string | null = null;
-    // The queued mark as read just before the last whole read of the table began (undefined before
-    // the first, or without a mark to read), and when the next whole read a new mark asks for may
-    // start, by this worker's own clock.
-    let markSeen: string | null | undefined;
-    let restUntil = 0;
-    // The lease's take count the cursor was read under; another count means this worker took the
-    // lease when it was not certainly its own, so the next poll reads the table whole.
-    let leaseTaken = lease?.taken() ?? 0;
+    const state = firstTurn();
     watching += 1;
     try {
       while (!isClosing()) {
-        // No poll without the lease. Another worker holds it: ask again after a wait, reading
-        // nothing of the table meanwhile. A store that cannot be reached is a failed poll.
-        let held: boolean;
+        let found: readonly RecordKey[] | undefined;
         try {
-          held = lease === undefined || (await lease.hold());
+          found = await turn(state);
         } catch (error) {
           if (isClosing()) {
             return;
           }
           throw error;
         }
-        if (!held) {
+        // Another worker holds the lease: ask again after a wait, reading nothing meanwhile.
+        if (found === undefined) {
           await clock.sleep(LEASE_WAIT_MS);
           continue;
         }
-        if (lease !== undefined && lease.taken() !== leaseTaken) {
-          leaseTaken = lease.taken();
-          cursor = null;
-        }
-        let polled: { keys: RecordKey[]; cursor: string | null };
-        try {
-          // One store read per poll, before the table's: a mark saved after an `enqueue`'s
-          // updates committed is read here only by a poll whose whole read starts after it, so
-          // the whole read sees those rows. A failed read is a failed poll, as a failed select is.
-          const mark =
-            queuedMark === undefined
-              ? undefined
-              : markOf(await queuedMark.cursors.load(queuedMark.run));
-          const whole =
-            cursor === null ||
-            (mark !== undefined && mark !== markSeen && clock.now() >= restUntil);
-          const began = clock.now();
-          polled = await detect(whole ? null : cursor);
-          if (whole) {
-            // The value read before this read began, never one read after: a mark saved while it
-            // ran differs from it, and the next poll after the rest reads the table whole again.
-            markSeen = mark;
-            restUntil =
-              clock.now() +
-              Math.min(MARK_PASS_REST_FACTOR * (clock.now() - began), MARK_PASS_REST_MAX_MS);
-          }
-        } catch (error) {
-          if (isClosing()) {
-            return;
-          }
-          throw error;
-        }
-        cursor = polled.cursor;
-        if (polled.keys.length > 0) {
-          yield polled.keys;
+        if (found.length > 0) {
+          yield found;
         }
         await clock.sleep(changedColumn === undefined ? fullScanIntervalMs : intervalMs);
       }
@@ -968,6 +988,15 @@ export function createPollingConnector(
     },
     // Read by the worker before each model request, with no trip to the store.
     ...(lease === undefined ? {} : { holdsClaims: () => lease.holds() }),
+    // `worker --once` starts no watch, and `claim` takes only what a poll queued here: the watch's
+    // first turn, alone (the lease taken or found held, then one whole read). The lease, once
+    // taken, is renewed on its unref'd beat while the run asks, and let go at `close`.
+    async poll() {
+      if (isClosing()) {
+        return false;
+      }
+      return (await turn(firstTurn(), true)) !== undefined;
+    },
     claimKey(key) {
       if (waiting.has(key) || claimed.has(key) || enqueuing.has(key)) {
         return Promise.resolve(false);
@@ -990,11 +1019,20 @@ export function createPollingConnector(
       return Promise.resolve();
     },
     release(keys) {
-      for (const key of keys) {
-        if (claimed.has(key)) {
-          unclaim(key);
-          waiting.add(key);
-        }
+      const back = new Set(keys.filter((key) => claimed.has(key)));
+      if (back.size === 0) {
+        return Promise.resolve();
+      }
+      for (const key of back) {
+        unclaim(key);
+      }
+      // First in the queue, as a jobs table's next claim takes a released job again, so a record
+      // whose model call failed is asked again in the next pass on every engine (`worker --once`
+      // included), never only once the whole queue has been asked.
+      const rest = [...waiting].filter((key) => !back.has(key));
+      waiting.clear();
+      for (const key of [...back, ...rest]) {
+        waiting.add(key);
       }
       return Promise.resolve();
     },

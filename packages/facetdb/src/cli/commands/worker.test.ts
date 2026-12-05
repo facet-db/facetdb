@@ -26,6 +26,7 @@ import { hashPassword, storeSourceId } from "../store-door.ts";
 import {
   createPgliteWorld,
   createStore,
+  failingFor,
   migrate,
   type PgliteWorld,
   postgresEngines,
@@ -277,6 +278,32 @@ describe("facetdb worker", () => {
     expect(jobs[0]?.["n"]).toBe(0);
     // The heartbeat doctor reads is saved under the project directory's name.
     expect(await heartbeat()).toBe(START);
+  });
+
+  it("--once asks a record whose model call failed again in the next pass, and ends at the first pass that settles nothing", async () => {
+    for (let n = 0; n < 45; n += 1) {
+      const id = String(n).padStart(2, "0");
+      await world.client.query("insert into public.listings (id, title) values ($1, $2)", [
+        `r${id}`,
+        `ad ${id}`,
+      ]);
+    }
+    const failing = failingFor("ad 05");
+    provider = failing.provider;
+
+    const result = await run(["worker", "--once", "--no-http"]);
+
+    // polling.test.ts runs the same 45 records on a polling source: the same counts there. Passes
+    // of 20: the first call's answer does not parse, ad 05's never does; each goes back to the queue
+    // and is asked in the next pass. The first is answered there; ad 05 fails in each of the four
+    // passes, the last asking it alone and settling nothing, which ends the run.
+    const { asked } = failing;
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(asked).toHaveLength(49);
+    expect(asked.filter((title) => title === "ad 05")).toHaveLength(4);
+    expect(asked.filter((title) => title === asked[0])).toHaveLength(2);
+    expect(result.stdout).toContain("listings: answered 44, already answered 0, failed 5\n");
+    expect(result.stdout.match(/^listings: r05 failed at ask: /gm)).toHaveLength(4);
   });
 
   it("starts and answers with no DDL and no grant: `facetdb migrate` gave the login its rights", async () => {

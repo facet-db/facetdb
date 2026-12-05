@@ -1,18 +1,24 @@
 import { STATE_HASH_COLUMN } from "@facetdb/core";
+import { createFakeProvider, type FakeProvider } from "@facetdb/model";
+import { type OpenCursors, pollingLeaseRun } from "@facetdb/sql-polling";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { facetdb, noul, type ProjectConfig } from "../../config/index.ts";
 import { runInProcess } from "../program.ts";
 import {
   createPgliteWorld,
+  createStore,
+  failingFor,
   ownSession,
   type PgliteWorld,
   pollingEngines,
   resetPgliteWorld,
   type SqlConnect,
   SteppedClock,
+  type Store,
   sessionNumbers,
   storeScript,
   storeStepStatements,
+  TEST_SECRET,
   WORKER_ROLE,
 } from "../testing.ts";
 import { COMMANDS } from "./index.ts";
@@ -326,6 +332,188 @@ describe('facetdb doctor with connector: "polling"', () => {
     expect(result.stdout).toContain(
       "ok    worker heartbeat: the last heartbeat was 30 seconds ago",
     );
+  });
+});
+
+describe('facetdb worker --once with connector: "polling"', () => {
+  const LEASE_RUN = pollingLeaseRun(PROJECT_ID, "listings");
+  const stores: Store[] = [];
+
+  afterEach(async () => {
+    for (const store of stores.splice(0)) {
+      await store.close();
+    }
+  });
+
+  /** A store on the test's database, closed after the test. */
+  async function storeOf(clock: SteppedClock): Promise<Store> {
+    const store = await createStore({ pglite: world.db, secret: TEST_SECRET, clock });
+    stores.push(store);
+    return store;
+  }
+
+  /**
+   * `worker --once --no-http` as main.ts wires it: the polling engine given the store's cursors,
+   * so its connector keeps the source's lease there, and the scripted fake provider.
+   */
+  async function once(provider: FakeProvider, stop?: AbortSignal) {
+    const clock = new SteppedClock(START);
+    const store = await storeOf(clock);
+    const cursors: OpenCursors = () =>
+      Promise.resolve({
+        cursors: store.cursors,
+        leases: store.pollingLeases,
+        close: () => Promise.resolve(),
+      });
+    return runInProcess(
+      ["worker", "--once", "--no-http"],
+      {
+        projectDir: PROJECT_DIR,
+        env: { DATABASE_URL: STORE_URL, FACETDB_SECRET: TEST_SECRET, TYPESAFE_API_KEY: "ts-key" },
+        osUser: () => "alex",
+        loadConfig: () => Promise.resolve(polling()),
+        engines: pollingEngines(world.connect, cursors),
+        connect: world.connect,
+        store: () => Promise.resolve({ ...store, close: () => Promise.resolve() }),
+        provider: () => provider,
+        clock,
+        random: () => 0.5,
+        ...(stop === undefined ? {} : { stopSignal: () => stop }),
+      },
+      COMMANDS,
+    );
+  }
+
+  async function statuses(): Promise<Record<string, string | null>> {
+    const rows = await world.client.query(
+      "select id, facetdb_status from public.listings order by id",
+    );
+    return Object.fromEntries(
+      rows.map((row) => [String(row["id"]), row["facetdb_status"] as string | null]),
+    );
+  }
+
+  it("polls the table once under the source's lease, answers every record it found, and lets go of the lease", async () => {
+    expect((await run(["migrate", "--yes", "--admin-url", ADMIN_URL])).code).toBe(0);
+    await world.client.query(
+      "insert into public.listings (id, title) values ('r1', 'A red car'), ('r2', 'A blue bike')",
+    );
+    const provider = createFakeProvider({ defaults: { noul: 0.02 } });
+
+    const result = await once(provider);
+
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("listings: answered r1, r2\n");
+    expect(result.stdout).toContain("listings: answered 2, already answered 0, failed 0\n");
+    expect(provider.requests.map((request) => request.state["title"])).toEqual([
+      "A red car",
+      "A blue bike",
+    ]);
+    expect(await statuses()).toEqual({ r1: "done", r2: "done" });
+    // The lease went with the connector's close: a running worker takes the source at its next ask.
+    const leases = await world.client.query("select run from facetdb.cursors where run = $1", [
+      LEASE_RUN,
+    ]);
+    expect(leases).toEqual([]);
+
+    // Run again: the poll finds nothing changed, and nothing is asked.
+    const again = await once(provider);
+    expect(again.code, again.stdout + again.stderr).toBe(0);
+    expect(again.stdout).toContain("listings: answered 0, already answered 0, failed 0\n");
+    expect(provider.callCount).toBe(2);
+  });
+
+  it("asks a record whose model call failed again in the next pass, as a trigger source does, and ends at the first pass that settles nothing", async () => {
+    expect((await run(["migrate", "--yes", "--admin-url", ADMIN_URL])).code).toBe(0);
+    for (let n = 0; n < 45; n += 1) {
+      const id = String(n).padStart(2, "0");
+      await world.client.query("insert into public.listings (id, title) values ($1, $2)", [
+        `r${id}`,
+        `ad ${id}`,
+      ]);
+    }
+    const { provider, asked } = failingFor("ad 05");
+
+    const result = await once(provider);
+
+    // worker.test.ts runs the same 45 records on a trigger source: the same counts there. Passes of
+    // 20: the first call's answer (ad 00's) does not parse, ad 05's never does; each goes back to the
+    // queue and is asked in the next pass. ad 00 is answered there; ad 05 fails in each of the four
+    // passes, the last asking it alone and settling nothing, which ends the run.
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(asked).toHaveLength(49);
+    expect(asked.filter((title) => title === "ad 05")).toHaveLength(4);
+    expect(asked.filter((title) => title === "ad 00")).toHaveLength(2);
+    expect(result.stdout).toContain("listings: answered 44, already answered 0, failed 5\n");
+    expect(result.stdout.match(/^listings: r05 failed at ask: /gm)).toHaveLength(4);
+  });
+
+  it("on Ctrl+C or SIGTERM, ends after the pass in hand and lets go of the lease at once", async () => {
+    expect((await run(["migrate", "--yes", "--admin-url", ADMIN_URL])).code).toBe(0);
+    for (let n = 0; n < 25; n += 1) {
+      const id = String(n).padStart(2, "0");
+      await world.client.query("insert into public.listings (id, title) values ($1, $2)", [
+        `r${id}`,
+        `ad ${id}`,
+      ]);
+    }
+    const stop = new AbortController();
+    // The stop comes while the first pass asks (20 records): that pass ends, and no other begins.
+    const scripted = createFakeProvider({ defaults: { noul: 0.02 } });
+    const provider: FakeProvider = {
+      get callCount() {
+        return scripted.callCount;
+      },
+      get requests() {
+        return scripted.requests;
+      },
+      ask: (request) => {
+        stop.abort();
+        return scripted.ask(request);
+      },
+    };
+
+    const result = await once(provider, stop.signal);
+
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("Stopped: every claim was settled.\n");
+    expect(result.stdout).toContain("listings: answered 20, already answered 0, failed 0\n");
+    expect(provider.callCount).toBe(20);
+    const settled = Object.values(await statuses());
+    expect(settled.filter((status) => status === "done")).toHaveLength(20);
+    // The five the stop left are pending, for the next worker: their claims were let go.
+    expect(settled.filter((status) => status === "pending")).toHaveLength(5);
+    const leases = await world.client.query("select run from facetdb.cursors where run = $1", [
+      LEASE_RUN,
+    ]);
+    expect(leases).toEqual([]);
+  });
+
+  it("asks nothing while another worker polls the table, says so once, and leaves that worker's lease", async () => {
+    expect((await run(["migrate", "--yes", "--admin-url", ADMIN_URL])).code).toBe(0);
+    await world.client.query("insert into public.listings (id, title) values ('r1', 'A red car')");
+    const running = await storeOf(new SteppedClock(START));
+    expect(await running.pollingLeases.take(LEASE_RUN, "worker-a/1", "worker-a", 90_000)).toEqual({
+      held: true,
+    });
+    const provider = createFakeProvider({ defaults: { noul: 0.02 } });
+
+    const result = await once(provider);
+
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(provider.callCount).toBe(0);
+    expect(
+      result.stdout.split("\n").filter((line) => line.includes("is polled by another worker")),
+    ).toEqual([
+      "warning: listings: public.listings is polled by another worker (worker-a); one worker polls a table at a time, so this run asked none of its records. The worker that holds the lease answers them.",
+    ]);
+    expect(result.stdout).toContain("listings: answered 0, already answered 0, failed 0\n");
+    // Nothing read, nothing marked: the record waits for the worker that holds the lease.
+    expect(await statuses()).toEqual({ r1: null });
+    const [lease] = await world.client.query("select cursor from facetdb.cursors where run = $1", [
+      LEASE_RUN,
+    ]);
+    expect(JSON.parse(String(lease?.["cursor"]))).toMatchObject({ worker: "worker-a" });
   });
 });
 

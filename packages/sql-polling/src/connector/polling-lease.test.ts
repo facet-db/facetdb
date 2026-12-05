@@ -765,6 +765,154 @@ describe("what a connector without the lease queues reaches the holder", () => {
   });
 });
 
+describe("worker --once polls once, under the lease", () => {
+  /** Core's passes over one connector until a pass claims nothing, as `worker --once` runs them. */
+  async function passesUntilEmpty(model: ReturnType<typeof asking>): Promise<number> {
+    const [loop] = model.loops;
+    let passes = 0;
+    for (;;) {
+      passes += 1;
+      const report = await loop?.runOnce();
+      if (report === undefined || report.claimed === 0) {
+        return passes;
+      }
+    }
+  }
+
+  it("takes the lease, reads the table whole once without a wait, and the passes ask every record it found once, a backfill's too; the close lets the lease go", async () => {
+    const { world, db, leases } = setup();
+    db.answered("c", "third");
+    const marks = memoryCursors();
+    // A terminal's `facetdb backfill` queued c, answered at its state: its hash in capitals.
+    const backfill = workerOf("worker-b", db, leases, world, { marks });
+    expect(await backfill.connector.enqueue(["c"])).toEqual(["c"]);
+    await backfill.connector.close();
+
+    const once = workerOf("worker-c", db, leases, world, { marks });
+    const model = asking([once]);
+    expect(await once.connector.poll?.()).toBe(true);
+    expect(once.polls()).toBe(1);
+    expect(once.clock.sleeps).toEqual([]);
+    expect(leases.rows.get(RUN)?.worker).toBe("worker-c");
+    expect(once.beats.running()).toBe(1);
+
+    expect(await passesUntilEmpty(model)).toBe(2);
+    expect([...model.asked()].sort()).toEqual(["first", "second", "third"]);
+    expect(once.polls()).toBe(1);
+    expect(db.rows.get("c")?.hash).toBe(stateHash(questionSet.read, { title: "third" }));
+
+    await once.connector.close();
+    expect(leases.rows.has(RUN)).toBe(false);
+    expect(once.beats.running()).toBe(0);
+    expect(once.lines).toEqual([]);
+  });
+
+  it("asks nothing while another worker holds the lease: false, nothing sent to the table, its own line once, and that worker's lease left", async () => {
+    const { world, db, leases } = setup();
+    const running = workerOf("worker-a", db, leases, world);
+    await running.step();
+    const once = workerOf("worker-c", db, leases, world);
+    const model = asking([once]);
+
+    expect(await once.connector.poll?.()).toBe(false);
+    expect(once.client.statements).toEqual([]);
+    expect(once.lines).toEqual([
+      `${LABEL} is polled by another worker (worker-a); one worker polls a table at a time, so this run asked none of its records. The worker that holds the lease answers them.`,
+    ]);
+    expect(once.clock.sleeps).toEqual([]);
+    expect(await passesUntilEmpty(model)).toBe(1);
+    expect(model.requests).toEqual([]);
+    expect(once.beats.running()).toBe(0);
+
+    await once.connector.close();
+    expect(leases.rows.get(RUN)?.worker).toBe("worker-a");
+    await running.stop();
+  });
+
+  it("puts a released record first in the queue, as a jobs table's next claim takes it again", async () => {
+    const { world, db, leases } = setup();
+    db.edit("c", "third");
+    const once = workerOf("worker-c", db, leases, world);
+    expect(await once.connector.poll?.()).toBe(true);
+    expect(await once.connector.claim(2)).toEqual(["a", "b"]);
+    await once.connector.release(["b"]);
+    expect(await once.connector.claim(2)).toEqual(["b", "c"]);
+    await once.connector.close();
+  });
+
+  it("says so when the take is refused and the store names no holder (it let go in between): this run asked nothing, run it again", async () => {
+    const { world, db, leases } = setup();
+    // The take found the lease another's; the read after it found no row.
+    const refused: MemoryLeases = {
+      ...leases,
+      take: () => Promise.resolve({ held: false, by: undefined }),
+    };
+    const once = workerOf("worker-c", db, refused, world);
+    expect(await once.connector.poll?.()).toBe(false);
+    expect(once.client.statements).toEqual([]);
+    expect(once.lines).toEqual([
+      `the polling lease on ${LABEL} was held by another worker a moment ago, and the store could not say which; one worker polls a table at a time, so this run asked none of its records. Run facetdb worker --once again.`,
+    ]);
+    expect(await once.connector.claim(20)).toEqual([]);
+    await once.connector.close();
+  });
+
+  it("@timing a running worker whose take finds no holder says nothing and takes the lease at its next ask, 15 seconds on", async () => {
+    const { world, db, leases } = setup();
+    let refuse = true;
+    const once: MemoryLeases = {
+      ...leases,
+      take: (...args) =>
+        refuse ? Promise.resolve({ held: false, by: undefined }) : leases.take(...args),
+    };
+    const running = workerOf("worker-a", db, once, world);
+    await running.step();
+    expect(running.polls()).toBe(0);
+    expect(running.lines).toEqual([]);
+    expect(running.clock.sleeps).toEqual([LEASE_WAIT_MS]);
+    refuse = false;
+    world.time += LEASE_WAIT_MS;
+    await running.step();
+    expect(running.polls()).toBe(1);
+    expect(running.lines).toEqual([]);
+    await running.stop();
+  });
+
+  it("@timing keeps the lease on its beat through a long run, and asks nothing once it is no longer certainly its own", async () => {
+    const { world, db, leases } = setup();
+    const once = workerOf("worker-c", db, leases, world);
+    expect(await once.connector.poll?.()).toBe(true);
+    for (let elapsed = 0; elapsed < 3 * LEASE_MS; elapsed += LEASE_RENEW_MS) {
+      world.time += LEASE_RENEW_MS;
+      await once.beats.beat();
+      expect(once.connector.holdsClaims?.()).toBe(true);
+    }
+    // The beat stops landing (the process paused): the run asks none of what it claimed.
+    expect(await once.connector.claim(20)).toEqual(["a", "b"]);
+    world.time += LEASE_MS - LEASE_MARGIN_MS;
+    expect(once.connector.holdsClaims?.()).toBe(false);
+    await once.connector.close();
+  });
+
+  it("a store that cannot be reached rejects the poll, and nothing of the table is read", async () => {
+    const { world, db, leases } = setup();
+    const once = workerOf("worker-c", db, leases, world);
+    leases.failNext("take", new Error("the store did not answer"));
+    await expect(once.connector.poll?.()).rejects.toThrow("the store did not answer");
+    expect(once.client.statements).toEqual([]);
+    await once.connector.close();
+  });
+
+  it("a closed connector polls nothing", async () => {
+    const { world, db, leases } = setup();
+    const once = workerOf("worker-c", db, leases, world);
+    await once.connector.close();
+    expect(await once.connector.poll?.()).toBe(false);
+    expect(once.client.statements).toEqual([]);
+    expect(leases.rows.has(RUN)).toBe(false);
+  });
+});
+
 describe("one connector, one holder: a reload inside one worker", () => {
   it("the reload's new connector takes the lease at its first ask after the old one's close, and says nothing", async () => {
     const { world, db, leases } = setup();

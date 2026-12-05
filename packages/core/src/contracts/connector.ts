@@ -140,4 +140,12 @@ export type Connector = {
    * then sends no model request for a claimed record and releases it.
    */
   holdsClaims?(): boolean;
+  /**
+   * One turn of `watch`, for a run that never starts it (`facetdb worker --once`): what waits is
+   * found and queued for `claim`, then it returns. Only a connector whose queue is what its watch
+   * finds has it (a polling source: no jobs table, its poll is its queue); every other connector's
+   * `claim` reads a queue that outlives the watch. False when another worker polls the source (its
+   * lease), and nothing was read: this worker then claims and asks nothing.
+   */
+  poll?(): Promise<boolean>;
 };

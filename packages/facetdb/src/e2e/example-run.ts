@@ -82,6 +82,12 @@ export type ExampleRunSetup = {
    * copied config's `database: env("<the example's>")` line to it.
    */
   readonly sourceVariable?: string;
+  /**
+   * Lines of the copied config written otherwise, each found there exactly once
+   * (`rewriteConfigLine`): the Oracle example's `table: "APP.LISTINGS",` names the schema the seed
+   * ran in.
+   */
+  readonly configLines?: readonly { readonly from: string; readonly to: string }[];
   /** More of the CLI's environment (an engine's auth token). */
   readonly env?: Readonly<Record<string, string>>;
   /** The Postgres install's role suffix, on a Postgres the run shares with other suites. */
@@ -90,8 +96,11 @@ export type ExampleRunSetup = {
   readonly provider?: ModelProvider;
   /** How many records the example's quick seed makes. */
   readonly records: number;
-  /** The record `explain` reads, as a user types its key: `1` when absent (an engine whose seed has no numeric key passes its own). */
-  readonly explainKey?: string;
+  /**
+   * The record `explain` reads, as a user types its key: `1` when absent (an engine whose seed has
+   * no numeric key passes its own, or reads one after the seed: CockroachDB's `unique_rowid()`).
+   */
+  readonly explainKey?: string | (() => Promise<string>);
   /** Runs the quick seed with the admin login through the engine's own driver. */
   readonly seed: (seed: { readonly file: string; readonly text: string }) => Promise<void>;
   /** The source's status column, counted by value, read through the engine's own driver. */
@@ -259,6 +268,11 @@ export async function runListingsExample(setup: ExampleRunSetup): Promise<Exampl
         record.fail("init", initArgv, error instanceof Error ? error.message : String(error)),
       );
     }
+    for (const { from, to } of setup.configLines ?? []) {
+      await rewriteConfigLine(projectDir, from, to).catch((error: unknown) =>
+        record.fail("init", initArgv, error instanceof Error ? error.message : String(error)),
+      );
+    }
     await after("init");
 
     // 2. the seed, through the engine's own driver
@@ -377,7 +391,8 @@ export async function runListingsExample(setup: ExampleRunSetup): Promise<Exampl
     await after("doctor again");
 
     // 8. explain one record
-    const explainKey = setup.explainKey ?? "1";
+    const explainKey =
+      typeof setup.explainKey === "function" ? await setup.explainKey() : (setup.explainKey ?? "1");
     const explainArgv = ["explain", "listings", explainKey, "--json"];
     const explain = await cli("explain", explainArgv);
     expect("explain", explainArgv, explain.code === 0, `it exited ${explain.code}, not 0`);
@@ -442,6 +457,29 @@ export async function rewriteSourceVariable(
     );
   }
   await writeFile(file, text.replace(line, `database: env(${JSON.stringify(to)}),`));
+}
+
+/**
+ * The copied config's one occurrence of `from` written as `to`: anything but exactly one is an
+ * error, the file left as it was, since the example changed under the engine's run.
+ */
+export async function rewriteConfigLine(
+  projectDir: string,
+  from: string,
+  to: string,
+): Promise<void> {
+  const file = join(projectDir, "facetdb.config.ts");
+  const text = await readFile(file, "utf8");
+  const found = text.split(from).length - 1;
+  if (found !== 1) {
+    throw new Error(
+      `the copied facetdb.config.ts holds ${from} ${found} times, not once, so it cannot be written as ${to}`,
+    );
+  }
+  await writeFile(
+    file,
+    text.replace(from, () => to),
+  );
 }
 
 /** A command's `--json` object, or undefined when stdout is not one JSON object. */

@@ -1,4 +1,5 @@
 import type { Clock } from "@facetdb/core";
+import { createFakeProvider, type FakeProvider } from "@facetdb/model";
 import {
   createPostgresEngine,
   postgresDialect,
@@ -6,7 +7,7 @@ import {
   type SqlConnect,
   type SqlQuery,
 } from "@facetdb/postgres";
-import { pollingEngine } from "@facetdb/sql-polling";
+import { type OpenCursors, pollingEngine } from "@facetdb/sql-polling";
 import type { ProjectConfig } from "../config/index.ts";
 import { lazyEngine } from "./engines.ts";
 import type { EngineEntry } from "./program.ts";
@@ -68,6 +69,10 @@ export class SteppedClock implements Clock {
     this.#time = start;
   }
   now(): number {
+    return this.#time;
+  }
+  /** Moves only with `advance`, as the wall clock does here: a polling lease reads both. */
+  monotonic(): number {
     return this.#time;
   }
   /** An abort takes the sleeper off the clock and wakes it, as the real clock clears its timer. */
@@ -137,13 +142,17 @@ export function postgresEngines(connect: SqlConnect): readonly EngineEntry[] {
 /**
  * The same engines with the polling one beside them, over the Postgres dialect and the test's
  * driver, as main.ts registers it for `connector: "polling"`; its warnings go where the command's
- * `open` says.
+ * `open` says. Given the store's `cursors`, as main.ts gives them, its connectors keep the queued
+ * mark and take the source's lease; none by default.
  */
-export function pollingEngines(connect: SqlConnect): readonly EngineEntry[] {
+export function pollingEngines(
+  connect: SqlConnect,
+  cursors: OpenCursors | undefined = undefined,
+): readonly EngineEntry[] {
   return [
     ...postgresEngines(connect),
     lazyEngine("polling", () =>
-      Promise.resolve(pollingEngine(postgresDialect, connect, { cursors: undefined })),
+      Promise.resolve(pollingEngine(postgresDialect, connect, { cursors })),
     ),
   ];
 }
@@ -210,4 +219,41 @@ export function storeAtVersions(
     pipeline: refused,
     close: () => Promise.resolve(),
   });
+}
+
+/**
+ * The scripted fake provider for a `worker --once` run where model calls fail: the first call's
+ * answer does not parse, and every call for the record titled `title` fails the same way (a second
+ * scripted fake, failing each of its calls). `asked` lists every call's title, in order. The same
+ * script on a trigger source and on a polling source asks the same calls.
+ */
+export function failingFor(title: string): {
+  readonly provider: FakeProvider;
+  readonly asked: readonly string[];
+} {
+  const scripted = createFakeProvider({
+    defaults: { noul: 0.01 },
+    failures: { 0: { kind: "malformed" } },
+  });
+  const broken = createFakeProvider({
+    failures: Object.fromEntries(
+      Array.from({ length: 100 }, (_, index) => [index, { kind: "malformed" as const }]),
+    ),
+  });
+  const asked: string[] = [];
+  return {
+    asked,
+    provider: {
+      get callCount() {
+        return asked.length;
+      },
+      get requests() {
+        return [...scripted.requests, ...broken.requests];
+      },
+      ask: (request) => {
+        asked.push(String(request.state["title"]));
+        return (request.state["title"] === title ? broken : scripted).ask(request);
+      },
+    },
+  };
 }

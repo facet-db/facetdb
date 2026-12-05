@@ -26,6 +26,7 @@ export * from "./dialect/index.ts";
 // from Postgres.
 export {
   cockroachDialect,
+  cockroachDialectWithLogin,
   connectCockroach,
   isCockroachVersion,
   type PostgresWireOptions,

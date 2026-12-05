@@ -137,9 +137,11 @@ export type LeaseKeeper = {
   /**
    * For a poll or a claim: whether this connector holds the lease, renewing it when its last
    * renewal is `LEASE_RENEW_MS` old, or asking for it when it is not held and the last ask is
-   * `LEASE_WAIT_MS` old. A store that cannot be reached rejects.
+   * `LEASE_WAIT_MS` old. A store that cannot be reached rejects. With `once` (`worker --once`'s one
+   * poll), it asks the store at once, and a lease it cannot take is said in the words of a run that
+   * ends, never in a running waiter's.
    */
-  hold(): Promise<boolean>;
+  hold(options?: { readonly once?: boolean }): Promise<boolean>;
   /**
    * Whether the lease is certainly this connector's now, by both of its clocks, with no trip to the
    * store: false from `LEASE_MARGIN_MS` before the store could end it unrenewed.
@@ -192,7 +194,7 @@ export function createLeaseKeeper(
   const holds = (): boolean =>
     !closed && holding && renewed !== undefined && since(renewed) < LEASE_MS - LEASE_MARGIN_MS;
 
-  async function takeOnce(): Promise<boolean> {
+  async function takeOnce(once: boolean): Promise<boolean> {
     // Read before the take: whether the lease is still certainly this connector's at its send.
     const certain = holds();
     const sent = instant();
@@ -218,8 +220,20 @@ export function createLeaseKeeper(
     holding = false;
     stopBeat?.();
     stopBeat = undefined;
+    if (once) {
+      // `worker --once` asks once and ends, so it says so in words of its own, even when the store
+      // no longer names the holder (it let go between the take and the read).
+      told = true;
+      warn(
+        result.by === undefined
+          ? `the polling lease on ${label} was held by another worker a moment ago, and the store could not say which; one worker polls a table at a time, so this run asked none of its records. Run facetdb worker --once again.`
+          : `${label} is polled by another worker (${result.by.worker}); one worker polls a table at a time, so this run asked none of its records. The worker that holds the lease answers them.`,
+      );
+      return false;
+    }
     // Its own worker's other connector (a reload's, about to close) says nothing: the source is
-    // polled by this worker meanwhile.
+    // polled by this worker meanwhile. A read that finds no holder says nothing either: it let go
+    // between the take and the read, and the next ask, `LEASE_WAIT_MS` on, takes the lease.
     if (result.by !== undefined && result.by.worker !== worker && !told) {
       told = true;
       warn(
@@ -232,9 +246,9 @@ export function createLeaseKeeper(
   }
 
   /** One take at a time: a poll, a claim and the beat that meet share it. */
-  function attempt(): Promise<boolean> {
+  function attempt(once = false): Promise<boolean> {
     if (inFlight === undefined) {
-      const pending = takeOnce().finally(() => {
+      const pending = takeOnce(once).finally(() => {
         inFlight = undefined;
       });
       inFlight = pending;
@@ -261,9 +275,12 @@ export function createLeaseKeeper(
   }
 
   return {
-    async hold() {
+    async hold(options) {
       if (closed) {
         return false;
+      }
+      if (options?.once === true) {
+        return attempt(true);
       }
       if (holds() && renewed !== undefined && since(renewed) < LEASE_RENEW_MS) {
         return true;
