@@ -534,18 +534,7 @@ alter table "facetdb"."listings_answers"
   add column if not exists "facetdb_updated_at" timestamptz,
   add column if not exists "facetdb_reviewed" boolean not null default false;
 
-do $fdb$
-begin
-  if not exists (select 1 from pg_catalog.pg_constraint
-                  where conname = 'listings_answers_key_fkey'
-                    and conrelid = format('%I.%I', 'facetdb', current_setting('facetdb.install_side_table'))::regclass) then
-    execute format('alter table %I.%I add constraint %I foreign key (%I) references %I.%I (%I) on delete cascade',
-                   'facetdb', current_setting('facetdb.install_side_table'), 'listings_answers_key_fkey',
-                   'id', current_setting('facetdb.install_schema'), current_setting('facetdb.install_table'), 'id');
-  end if;
-end $fdb$;
-
-comment on table "facetdb"."listings_answers" is 'facetdb';
+comment on table "facetdb"."listings_answers" is 'facetdb side table of "public"."listings"';
 
 do $$
 begin

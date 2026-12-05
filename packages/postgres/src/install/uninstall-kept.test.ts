@@ -70,33 +70,32 @@ describe("uninstall keeps what is still in use", () => {
     expect(await present("facetdb.jobs")).toBe(false);
   });
 
-  it("reports a marked side table with no foreign key as left in place", async () => {
+  it("reports a side table whose mark names another table as left in place", async () => {
     await freshWorld();
     await install({ table: "listings", storage: "side-table" });
-    const fk = await q(
-      `select conname from pg_constraint where conrelid = 'facetdb.listings_answers'::regclass and contype = 'f'`,
-    );
-    expect(fk).toHaveLength(1);
-    await q(`alter table facetdb.listings_answers drop constraint "${String(fk[0]?.["conname"])}"`);
+    // The mark names a table that is not installed (an install lost by hand).
+    await q(`comment on table facetdb.listings_answers is 'facetdb side table of "b"."listings"'`);
     const { result } = await runUninstall();
     expect(result).toMatchObject({ ok: true, applied: true });
     expect(result.ok && result.notes.join("\n")).toContain(
-      `left in place: "facetdb"."listings_answers" is FacetDB's side table but has no foreign key to public.listings`,
+      `left in place: "facetdb"."listings_answers" is FacetDB's side table, but its mark names another table (b.listings). Drop it yourself when sure: drop table "facetdb"."listings_answers";`,
     );
     expect(result.ok && result.plan.leftInPlace).toEqual(["facetdb.listings_answers"]);
+    expect(result.ok && result.sql).not.toContain("listings_answers");
     expect(await present("facetdb.listings_answers")).toBe(true);
     expect(await present("public.listings_with_answers")).toBe(false);
   });
 
-  it("reports nothing for a side table that still has its foreign key (it is dropped)", async () => {
+  it("reports nothing for a side table whose mark names this table (it is dropped)", async () => {
     await freshWorld();
     await install({ table: "listings", storage: "side-table" });
     const { result } = await runUninstall();
     expect(result).toMatchObject({ ok: true, applied: true, notes: [] });
+    expect(result.ok && result.sql).toContain(`drop table "facetdb"."listings_answers"`);
     expect(await present("facetdb.listings_answers")).toBe(false);
   });
 
-  it("names no orphan side table while a same-named table of another schema is installed", async () => {
+  it("names no orphan side table while the same-named table its mark names is installed", async () => {
     await freshWorld();
     await q(`create schema b`);
     await q(`create table b.listings (id serial primary key, title text)`);
@@ -105,14 +104,11 @@ describe("uninstall keeps what is still in use", () => {
       name: "Bee",
     });
     await install();
-    // b's side table lost its foreign key by hand: it is FacetDB's, unmarked as anyone's.
-    const fk = await q(
-      `select conname from pg_constraint where conrelid = 'facetdb.listings_answers'::regclass and contype = 'f'`,
-    );
-    await q(`alter table facetdb.listings_answers drop constraint "${String(fk[0]?.["conname"])}"`);
+    // public.listings (inline) shares the side table's name; its mark names b.listings.
     const { result } = await runUninstall();
     expect(result).toMatchObject({ ok: true, applied: true });
     expect(result.ok && result.notes.join("\n")).not.toContain("listings_answers");
+    expect(result.ok && result.sql).not.toContain("listings_answers");
     expect(await present("facetdb.listings_answers")).toBe(true);
   });
 });

@@ -1,5 +1,6 @@
 import { REVIEWED_COLUMN, STATUS_COLUMN } from "@facetdb/core";
 import { quoteIdent, quoteLiteral, quoteTable } from "../sql/index.ts";
+import { SIDE_MARK, sideTableMark } from "./side-mark.ts";
 
 /**
  * The dollar-quote tag of the `do` blocks that must carry a literal from the config: a name can hold
@@ -89,9 +90,6 @@ export function sideViewRelation(source: SideTableSource): string {
   return quoteTable({ schema: source.schema, name: sideViewName(source.table) });
 }
 
-/** The mark on the side table and the view, so a later install adopts them and uninstall finds them. */
-export const SIDE_MARK = "facetdb";
-
 /**
  * Transaction-local settings that carry the view's schema and name into the `do` blocks that save
  * and restore its grants (a `$$` body cannot quote a name; the generator sets them with
@@ -131,26 +129,25 @@ begin
 end $$`;
 }
 
-/** The side table's foreign key to the source, named so a re-run finds it. */
-export function sideKeyConstraint(table: string): string {
-  return checkedName(`${table}_answers_key_fkey`);
-}
-
 /**
  * The side table and its view. The table carries the key and exactly the columns inline mode adds
  * to the source table (`columns`, same definitions, same order); `add column if not exists` keeps a
- * later install, with more questions, idempotent. The key references the source `on delete
- * cascade`: a deleted record takes its answers, status and review flag with it, so a record
- * re-inserted under the same key starts fresh, as it would in inline mode.
- * The view reads `source.*` plus the answer columns; a record without a side row (never answered,
- * or inserted without the trigger) reads as pending and unreviewed, the defaults inline mode gives.
- * It runs with the caller's rights (`security_invoker`, Postgres 15), so the source's row-level
- * security applies to whoever reads it; a Supabase REST role sees through it exactly what it sees in
- * the table. It is dropped and created, not replaced: `t.*` is expanded at creation, and `create or
- * replace` would refuse the next run after the application added a column. Both relations carry
- * the mark; `migrate` refuses to touch a relation of these names that does not.
- * `whileViewDropped` runs between the drop and the create: `migrate --prune` drops the side
- * table's columns of removed questions there, since the view reads them by name.
+ * later install, with more questions, idempotent. No constraint on it references the source (an
+ * earlier version's foreign key is gone), so the customer's TRUNCATE succeeds while it stands. Two
+ * FacetDB objects still hold the customer's table: the view is `select t.*`, so while it stands a
+ * change of type or a drop of ANY column of the table is refused, and so is a plain drop of the
+ * table; the side table's read policy reads the key and the table, so it holds the key's type and a
+ * plain drop too. Its mark and that policy tie it to its source (side-mark.ts: the source's schema
+ * and table in its comment, the table's oid in the policy's dependency). The view reads `source.*`
+ * plus the answer columns; a record without a side row (never answered, or inserted without the
+ * trigger) reads as pending and unreviewed, the defaults inline mode gives. It runs with the
+ * caller's rights (`security_invoker`, Postgres 15), so the source's row-level security applies to
+ * whoever reads it; a Supabase REST role sees through it exactly what it sees in the table. It is
+ * dropped and created, not replaced: `t.*` is expanded at creation, and `create or replace` would
+ * refuse the next run after the application added a column. Both relations carry a mark (the view
+ * the bare one); `migrate` refuses to touch a relation of these names that does not.
+ * `whileViewDropped` runs between the drop and the create: `migrate --prune` drops the side table's
+ * columns of removed questions there, since the view reads them by name.
  */
 export function sideTableStatements(
   source: SideTableSource,
@@ -182,21 +179,8 @@ export function sideTableStatements(
     `alter table ${side}\n${columns
       .map(([name, definition]) => `  add column if not exists ${quoteIdent(name)} ${definition}`)
       .join(",\n")}`,
-    // Added once: re-adding it on every run would re-validate every side row under a lock on the
-    // customer's table. The constraint's name is FacetDB's, so its presence is the whole check.
-    // The body is dollar-quoted with FacetDB's own tag, so the two literals from the config (the
-    // key column, the constraint name) cannot end it; `migrate` refuses a name that holds the tag.
-    `do ${BODY_TAG}
-begin
-  if not exists (select 1 from pg_catalog.pg_constraint
-                  where conname = ${quoteLiteral(sideKeyConstraint(source.table))}
-                    and conrelid = format('%I.%I', '${SIDE_TABLE_SCHEMA}', current_setting('${SIDE_TABLE_SETTING}'))::regclass) then
-    execute format('alter table %I.%I add constraint %I foreign key (%I) references %I.%I (%I) on delete cascade',
-                   '${SIDE_TABLE_SCHEMA}', current_setting('${SIDE_TABLE_SETTING}'), ${quoteLiteral(sideKeyConstraint(source.table))},
-                   ${quoteLiteral(source.key)}, current_setting('${SOURCE_SCHEMA_SETTING}'), current_setting('${SOURCE_TABLE_SETTING}'), ${quoteLiteral(source.key)});
-  end if;
-end ${BODY_TAG}`,
-    `comment on table ${side} is '${SIDE_MARK}'`,
+    // The names reach the mark as a quoted literal (outside any `do` body, so `quoteLiteral` is enough).
+    `comment on table ${side} is ${quoteLiteral(sideTableMark({ schema: source.schema ?? "public", table: source.table }))}`,
     // The customer's grants on the view (an app reader, a REST role) outlive the drop: saved from
     // the catalog into a temp table that lives for the transaction, re-applied after the create.
     // The owner's own rights are implicit and skipped. Names come from the settings, not the text.

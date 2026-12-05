@@ -553,13 +553,10 @@ describe("what an uninstall keeps while it is in use", () => {
     );
   });
 
-  it("names a marked side table with no foreign key as left in place", async () => {
+  it("names a side table whose mark names another table as left in place", async () => {
     await freshWorld();
     await install({ table: "listings", storage: "side-table" });
-    const fk = await q(
-      `select conname from pg_constraint where conrelid = 'facetdb.listings_answers'::regclass and contype = 'f'`,
-    );
-    await q(`alter table facetdb.listings_answers drop constraint "${String(fk[0]?.["conname"])}"`);
+    await q(`comment on table facetdb.listings_answers is 'facetdb side table of "b"."listings"'`);
     const { old, plan } = await plans();
     expect(old.leftInPlace).toEqual(["facetdb.listings_answers"]);
     expect(plan.keeps).toEqual(
@@ -573,7 +570,8 @@ describe("what an uninstall keeps while it is in use", () => {
       ]),
     );
     expect(plan.notes.join("\n")).toContain(
-      `left in place: "facetdb"."listings_answers" is FacetDB's side table but has no foreign key to public.listings`,
+      `left in place: "facetdb"."listings_answers" is FacetDB's side table, but its mark names another table (b.listings)`,
     );
+    expect(plan.removes.some((object) => object.kind === "side-table")).toBe(false);
   });
 });

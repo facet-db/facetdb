@@ -1,10 +1,12 @@
 import { answerColumns, type QuestionSet } from "@facetdb/core";
 import {
   CREATION_COLUMN,
+  SIDE_TABLE_SCHEMA,
   SIDE_TABLE_SETTING,
   sideTableName,
   sideTableRelation,
   sideTableStatements,
+  sideTieGuardSql,
   sideViewName,
   VIEW_NAME_SETTING,
   VIEW_SCHEMA_SETTING,
@@ -301,6 +303,15 @@ export function pruneSql(
       [SCHEMA_SETTING, source.schema ?? "public"],
       [TABLE_SETTING, source.table],
     ]),
+    // The columns go only while the side table is still this table's as the plan read it.
+    plain(
+      "columns",
+      sideTieGuardSql(
+        SIDE_TABLE_SCHEMA,
+        `current_setting('${SCHEMA_SETTING}')`,
+        `current_setting('${TABLE_SETTING}')`,
+      ),
+    ),
     ...sideTableStatements(source, remaining, {
       whileViewDropped: removed.map(
         (name) => `alter table ${side} drop column ${quoteIdent(name)}`,

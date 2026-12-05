@@ -370,7 +370,11 @@ describe("side-table install", () => {
     expect(sideOnly).toContain(
       'create view "public"."listings_with_answers" with (security_invoker = true)',
     );
-    expect(sideOnly).toContain("on delete cascade");
+    // The side table holds no foreign key; its mark names the source.
+    expect(sideOnly).not.toMatch(/foreign key|references|cascade/i);
+    expect(sideOnly).toContain(
+      `comment on table "facetdb"."listings_answers" is 'facetdb side table of "public"."listings"'`,
+    );
     expect(sideOnly).not.toContain("comment on column");
   });
 
@@ -600,7 +604,7 @@ describe("side-table install", () => {
     const table = await w.client.query(
       `select obj_description('facetdb.listings_answers'::regclass, 'pg_class') as mark`,
     );
-    expect(table).toEqual([{ mark: "facetdb" }]);
+    expect(table).toEqual([{ mark: 'facetdb side table of "public"."listings"' }]);
   });
 
   it("refuses to replace a relation of the view's name that is not FacetDB's", async () => {
@@ -620,7 +624,7 @@ describe("side-table install", () => {
     expect(String(kept[0]?.["def"])).not.toContain("listings_answers");
   });
 
-  it("a deleted record takes its side row with it, so a re-insert starts fresh", async () => {
+  it("a deleted record's side row stays and the view shows no record for it", async () => {
     const w = await world();
     await seed(w, 2);
     await migrateOn(w);
@@ -628,14 +632,12 @@ describe("side-table install", () => {
       `insert into facetdb.listings_answers (id, is_scam, is_scam_probability, facetdb_status, facetdb_reviewed)
        values (1, true, 0.9, 'done', true)`,
     );
+    // No foreign key: the delete succeeds and leaves the side row behind.
     await w.client.query(`delete from public.listings where id = 1`);
-    expect(await w.client.query(`select id from facetdb.listings_answers`)).toEqual([]);
-    await w.client.query(`insert into public.listings (id, title) values (1, 'again')`);
-    expect(
-      await w.client.query(
-        `select is_scam, facetdb_status, facetdb_reviewed from public.listings_with_answers where id = 1`,
-      ),
-    ).toEqual([{ is_scam: null, facetdb_status: "pending", facetdb_reviewed: false }]);
+    expect(await w.client.query(`select id from facetdb.listings_answers`)).toEqual([{ id: 1 }]);
+    expect(await w.client.query(`select id from public.listings_with_answers order by id`)).toEqual(
+      [{ id: 2 }],
+    );
   });
 
   it("keeps the customer's grants on the view across a re-run", async () => {
@@ -654,7 +656,7 @@ describe("side-table install", () => {
     ).toEqual([{ reader: true, everyone: true }]);
   });
 
-  it("gives the source table's readers the side table too, and adds the foreign key once", async () => {
+  it("gives the source table's readers the side table too, and adds no constraint on any run", async () => {
     const w = await world();
     await seed(w, 1);
     await w.client.query(`create role app_role`);
@@ -676,15 +678,13 @@ describe("side-table install", () => {
     } finally {
       await w.client.query(`reset role`);
     }
-    const oid = await w.client.query(
-      `select oid from pg_constraint where conname = 'listings_answers_key_fkey'`,
-    );
+    // Its primary key is the side table's only constraint besides not-null, after either run.
+    const constraints = `select contype::text as type from pg_constraint
+      where (conrelid = 'facetdb.listings_answers'::regclass or confrelid = 'public.listings'::regclass)
+        and contype <> 'n'`;
+    expect(await w.client.query(constraints)).toEqual([{ type: "p" }]);
     await migrateOn(w, { reuseWorker: true });
-    expect(
-      await w.client.query(
-        `select oid from pg_constraint where conname = 'listings_answers_key_fkey'`,
-      ),
-    ).toEqual(oid);
+    expect(await w.client.query(constraints)).toEqual([{ type: "p" }]);
   });
 
   it("refuses, rather than throws, a table name too long for the side table's, and a dependent view", async () => {

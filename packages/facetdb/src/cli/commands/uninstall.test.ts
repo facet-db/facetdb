@@ -1124,17 +1124,15 @@ describe("what is left in place on purpose", () => {
         COMMANDS,
       );
     expect((await runSide(["migrate", "--yes", "--admin-url", ADMIN_URL])).code).toBe(0);
-    const fk = await q(
-      `select conname from pg_constraint where conrelid = 'facetdb.gadgets_answers'::regclass and contype = 'f'`,
-    );
-    await q(`alter table facetdb.gadgets_answers drop constraint "${String(fk[0]?.["conname"])}"`);
+    // Its mark names a table that is not installed (an install lost by hand).
+    await q(`comment on table facetdb.gadgets_answers is 'facetdb side table of "b"."gadgets"'`);
     const result = await runSide(
       ["uninstall", "--source", "gadgets", "--admin-url", ADMIN_URL],
       [PROJECT],
     );
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain(
-      `note: left in place: "facetdb"."gadgets_answers" is FacetDB's side table but has no foreign key to public.gadgets`,
+      `note: left in place: "facetdb"."gadgets_answers" is FacetDB's side table, but its mark names another table (b.gadgets)`,
     );
     expect(result.stdout).toContain("facetdb.gadgets_answers, left in place (see the note above)");
     expect(result.stdout).not.toContain("Removed FacetDB from public.gadgets.");

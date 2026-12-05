@@ -4,12 +4,19 @@ import {
   PROJECT_MARK_PREFIX,
   type QuestionSet,
   STATE_HASH_COLUMN,
+  STATUS_COLUMN,
 } from "@facetdb/core";
 import {
   BODY_TAG,
+  readSideTable,
   SIDE_MARK,
   SIDE_TABLE_SCHEMA,
+  sideMarkFix,
+  sideMarkNames,
+  sideMarkProblem,
+  sideTableMark,
   sideTableName,
+  sideTieProblem,
   sideViewName,
 } from "../scan/index.ts";
 import { connectPostgres, type SqlConnect, type SqlQuery, type SqlRow } from "../sql/index.ts";
@@ -124,6 +131,16 @@ type Inspection = {
   readonly sideColumns: readonly string[];
   /** `data_type` of each side-table column, to notice a question whose type changed there too. */
   readonly sideTypes: ReadonlyMap<string, string>;
+  /**
+   * The comment of the relation at the side table's name (`facetdb.<table>_answers`): whose side
+   * table it is (`sideTableMark`), the bare mark of one from an earlier version, or null for a
+   * relation with none; undefined when there is none.
+   */
+  readonly sideMark: string | null | undefined;
+  /** The other tables the side table's read policy reads by oid: their answers, not this table's. */
+  readonly sideReadsElsewhere: readonly string[];
+  /** Whether the table another side mark names is still there. */
+  readonly sideNamedExists: boolean;
   /** `server_version_num`: side-table mode needs 150000 (views with `security_invoker`). */
   readonly serverVersion: number;
   /**
@@ -269,15 +286,28 @@ async function inspect(
     sideRows.map((row) => [String(row["name"]), String(row["type"])] as const),
   );
   const serverVersion = Number((await query(SERVER_VERSION_QUERY))[0]?.["v"] ?? 0);
-  const viewRows = await query(RELATION_MARK_QUERY, [schema, `${source.table}_with_answers`]);
-  const viewMark =
-    viewRows.length === 0
+  const markOf = (rows: readonly SqlRow[]) =>
+    rows.length === 0 ? undefined : rows[0]?.["mark"] == null ? null : String(rows[0]["mark"]);
+  const viewMark = markOf(
+    await query(RELATION_MARK_QUERY, [schema, `${source.table}_with_answers`]),
+  );
+  const sideMark = markOf(
+    await query(RELATION_MARK_QUERY, [SIDE_TABLE_SCHEMA, `${source.table}_answers`]),
+  );
+  const sideFacts =
+    sideMark === undefined
       ? undefined
-      : viewRows[0]?.["mark"] == null
-        ? null
-        : String(viewRows[0]["mark"]);
+      : await readSideTable(
+          query,
+          SIDE_TABLE_SCHEMA,
+          { schema, table: source.table },
+          STATUS_COLUMN,
+        );
+  const named = sideMarkNames(sideMark);
+  const sideNamedExists =
+    named !== undefined && (await query(EXISTS_QUERY, [named.schema, named.table])).length > 0;
   const viewDependents =
-    viewRows.length === 0
+    viewMark === undefined
       ? 0
       : Number(
           (await query(DEPENDENTS_QUERY, [schema, `${source.table}_with_answers`]))[0]?.["n"] ?? 0,
@@ -323,6 +353,9 @@ async function inspect(
     keyType,
     sideColumns,
     sideTypes,
+    sideMark,
+    sideReadsElsewhere: sideFacts?.readsElsewhere ?? [],
+    sideNamedExists,
     serverVersion,
     viewMark,
     viewDependents,
@@ -463,11 +496,38 @@ function refusal(plan: MigratePlan, inspection: Inspection): string | null {
   if (sideMode && inspection.marked.length > 0) {
     return `${table} carries FacetDB columns from an inline install (${inspection.marked.join(", ")}); side-table mode would put the same names in the view twice. Uninstall the inline install first, or keep storage "inline".`;
   }
-  if (!sideMode && inspection.sideColumns.length > 0 && inspection.owner !== null) {
-    return `${table} is installed in side-table mode (facetdb.${source.table}_answers); installing inline would keep two copies of the answers. Uninstall first, or keep storage "side-table".`;
+  // Whose side table `facetdb.<table>_answers` is, its mark says: this table's only when the mark
+  // names it whole. One from an earlier version (the bare mark) holds a foreign key to its table,
+  // which adopting it would keep: refused, in side-table mode and when this table has no inline
+  // install of its own to tell it apart.
+  const side = `${SIDE_TABLE_SCHEMA}.${source.table}_answers`;
+  const marked = { schema: source.schema ?? "public", table: source.table };
+  const own = sideTableMark(marked);
+  if (
+    inspection.sideMark === SIDE_MARK &&
+    (sideMode || (inspection.owner !== null && inspection.marked.length === 0))
+  ) {
+    return `${table}: ${sideMarkProblem(SIDE_MARK, marked, side)}. ${sideMarkFix(SIDE_MARK, false)}`;
   }
-  if (sideMode && inspection.sideColumns.length > 0 && inspection.owner === null) {
-    return `facetdb.${source.table}_answers already exists and no install of FacetDB on ${table} made it; rename it or point this source at another table.`;
+  // This table's mark, but its read policy reads another table by oid (this one renamed away and
+  // its name taken since): those are that table's answers, never adopted here. With the policy
+  // reading this table, or gone (a rebuild dropped it with the table), the install below creates
+  // it again only when absent, so no adopted side table keeps a policy reading another table.
+  if (inspection.sideMark === own && inspection.sideReadsElsewhere.length > 0) {
+    return sideTieProblem(inspection.sideReadsElsewhere, marked, side);
+  }
+  if (!sideMode && inspection.sideMark === own && inspection.owner !== null) {
+    return `${table} is installed in side-table mode (${side}); installing inline would keep two copies of the answers. Uninstall first, or keep storage "side-table".`;
+  }
+  if (
+    sideMode &&
+    inspection.sideMark !== undefined &&
+    (inspection.sideMark !== own || inspection.owner === null)
+  ) {
+    const named = sideMarkNames(inspection.sideMark);
+    return named === undefined || inspection.sideMark === own
+      ? `${side} already exists and no install of FacetDB on ${table} made it; rename it or point this source at another table.`
+      : `${table}: ${sideMarkProblem(inspection.sideMark, marked, side)}. ${sideMarkFix(inspection.sideMark, inspection.sideNamedExists)}`;
   }
   if (inspection.owner !== null && inspection.owner !== project.id) {
     return anotherProject(table, inspection.owner);

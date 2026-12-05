@@ -1,5 +1,16 @@
-import { OWNED_MARK, PROJECT_MARK_PREFIX, STATE_HASH_COLUMN } from "@facetdb/core";
-import { SIDE_MARK, SIDE_TABLE_SCHEMA, sideViewName } from "../scan/index.ts";
+import { OWNED_MARK, PROJECT_MARK_PREFIX, STATE_HASH_COLUMN, STATUS_COLUMN } from "@facetdb/core";
+import {
+  readSideTable,
+  SIDE_MARK,
+  SIDE_MARK_REGEX,
+  SIDE_TABLE_SCHEMA,
+  sideMarkNames,
+  sideMarkProblem,
+  sideMarkSql,
+  sideReadsSql,
+  sideTieGuardSql,
+  sideViewName,
+} from "../scan/index.ts";
 import {
   connectPostgres,
   JOBS_TABLE,
@@ -472,9 +483,12 @@ end $$`,
           ),
         ]
       : []),
+    // The side table goes only while it is still this table's as the plan read it: its mark, and
+    // its read policy reading this very table by oid; a rename since stops the script.
     ...(source.sideColumns === undefined
       ? []
       : [
+          plain("columns", sideTieGuardSql(SIDE_TABLE_SCHEMA, sourceSchema, sourceTable)),
           plain(
             "columns",
             `drop table ${quoteTable({ schema: SIDE_TABLE_SCHEMA, name: `${source.table}_answers` })}`,
@@ -768,9 +782,10 @@ end $$`,
 
 /**
  * FacetDB's marks on a table, in any install mode: a marked column (inline or polling), a trigger
- * calling a function of the `facetdb` schema, or a marked side table whose foreign key references
- * it. `relation` is an SQL expression for the table's `regclass` (a constant of this module, never
- * a user value); shared by the check before the confirmation and the re-check in the transaction.
+ * calling a function of the `facetdb` schema, or its side table, `facetdb.<table>_answers` whose
+ * mark names it and whose read policy reads it by oid. `relation` is an SQL expression for the
+ * table's `regclass` (a constant of this module, never a user value); shared by the check before
+ * the confirmation and the re-check in the transaction.
  */
 const installMarks = (relation: string) => `exists (
       select 1 from pg_catalog.pg_attribute a
@@ -781,9 +796,13 @@ const installMarks = (relation: string) => `exists (
        where t.tgrelid = ${relation} and not t.tgisinternal
          and p.pronamespace = to_regnamespace('facetdb'))
    or exists (
-      select 1 from pg_catalog.pg_constraint k
-       where k.confrelid = ${relation} and k.contype = 'f'
-         and obj_description(k.conrelid, 'pg_class') = ${quoteLiteral(SIDE_MARK)})`;
+      select 1 from pg_catalog.pg_class r
+        join pg_catalog.pg_namespace rn on rn.oid = r.relnamespace
+        join pg_catalog.pg_class s on s.relnamespace = to_regnamespace(${quoteLiteral(SIDE_TABLE_SCHEMA)})
+                                  and s.relname = (r.relname || '_answers')::name
+       where r.oid = ${relation} and s.relkind in ('r', 'p')
+         and obj_description(s.oid, 'pg_class') = ${sideMarkSql("rn.nspname", "r.relname")}
+         and exists (${sideReadsSql("s.oid")} and d.refobjid = r.oid))`;
 
 /**
  * The words of a log-only purge refused because another table of the source's project is
@@ -1680,16 +1699,15 @@ function pendingNote(
   }${actions} plugin action${actions === 1 ? "" : "s"} (${named}); ${stay}`;
 }
 
-const SIDE_TABLE_FACTS = `select obj_description(c.oid, 'pg_class') as mark,
-       exists (select 1 from pg_catalog.pg_constraint k where k.conrelid = c.oid and k.contype = 'f') as present
-  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
- where n.nspname = $1 and c.relname = $2 and c.relkind in ('r', 'p')`;
-
 /**
- * A side table of FacetDB's (its mark) with no foreign key at all can no longer be tied to the
- * table being uninstalled, so the script leaves it in place; this names it (`schema.table`, for the
- * plan) and says how to remove it (the note). A same-named table installed in another schema
- * shares the side table's name, so then it may be that table's, and it is not named at all.
+ * A side table of FacetDB's at this table's side-table name that is not tied to this table
+ * (`readInstalled` found none whose mark names it, of a side table's shape, whose read policy
+ * reads this very table): the script leaves it in place, and this names it (`schema.table`, for
+ * the plan) and says how to remove it (the note), when its mark names a table that is not
+ * installed (an install lost by hand), or names this table without the rest of the tie. When the
+ * table its mark names is installed, it is that table's, and it is not named at all; a relation
+ * that carries no side mark is not FacetDB's side table (the plan names it among what FacetDB did
+ * not make). One whose read policy reads another table never gets here: `readInstalled` refuses.
  */
 async function orphanSideTable(
   query: SqlQuery,
@@ -1699,24 +1717,25 @@ async function orphanSideTable(
     return undefined;
   }
   const name = `${installed.table}_answers`;
-  const rows = await query(SIDE_TABLE_FACTS, [SIDE_TABLE_SCHEMA, name]);
-  const row = rows[0];
-  if (row === undefined || row["mark"] !== SIDE_MARK || flag(rows)) {
+  const facts = await readSideTable(query, SIDE_TABLE_SCHEMA, installed, STATUS_COLUMN);
+  const mark = facts?.mark;
+  const named = sideMarkNames(mark);
+  if (facts === undefined || named === undefined) {
     return undefined;
   }
-  const namesake = await storeRows(
-    query,
-    "table_owners",
-    "table_name = $1 and table_schema <> $2",
-    [installed.table, installed.schema],
-  );
-  if (namesake > 0) {
+  const self = named.schema === installed.schema && named.table === installed.table;
+  if (!self && (await hasOwnerRow(query, named.schema, named.table))) {
     return undefined;
   }
   const side = quoteTable({ schema: SIDE_TABLE_SCHEMA, name });
+  const why = !self
+    ? sideMarkProblem(mark, installed, side)
+    : !facts.shaped
+      ? `${side} carries this table's mark but not a side table's key and status columns`
+      : `${side} carries this table's mark, but its read policy is gone, so nothing ties it to this table`;
   return {
     name: `${SIDE_TABLE_SCHEMA}.${name}`,
-    note: `left in place: ${side} is FacetDB's side table but has no foreign key to ${installed.schema}.${installed.table} (dropped by hand?), so it was not tied to this table. Drop it yourself when sure: drop table ${side};`,
+    note: `left in place: ${why}. Drop it yourself when sure: drop table ${side};`,
   };
 }
 
@@ -1741,7 +1760,8 @@ const FACETDB_FUNCTIONS: readonly string[] = [
  * What is in the `facetdb` schema that FacetDB does not make (a customer's own, or a newer
  * FacetDB's): tables, views, sequences and types that go with no table, and functions. No statement
  * drops them, so they keep the schema, and the plan names them. An index, an owned sequence or a
- * table's row type goes with its table and is not listed.
+ * table's row type goes with its table and is not listed. A side table is told by its mark: a whole
+ * side mark (`SIDE_MARK_REGEX`), or the bare one from an earlier version.
  */
 const FOREIGN_OBJECTS = `select n.nspname || '.' || c.relname as name
   from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
@@ -1751,6 +1771,7 @@ const FOREIGN_OBJECTS = `select n.nspname || '.' || c.relname as name
                       and d.deptype in ('a', 'i'))
    and not (c.relname = any ($1::text[]))
    and coalesce(pg_catalog.obj_description(c.oid, 'pg_class'), '') <> $3
+   and coalesce(pg_catalog.obj_description(c.oid, 'pg_class'), '') !~ $4
 union all
 select format('%s.%s(%s)', n.nspname, p.proname, pg_catalog.oidvectortypes(p.proargtypes))
   from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
@@ -1769,9 +1790,9 @@ select n.nspname || '.' || t.typname
 async function foreignObjects(
   query: SqlQuery,
 ): Promise<{ readonly names: readonly string[]; readonly note: string | undefined }> {
-  const names = (await query(FOREIGN_OBJECTS, [FACETDB_TABLES, FACETDB_FUNCTIONS, SIDE_MARK])).map(
-    (row) => String(row["name"]),
-  );
+  const names = (
+    await query(FOREIGN_OBJECTS, [FACETDB_TABLES, FACETDB_FUNCTIONS, SIDE_MARK, SIDE_MARK_REGEX])
+  ).map((row) => String(row["name"]));
   return {
     names,
     note:

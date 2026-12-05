@@ -1,6 +1,21 @@
-import { OWNED_MARK } from "@facetdb/core";
-import { SIDE_MARK, SIDE_TABLE_SCHEMA } from "../scan/index.ts";
-import { lockTimeoutStatement, quoteLiteral, type SqlQuery, type SqlRow } from "../sql/index.ts";
+import { OWNED_MARK, STATUS_COLUMN } from "@facetdb/core";
+import {
+  readSideTable,
+  SIDE_MARK,
+  SIDE_TABLE_SCHEMA,
+  sideMarkFix,
+  sideMarkProblem,
+  sideTableMark,
+  sideTableTied,
+  sideTieProblem,
+} from "../scan/index.ts";
+import {
+  lockTimeoutStatement,
+  quoteLiteral,
+  quoteTable,
+  type SqlQuery,
+  type SqlRow,
+} from "../sql/index.ts";
 import { type InstallStatement, type ProjectRef, plain } from "./sql.ts";
 
 /**
@@ -52,16 +67,19 @@ const RELATION_MARK = `select obj_description(c.oid, 'pg_class') as mark
   from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
  where n.nspname = $1 and c.relname = $2 and c.relkind = any($3::text[])`;
 
-/**
- * The side table's mark, found only when its foreign key references this table: a same-named
- * table in another schema shares `facetdb.<table>_answers`, and only its owner may touch it.
+/*
+ * The side table (`readSideTable`, side-mark.ts) is this source's, which uninstall drops and prune
+ * rebuilds, only when all of these hold (no foreign key ties it to the source any more):
+ * - it is `facetdb.<table>_answers`, where FacetDB's naming puts it, an ordinary or partitioned table;
+ * - its comment equals `sideTableMark` of this source's schema and table, compared whole: each name
+ *   is double-quoted in it, so `"a.b"."c"` and `"a"."b.c"` differ, and nothing is split. A
+ *   same-named table of another schema shares the side table's name, but its mark names that schema;
+ * - it has a side table's shape: a one-column primary key and FacetDB's status column;
+ * - its read policy `facetdb_side_reads` reads this very table, by oid in `pg_depend`, and no
+ *   other: a table renamed away keeps it, a new table under the old name does not get it, and a
+ *   comment cannot forge it. A forged comment needs the right to create a table in `facetdb`;
+ *   `create table … (like … including comments)` copies no table's comment.
  */
-const SIDE_MARK_FOR = `select obj_description(c.oid, 'pg_class') as mark
-  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
- where n.nspname = $1 and c.relname = $2 and c.relkind in ('r', 'p')
-   and exists (select 1 from pg_catalog.pg_constraint k
-                where k.conrelid = c.oid and k.contype = 'f'
-                  and k.confrelid = format('%I.%I', $3::text, $4::text)::regclass)`;
 
 const ALL_COLUMNS = `select a.attname as name
   from pg_catalog.pg_attribute a
@@ -84,8 +102,18 @@ export async function readInstalled(
   const label = `${schema}.${table}`;
   const flag = (rows: readonly SqlRow[]) => rows[0]?.["present"] === true;
   if (!flag(await query(TABLE_PRESENT, [schema, table]))) {
+    // A renamed table leaves its side table under the old name, marked with the old name: named
+    // here, never dropped. Its read policy follows the rename, so it names the table it serves.
+    const orphan = await readSideTable(query, SIDE_TABLE_SCHEMA, { schema, table }, STATUS_COLUMN);
+    const side = `${SIDE_TABLE_SCHEMA}.${table}_answers`;
+    const serves = orphan?.readsElsewhere.join(", ") ?? "";
     return {
-      reason: `${label} does not exist; there is nothing of FacetDB's on it to remove.`,
+      reason:
+        orphan?.mark !== sideTableMark({ schema, table })
+          ? `${label} does not exist; there is nothing of FacetDB's on it to remove.`
+          : serves !== ""
+            ? `${label} does not exist, but its side table ${side} does, holding the answers of ${serves}. If ${serves} was renamed from ${label}, rename it back and run facetdb uninstall again.`
+            : `${label} does not exist, but its side table ${side} does. If the table was renamed, rename it back and run facetdb uninstall again; if it was dropped, drop the side table yourself: drop table ${quoteTable({ schema: SIDE_TABLE_SCHEMA, name: `${table}_answers` })};`,
       absent: true,
     };
   }
@@ -107,12 +135,32 @@ export async function readInstalled(
   }
   const key = String(keyRow["name"]);
   const names = (rows: readonly SqlRow[]) => rows.map((row) => String(row["name"]));
+  const marked = names(await query(MARKED_COLUMNS, [schema, table, OWNED_MARK]));
   const sideName = `${table}_answers`;
-  const sideRows = await query(SIDE_MARK_FOR, [SIDE_TABLE_SCHEMA, sideName, schema, table]);
-  const sideColumns =
-    sideRows[0]?.["mark"] === SIDE_MARK
-      ? names(await query(ALL_COLUMNS, [SIDE_TABLE_SCHEMA, sideName])).filter((c) => c !== key)
-      : undefined;
+  const side = await readSideTable(query, SIDE_TABLE_SCHEMA, { schema, table }, STATUS_COLUMN);
+  // A side table from an earlier version carries the bare mark and a foreign key to its table:
+  // never dropped here, nor left holding the customer's table while the rest goes.
+  if (side?.mark === SIDE_MARK && marked.length === 0) {
+    return {
+      reason: `${label}: ${sideMarkProblem(SIDE_MARK, { schema, table }, `${SIDE_TABLE_SCHEMA}.${sideName}`)}. ${sideMarkFix(SIDE_MARK, false)}`,
+      absent: false,
+    };
+  }
+  // This table's mark, but the answers of another table (renamed away, its name taken since):
+  // refused whole, so neither the side table nor the view and policy of that table go.
+  if (side?.mark === sideTableMark({ schema, table }) && side.readsElsewhere.length > 0) {
+    return {
+      reason: sideTieProblem(
+        side.readsElsewhere,
+        { schema, table },
+        `${SIDE_TABLE_SCHEMA}.${sideName}`,
+      ),
+      absent: false,
+    };
+  }
+  const sideColumns = sideTableTied(side, { schema, table })
+    ? names(await query(ALL_COLUMNS, [SIDE_TABLE_SCHEMA, sideName])).filter((c) => c !== key)
+    : undefined;
   const viewRows = await query(RELATION_MARK, [schema, `${table}_with_answers`, ["v"]]);
   return {
     schema,
@@ -120,7 +168,7 @@ export async function readInstalled(
     project: { id: String(owner["id"]), name: String(owner["name"]) },
     key,
     keyType: String(keyRow["type"]),
-    marked: names(await query(MARKED_COLUMNS, [schema, table, OWNED_MARK])),
+    marked,
     sideColumns,
     viewMarked: viewRows[0]?.["mark"] === SIDE_MARK,
   };

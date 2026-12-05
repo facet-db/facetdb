@@ -9,7 +9,13 @@ import {
 import { probePooler } from "@facetdb/sql-polling/pooler";
 import { installOwnedColumns, triggerName, WORKER_ROLE } from "../install/index.ts";
 import { POSTGRES_POOLER } from "../polling/index.ts";
-import { SIDE_TABLE_SCHEMA, sideTableName } from "../scan/index.ts";
+import {
+  SIDE_TABLE_SCHEMA,
+  sideMarkFix,
+  sideMarkNames,
+  sideMarkProblem,
+  sideTableName,
+} from "../scan/index.ts";
 import type { SqlConnect, SqlQuery } from "../sql/index.ts";
 import { databaseLabel, plainMessage, subjectOf, urlProblem } from "./urls.ts";
 
@@ -358,6 +364,16 @@ const COLUMNS_OF = `select a.attname::text as name
  where a.attrelid = to_regclass(format('%I.%I', $1::text, $2::text))
    and a.attnum > 0 and not a.attisdropped`;
 
+/** A relation's comment, read through the catalog by name: any login may read it. */
+const SIDE_MARK_OF = `select obj_description(c.oid, 'pg_class') as mark
+  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+ where n.nspname = $1 and c.relname = $2`;
+
+/** Whether a relation of that name is there, read through the catalog: any login may read it. */
+const RELATION_PRESENT = `select 1 from pg_catalog.pg_class c
+  join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+ where n.nspname = $1 and c.relname = $2`;
+
 const REINSTALL = "run facetdb migrate: it prints the SQL first and installs what is missing";
 
 /**
@@ -371,6 +387,8 @@ type CatalogFacts = {
   readonly table: boolean;
   /** Whether the trigger is there, so the install's words may say what it watches. */
   readonly trigger: boolean;
+  /** The fix when migrate would refuse what `behind` names (a side table not this table's). */
+  readonly fix?: string | undefined;
 };
 
 async function catalogFacts(query: SqlQuery, target: EngineTarget): Promise<CatalogFacts> {
@@ -414,7 +432,28 @@ async function catalogFacts(query: SqlQuery, target: EngineTarget): Promise<Cata
   if (absent.length > 0) {
     behind.push(`${answerSchema}.${answerTable} lacks the answer columns ${absent.join(", ")}`);
   }
-  return { gone, behind, table: true, trigger: found !== undefined };
+  // Side-table mode: the side table is this table's only when its mark names it; one from before
+  // that holds a foreign key to the table and is never "in place".
+  const sideRows =
+    target.storage === "side-table" && present.size > 0
+      ? await query(SIDE_MARK_OF, [answerSchema, answerTable])
+      : [];
+  let fix: string | undefined;
+  if (sideRows.length > 0) {
+    const raw = sideRows[0]?.["mark"];
+    const mark = typeof raw === "string" ? raw : null;
+    const problem = sideMarkProblem(mark, { schema, table }, `${answerSchema}.${answerTable}`);
+    if (problem !== undefined) {
+      behind.push(problem);
+      // migrate refuses such a side table: the fix is the refusal's own sentence, never "migrate".
+      const named = sideMarkNames(mark);
+      const namedExists =
+        named !== undefined &&
+        (await query(RELATION_PRESENT, [named.schema, named.table])).length > 0;
+      fix = sideMarkFix(mark, namedExists);
+    }
+  }
+  return { gone, behind, table: true, trigger: found !== undefined, fix };
 }
 
 /**
@@ -455,7 +494,7 @@ async function installChecks(
             ? "answer columns are in place, and the trigger watches the columns the questions read"
             : "answer columns are in place",
         )
-      : fail("install", said(facts.behind), REINSTALL);
+      : fail("install", said(facts.behind), facts.fix ?? REINSTALL);
   return [capture, install];
 }
 
