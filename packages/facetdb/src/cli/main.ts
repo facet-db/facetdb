@@ -414,17 +414,43 @@ const signalStop = runEnding({
   listen: onStopSignals,
 }).stopSignal;
 
+/**
+ * What the composition root reads of the machine besides its streams: the process's own in `main`.
+ * The example runs pass their own through this same parameter, so a test drives every command over
+ * the real disk, drivers and engines in a temporary project of its own, without setting the
+ * process's environment or changing its directory.
+ */
+export type ProcessSystem = {
+  /** The environment every command reads; `setEnv` writes it (the process's own in `main`). */
+  readonly env: Record<string, string | undefined>;
+  /** The working directory the project directory is found from (`projectDirOf`). */
+  readonly cwd: string;
+  /**
+   * The model provider in place of the config's (TypeSafe, a preset or a plugin's), for the
+   * worker, doctor and the backfill alike: the scripted fake provider in a test, never in `main`.
+   */
+  readonly provider?: CliDeps["provider"];
+  /**
+   * The Postgres install's own role names (`RoleSuffix`): a real-Postgres suite shares one server
+   * with others, so its worker and enqueue logins carry its scratch database's suffix. Never set in
+   * `main`.
+   */
+  readonly roleSuffix?: string;
+};
+
 export function processDeps(
   run: { readonly output: OutputWriters; readonly stopSignal: () => AbortSignal } = {
     output: DIRECT_OUTPUT,
     stopSignal: signalStop,
   },
+  system: ProcessSystem = { env: process.env, cwd: process.cwd() },
 ): CliDeps {
   const { output } = run;
-  const env = process.env;
-  const projectDir = projectDirOf(env, process.cwd(), (directory) =>
+  const { env, roleSuffix } = system;
+  const projectDir = projectDirOf(env, system.cwd, (directory) =>
     existsSync(join(directory, PROJECT_CONFIG)),
   );
+  const suffixed = roleSuffix === undefined ? {} : { roleSuffix };
   // One driver for the store and the Postgres engine, its pools shared by URL: the worker's store
   // pool is lent to the engine's connector of a table on the store's own database (cli/pools.ts).
   const connect = sharePools(connectPostgres);
@@ -442,10 +468,10 @@ export function processDeps(
     clock,
     projectDir,
     env,
-    // `env` is the process's own, so a variable set here is read back by `env` and by the config
-    // file's `process.env` when the loader imports it (`facetdb dev`).
+    // `env` is the process's own in `main`, so a variable set here is read back by `env` and by the
+    // config file's `process.env` when the loader imports it (`facetdb dev`).
     setEnv: (name, value) => {
-      process.env[name] = value;
+      env[name] = value;
     },
     loadConfig: async (path, options) => {
       const load = {
@@ -484,7 +510,7 @@ export function processDeps(
     // refusal.
     engines: [
       lazyEngine("postgres", () =>
-        Promise.resolve(createPostgresEngine({ connect, pgHost: env["PGHOST"] })),
+        Promise.resolve(createPostgresEngine({ connect, pgHost: env["PGHOST"], ...suffixed })),
       ),
       // `connector: "polling"` on a Postgres host that forbids triggers: the polling engine over
       // the Postgres dialect, or over the CockroachDB one when the server's version() says
@@ -591,7 +617,8 @@ export function processDeps(
         databaseLabel(url),
       );
     },
-    provider: (config, plugins) => provider(config, env, run.stopSignal, plugins),
+    provider:
+      system.provider ?? ((config, plugins) => provider(config, env, run.stopSignal, plugins)),
     // The hook route's rate limits read the process's clock.
     serve: (handler, port, host) => serveHttp(handler, port, host, { clock }),
     osUser: () => {
@@ -678,7 +705,8 @@ export function processDeps(
           project: projectRef(projectDir),
           store,
           connector,
-          provider: provider(config, env, run.stopSignal, mode.plugins),
+          // The command's own provider (`deps.provider`), so a test's provider is the backfill's too.
+          provider: deps.provider(config, mode.plugins),
           clock,
           random: deps.random,
           // The backfill's alerts go to the channels the config names; the command built the host

@@ -110,8 +110,10 @@ export type PostgresEngineOptions = {
   readonly pgHost: string | undefined;
   /**
    * The install's own role names (`RoleSuffix`), for the real-Postgres suites, which share one
-   * server: the plans' scripts and `run`'s login check name `facetdb_worker<suffix>`. Tests only;
-   * the composition root never passes it. The plans' words still say `facetdb_worker`.
+   * server: the plans' scripts, `run`'s login check and doctor's database check name
+   * `facetdb_worker<suffix>`. Tests only: the composition root's `main` never passes it (an example
+   * run passes its scratch database's through `processDeps`). The plans' words still say
+   * `facetdb_worker`.
    */
   readonly roleSuffix?: RoleSuffix;
 };
@@ -335,7 +337,7 @@ export function createPostgresEngine(options: PostgresEngineOptions): DatabaseEn
       });
     },
 
-    doctor: (target, url, deps) => doctorChecks(connect, pgHost, target, url, deps),
+    doctor: (target, url, deps) => doctorChecks(connect, pgHost, target, url, deps, login),
 
     inspect: (url, inspectOptions) => inspectDatabase(connect, pgHost, url, inspectOptions),
 

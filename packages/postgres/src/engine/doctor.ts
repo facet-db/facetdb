@@ -226,6 +226,7 @@ async function databaseCheck(
   deps: DoctorDeps,
   pgHost: string | undefined,
   seconds: number,
+  workerLogin: string,
 ): Promise<{ readonly check: DoctorCheck; readonly warning?: string }> {
   const subject = subjectOf(target);
   const insecure = urlProblem(url, subject, deps.allowInsecure, pgHost);
@@ -240,11 +241,11 @@ async function databaseCheck(
         milliseconds: await roundTripMs(deps.clock, query),
       };
     });
-    if (login !== WORKER_ROLE) {
+    if (login !== workerLogin) {
       return {
         check: fail(
           "database",
-          `"${target.source}" logs in as ${login} on ${databaseLabel(url)}, not as the worker login ${WORKER_ROLE}`,
+          `"${target.source}" logs in as ${login} on ${databaseLabel(url)}, not as the worker login ${workerLogin}`,
           `set ${subject} to ${WORKER_URL_SHAPE}; facetdb migrate creates that login with the password in it, and it is the only login the worker needs`,
         ),
       };
@@ -253,7 +254,7 @@ async function databaseCheck(
     return {
       check: ok(
         "database",
-        `logged in as ${WORKER_ROLE}${suffix === undefined ? "" : ` (through a pooler as ${WORKER_ROLE}.${suffix})`}: ${target.source} on ${databaseLabel(url)} (round trip ${milliseconds} ms)`,
+        `logged in as ${workerLogin}${suffix === undefined ? "" : ` (through a pooler as ${workerLogin}.${suffix})`}: ${target.source} on ${databaseLabel(url)} (round trip ${milliseconds} ms)`,
       ),
       ...(milliseconds > FAR_MS
         ? {
@@ -585,7 +586,9 @@ async function heartbeatCheck(
  * Every check of the source in order, never throwing: what goes wrong inside one is its failure. A
  * check an earlier failure left nothing to look at is skipped, as the CLI skips it today. Each
  * check goes to `deps.onCheck` as it ends, so a run that gives up on a slow catalog keeps the
- * checks that answered; every connection opens within `deps.connectTimeoutSeconds`.
+ * checks that answered; every connection opens within `deps.connectTimeoutSeconds`. `workerLogin`
+ * is the login the database check expects: `facetdb_worker`, or the engine's suffixed one
+ * (`roleSuffix`, tests only), as its install and `run` name it.
  */
 export async function doctorChecks(
   connect: SqlConnect,
@@ -593,6 +596,7 @@ export async function doctorChecks(
   target: EngineTarget,
   url: string,
   deps: DoctorDeps,
+  workerLogin: string = WORKER_ROLE,
 ): Promise<readonly DoctorCheck[]> {
   const seconds = deps.connectTimeoutSeconds ?? DOCTOR_CONNECT_TIMEOUT_S;
   const timed: SqlConnect = (to, options) =>
@@ -602,7 +606,7 @@ export async function doctorChecks(
     checks.push(check);
     deps.onCheck?.(check);
   };
-  const database = await databaseCheck(timed, target, url, deps, pgHost, seconds);
+  const database = await databaseCheck(timed, target, url, deps, pgHost, seconds, workerLogin);
   report(database.check);
   if (database.warning !== undefined) {
     report({ name: "distance", status: "warn", detail: database.warning });
