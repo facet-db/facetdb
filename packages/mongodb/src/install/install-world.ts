@@ -44,8 +44,14 @@ export const deps: EngineDeps = {
 
 export const installOptions: InstallOptions = { ...deps, workerPassword: PASSWORD };
 
+/** What a plan says of a worker login it found, a user of `database`. */
+export function foundLogin(database = "app"): string {
+  return `The worker login facetdb_worker exists already and keeps its password; if LISTINGS_URL holds another one, run db.getSiblingDB("${database}").changeUserPassword("facetdb_worker", passwordPrompt()) in mongosh as the admin and type that password when it asks.`;
+}
+
 /** The commands a plan may send: reads, and nothing that changes the server. */
 export const READS: ReadonlySet<string> = new Set([
+  "count",
   "hello",
   "listIndexes",
   "rolesInfo",

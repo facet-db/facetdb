@@ -284,6 +284,35 @@ function databaseHeader(locks: readonly PlanLock[]): string {
   return `Locks (each step ${wait}, then migrate stops; a stopped step changes nothing${keeps}):`;
 }
 
+/**
+ * A collection a MongoDB step works on without locking it: `install of listings: locks nothing on
+ * app.listings`, or for a prune, which rewrites each document holding a removed field, how many
+ * documents the collection holds as MongoDB estimates it.
+ */
+function documentLine(lock: PlanLock, source: string | undefined): string {
+  if (lock.rows === "none" || lock.rows === "empty") {
+    return `  ${stepOf(lock.step, source)}: locks nothing on ${lock.table}`;
+  }
+  const size =
+    lock.rows === "unknown"
+      ? "its size is not known"
+      : lock.rows === 0
+        ? "it holds no documents"
+        : `it holds about ${short(lock.rows)} ${lock.rows === 1 ? "document" : "documents"}`;
+  return `  ${stepOf(lock.step, source)}: rewrites every document of ${lock.table} that holds a removed field; ${size}`;
+}
+
+/** The header over the steps that lock no collection (MongoDB). */
+const DOCUMENT_HEADER =
+  "Locks (MongoDB locks one document at a time: the application reads and writes meanwhile):";
+
+/** Whether a step's list is MongoDB's, whose commands lock no collection. */
+function lockFree(locks: PlanLocks | undefined): boolean {
+  return (
+    locks !== undefined && "listed" in locks && locks.listed.some((lock) => lock.mode === "nothing")
+  );
+}
+
 /** The lock on the whole database a step's list holds, if it holds one (SQLite, libSQL). */
 function wholeOf(locks: PlanLocks | undefined): PlanLock | undefined {
   return locks === undefined || "unlisted" in locks
@@ -312,6 +341,9 @@ function stepLines(
       databaseLine(whole, whole.database, source),
       ...locks.listed.filter((lock) => lock !== whole).map((lock) => rewriteLine(lock, source)),
     ];
+  }
+  if (lockFree(locks)) {
+    return locks.listed.map((lock) => documentLine(lock, source));
   }
   const created = locks.listed.filter((lock) => lock.rows === "empty");
   return [
@@ -353,7 +385,8 @@ function databaseOf(engine: string): string {
  * lists no locks yet prints no list: the whole section is left out when no step has one, and
  * otherwise the plan says so in one line, so its silence never reads as "no lock"; a list that
  * could not be made says why. Nothing listed at all: it says none. The steps that lock a whole
- * database (SQLite, libSQL) wait and stop otherwise, so they follow under a header of their own.
+ * database (SQLite, libSQL) wait and stop otherwise, so they follow under a header of their own,
+ * and so do the steps that lock no collection (MongoDB).
  */
 export function lockSection(
   store: PlanLocks,
@@ -385,10 +418,13 @@ export function lockSection(
   });
   const lines = [
     ...stepLines("store", undefined, store, "Postgres", hide),
-    ...linesOf(plans.filter(({ plan }) => wholeOf(plan.locks) === undefined)),
+    ...linesOf(
+      plans.filter(({ plan }) => wholeOf(plan.locks) === undefined && !lockFree(plan.locks)),
+    ),
   ];
   const databaseLines = linesOf(plans.filter(({ plan }) => wholeOf(plan.locks) !== undefined));
-  if (lines.length === 0 && databaseLines.length === 0) {
+  const documentLines = linesOf(plans.filter(({ plan }) => lockFree(plan.locks)));
+  if (lines.length === 0 && databaseLines.length === 0 && documentLines.length === 0) {
     return ["Locks: none."];
   }
   return [
@@ -399,6 +435,7 @@ export function lockSection(
           ...lines,
         ]),
     ...(databaseLines.length === 0 ? [] : [databaseHeader(wholes), ...databaseLines]),
+    ...(documentLines.length === 0 ? [] : [DOCUMENT_HEADER, ...documentLines]),
   ];
 }
 

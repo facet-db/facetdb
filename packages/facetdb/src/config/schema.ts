@@ -657,10 +657,32 @@ function lastChangedIssue(source: {
 }
 
 /**
- * What the schema could not judge of each source until its connection string was read: `capture`
- * and `lastChanged`, by the database the string names. The loader reads a source's `env("X")` after
- * the schema has run, so it calls this once the strings are in; a source already judged with its
- * string passes again unchanged, and one still without a string is left alone.
+ * Why `where` cannot be this source's, or undefined: it is SQL, and FacetDB watches a MongoDB
+ * collection by its change stream, which runs no SQL, so `facetdb migrate` and the worker refuse it
+ * (packages/mongodb's `whereRefusal`, in the same reason and fix); it is refused here at load
+ * first. A filter document in its place may come in a later version. A source with no connection
+ * string yet is judged once it has one (`connectionIssues`); the words name the scheme only.
+ */
+function whereIssue(source: {
+  // Any value: its shape is core's question-set schema's to judge, its presence this rule's.
+  readonly where?: unknown;
+  readonly database?: string;
+}): string | undefined {
+  if (source.where === undefined || source.database === undefined) {
+    return undefined;
+  }
+  const scheme = URL_SCHEME.exec(source.database.trim())?.[1]?.toLowerCase();
+  if (scheme === undefined || !CHANGE_STREAM_SCHEMES.has(scheme)) {
+    return undefined;
+  }
+  return "a MongoDB source cannot apply where yet: it is SQL, which MongoDB does not run; remove where, or keep the records it would leave out in another collection";
+}
+
+/**
+ * What the schema could not judge of each source until its connection string was read: `capture`,
+ * `lastChanged` and `where`, by the database the string names. The loader reads a source's
+ * `env("X")` after the schema has run, so it calls this once the strings are in; a source already
+ * judged with its string passes again unchanged, and one still without a string is left alone.
  */
 export function connectionIssues(sources: readonly SourceConfig[]): ConfigIssue[] {
   return sources.flatMap((source, index) => {
@@ -672,6 +694,10 @@ export function connectionIssues(sources: readonly SourceConfig[]): ConfigIssue[
     const lastChanged = lastChangedIssue(source);
     if (lastChanged !== undefined) {
       issues.push({ path: `sources[${index}].lastChanged`, message: lastChanged });
+    }
+    const where = whereIssue(source);
+    if (where !== undefined) {
+      issues.push({ path: `sources[${index}].where`, message: where });
     }
     return issues;
   });
@@ -760,6 +786,10 @@ const sourceSchema = strict({
   const lastChanged = lastChangedIssue(source);
   if (lastChanged !== undefined) {
     context.addIssue({ code: "custom", path: ["lastChanged"], message: lastChanged });
+  }
+  const where = whereIssue(source);
+  if (where !== undefined) {
+    context.addIssue({ code: "custom", path: ["where"], message: where });
   }
 });
 

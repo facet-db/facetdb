@@ -165,6 +165,7 @@ describe("the prune plan", () => {
       removes: [],
       keeps: [],
       notes: [],
+      locks: { listed: [] },
     });
   });
 

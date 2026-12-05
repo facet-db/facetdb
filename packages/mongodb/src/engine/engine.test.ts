@@ -7,11 +7,17 @@ import type {
   QuestionSet,
 } from "@facetdb/core";
 import { CONTRACT_QUESTIONS, FakeClock, SILENT_VOICE } from "@facetdb/core/testing";
-import { Timestamp } from "mongodb";
+import { MongoClient, Timestamp } from "mongodb";
 import { describe, expect, it } from "vitest";
-import { MONGO_CAPABILITIES, tokenRun } from "../connector/index.ts";
+import { MONGO_CAPABILITIES, tokenRun, workerClientOptions } from "../connector/index.ts";
 import { FakeServerError, FakeWorkerMongo } from "../testing/index.ts";
-import { createMongoEngine, DOCTOR_CHECKS, ENGINE_NAME, type OpenCursors } from "./index.ts";
+import {
+  createMongoEngine,
+  DOCTOR_CHECKS,
+  DOCTOR_CONNECT_TIMEOUT_S,
+  ENGINE_NAME,
+  type OpenCursors,
+} from "./index.ts";
 
 /**
  * The MongoDB engine over fakes: what it declares, the store's cursors opened only when `watch`
@@ -363,6 +369,117 @@ describe("doctor", () => {
       detail:
         '"tickets": the queue check on 127.0.0.1:27017/app failed as the worker login: interrupted',
     });
+  });
+
+  it("waits 10 seconds for the server, or the CLI's bound; the worker keeps the driver's own", async () => {
+    const fake = installed();
+    await createMongoEngine({ worker: fake.connect }).doctor(target, URL, deps);
+    expect(DOCTOR_CONNECT_TIMEOUT_S).toBe(10);
+    expect(fake.callsOf("connect")).toEqual([
+      { kind: "connect", url: URL, forceTls: false, connectTimeoutMs: 10_000 },
+    ]);
+    const bounded = installed();
+    await createMongoEngine({ worker: bounded.connect }).doctor(target, URL, {
+      ...deps,
+      connectTimeoutSeconds: 2,
+    });
+    expect(bounded.callsOf("connect")).toMatchObject([{ connectTimeoutMs: 2_000 }]);
+    // The worker's connection sets none: the driver's 30-second selection rides out a failover.
+    const worker = installed();
+    const connector = await createMongoEngine({ worker: worker.connect }).open(target, URL, deps);
+    await connector.close();
+    expect(worker.callsOf("connect")).toEqual([{ kind: "connect", url: URL, forceTls: false }]);
+  });
+
+  it("gives the driver both waits, read back by the driver itself", async () => {
+    const options = { forceTls: false, maxAwaitMs: 1_000 };
+    const timed = new MongoClient(
+      URL,
+      workerClientOptions({ ...options, connectTimeoutMs: 10_000 }),
+    );
+    const plain = new MongoClient(URL, workerClientOptions(options));
+    try {
+      expect(timed.options.serverSelectionTimeoutMS).toBe(10_000);
+      expect(timed.options.connectTimeoutMS).toBe(10_000);
+      expect(plain.options.serverSelectionTimeoutMS).toBe(30_000);
+      expect(plain.options.writeConcern.w).toBe("majority");
+    } finally {
+      await timed.close();
+      await plain.close();
+    }
+  });
+
+  it("says the distance in Postgres's words", async () => {
+    // A clock that moves 150 ms on every read: each ping, read before and after, takes 150 ms.
+    let now = START;
+    const slow = { ...deps, clock: { now: () => (now += 150), sleep: () => Promise.resolve() } };
+    const checks = await createMongoEngine({ worker: installed().connect }).doctor(
+      target,
+      URL,
+      slow,
+    );
+    expect(checks.find((check) => check.name === "distance")).toEqual({
+      name: "distance",
+      status: "warn",
+      detail: "the database answers in 150 ms; run the worker in the same region for fast answers",
+    });
+    const near = await createMongoEngine({ worker: installed().connect }).doctor(target, URL, deps);
+    expect(near.find((check) => check.name === "distance")).toBeUndefined();
+  });
+
+  it("fixes a refused worker login: the string first, then a missing login, then the server's password for every source", async () => {
+    const refused = installed();
+    refused.replies.set(
+      "connectionStatus",
+      new FakeServerError(18, "AuthenticationFailed", "Authentication failed."),
+    );
+    const checks = await createMongoEngine({ worker: refused.connect }).doctor(target, URL, deps);
+    expect(checks[0]).toEqual({
+      name: "database",
+      status: "fail",
+      detail:
+        '"tickets": 127.0.0.1:27017/app could not be reached as the worker login: Authentication failed.',
+      fix: 'check the worker password in TICKETS_URL, and its authSource if facetdb_worker is a user of another database; if facetdb_worker does not exist yet, run facetdb migrate; to give facetdb_worker the password in TICKETS_URL instead, run db.getSiblingDB("app").changeUserPassword("facetdb_worker", passwordPrompt()) in mongosh as the admin and type that password when it asks; every other source that logs in as facetdb_worker of app then needs that password in its connection string',
+      unreachable: true,
+    });
+    // On Atlas, which refuses changeUserPassword, its page.
+    const atlas = await createMongoEngine({ worker: refused.connect }).doctor(
+      target,
+      "mongodb+srv://facetdb_worker:pw@cluster0.abcde.mongodb.net/app?authSource=admin",
+      deps,
+    );
+    expect(atlas[0]?.fix).toBe(
+      "check the worker password in TICKETS_URL, and its authSource if facetdb_worker is a user of another database; if facetdb_worker does not exist yet, run facetdb migrate; to give facetdb_worker the password in TICKETS_URL instead, set it as facetdb_worker's password on Atlas's Database Access page (Edit, then Edit Password); every other source that logs in as facetdb_worker of admin then needs that password in its connection string",
+    );
+    // The login's database is the string's authSource when it names one.
+    const inAdmin = await createMongoEngine({ worker: refused.connect }).doctor(
+      target,
+      `${URL}?authSource=admin`,
+      deps,
+    );
+    expect(inAdmin[0]?.fix).toContain('db.getSiblingDB("admin").changeUserPassword');
+    // As the driver throws it at the handshake: the server's error as the cause of another.
+    const wrapped = installed();
+    wrapped.replies.set(
+      "connectionStatus",
+      new Error("connection failed", {
+        cause: new FakeServerError(18, "AuthenticationFailed", "Authentication failed."),
+      }),
+    );
+    const caused = await createMongoEngine({ worker: wrapped.connect }).doctor(target, URL, deps);
+    expect(caused[0]?.fix).toBe(checks[0]?.fix);
+    // Another user's refused password is not the worker login's: the old fix.
+    const other = await createMongoEngine({ worker: refused.connect }).doctor(
+      target,
+      "mongodb://app:pw@127.0.0.1:27017/app",
+      deps,
+    );
+    expect(other[0]?.fix).toBe(
+      "check the host, the database and the worker password in TICKETS_URL, and that the server lets this machine connect",
+    );
+    for (const check of [...checks, ...atlas, ...inAdmin, ...caused, ...other]) {
+      expect(JSON.stringify(check)).not.toContain(":pw@");
+    }
   });
 
   it("cuts a driver's words that quote a document's value, and hides what doctor's hide names", async () => {

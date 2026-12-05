@@ -208,6 +208,32 @@ export function databaseOf(url: string): string | undefined {
   return parseConnectionString(url)?.database;
 }
 
+/** Whether a connection string reaches an Atlas cluster: every host under `mongodb.net`. */
+export function onAtlas(url: string): boolean {
+  const hosts = parseConnectionString(url)?.hosts ?? [];
+  return (
+    hosts.length > 0 && hosts.every((host) => hostname(host).toLowerCase().endsWith(".mongodb.net"))
+  );
+}
+
+/**
+ * The database the string's user logs in to: its `authSource`, else the database in its path,
+ * else `admin`, as the driver reads it.
+ */
+export function loginDatabaseOf(url: string): string {
+  const parsed = parseConnectionString(url);
+  const [beforeFragment = ""] = (PARTS.exec(url)?.groups?.["rest"] ?? "").split("#");
+  const query = beforeFragment.includes("?")
+    ? beforeFragment.slice(beforeFragment.indexOf("?") + 1)
+    : "";
+  for (const [key, value] of new URLSearchParams(query)) {
+    if (key.toLowerCase() === "authsource" && value !== "") {
+      return value;
+    }
+  }
+  return parsed?.database ?? "admin";
+}
+
 /** Where a connection string points, without its user or password: what the words name. */
 export function hostsOf(url: string): string {
   return parseConnectionString(url)?.hosts.join(",") ?? "the server";

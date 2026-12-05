@@ -1,11 +1,19 @@
 import type {
   EngineTarget,
   InstallOptions,
+  PlanLocks,
   PlanResult,
   PlanStatement,
   Refusal,
 } from "@facetdb/core";
-import { adminUrlRefusal, databaseOf, hostsOf, subjectOf, tlsVerdict } from "../urls/index.ts";
+import {
+  adminUrlRefusal,
+  databaseOf,
+  hostsOf,
+  onAtlas,
+  subjectOf,
+  tlsVerdict,
+} from "../urls/index.ts";
 import { type AdminClient, type AdminConnect, driverFloor } from "./admin.ts";
 import {
   collectionType,
@@ -62,6 +70,19 @@ export type RefusalCode = "migrate-refused" | "uninstall-refused" | "prune-refus
 /** A refusal whose message says what to change, under the code of the plan that refused. */
 export function refusedWith(code: RefusalCode, message: string): Refusal {
   return { code, message, fix: REFUSED_FIX };
+}
+
+/**
+ * A source's `where` on MongoDB, refused by `facetdb migrate` and by the worker in these same
+ * words, as the config loader refuses it: the filter is SQL on every other engine, and asking every
+ * document instead would spend on the records the operator meant to leave out.
+ */
+export function whereRefusal(source: string): Refusal {
+  return {
+    code: "where-unsupported",
+    message: `the source ${source} has a where filter, and a MongoDB source cannot apply one yet: it is SQL, which MongoDB does not run`,
+    fix: "remove where from the source in facetdb.config.ts, or keep the records it would leave out in another collection",
+  };
 }
 
 /** The databases MongoDB keeps for itself; FacetDB installs beside an application's collections only. */
@@ -321,6 +342,18 @@ function installNotes(target: EngineTarget, database: string): readonly string[]
   ];
 }
 
+/**
+ * What an install locks against the application: nothing. Its commands write FacetDB's own
+ * collections (the marker in facetdb_meta, the queue and its index builds on facetdb_jobs) and the
+ * server's users and roles, never a document of the collection, so the list names the collection
+ * with `nothing`; a plan with nothing to run lists nothing.
+ */
+function installLocks(label: string, runs: boolean): PlanLocks {
+  return {
+    listed: runs ? [{ step: "install", table: label, mode: "nothing", rows: "none" }] : [],
+  };
+}
+
 export async function planInstall(
   connect: AdminConnect,
   target: EngineTarget,
@@ -345,6 +378,9 @@ export async function planInstall(
         `${label}: MongoDB keeps the answers in each document's ${SUBDOCUMENT} field, and has no side-table mode; remove storage: "side-table" from the source.`,
       ),
     );
+  }
+  if (target.questionSet.where !== undefined) {
+    return refused(whereRefusal(target.source));
   }
   // A state field FacetDB writes would fire the change stream on the worker's own write and queue
   // the record again forever (the Postgres engine's circular state column, in the same words).
@@ -425,6 +461,7 @@ export async function planInstall(
       // What the login may hold besides this collection's role: the other installs' roles.
       installed:
         login.kind === "found" ? (await markedCollections(client, database, {})).collections : [],
+      atlas: onAtlas(url),
     });
     if (part.kind === "refused") {
       return refused(part.refusal);
@@ -452,6 +489,7 @@ export async function planInstall(
         transactional: false,
         removes: [],
         keeps: [],
+        locks: installLocks(label, statements.length > 0),
         notes: [
           ...(installs.length === 0 ? [] : installNotes(target, database)),
           ...typeNotes,

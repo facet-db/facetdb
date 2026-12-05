@@ -3,6 +3,8 @@ export {
   type ConnectionString,
   databaseOf,
   hostsOf,
+  loginDatabaseOf,
+  onAtlas,
   parseConnectionString,
   plainMessage,
   SOURCE_URL,

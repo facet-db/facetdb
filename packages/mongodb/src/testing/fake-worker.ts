@@ -22,7 +22,13 @@ import type { Sent, ServerDocument } from "../install/index.ts";
  */
 
 export type FakeWorkerCall =
-  | { readonly kind: "connect"; readonly url: string; readonly forceTls: boolean }
+  | {
+      readonly kind: "connect";
+      readonly url: string;
+      readonly forceTls: boolean;
+      /** The connection's wait for a server, when the caller set one (doctor's). */
+      readonly connectTimeoutMs?: number;
+    }
   | {
       readonly kind: "watch";
       readonly collection: string;
@@ -293,7 +299,14 @@ export class FakeWorkerMongo {
 
   /** The worker's connection over this fake, as `connectWorker` is over the driver. */
   readonly connect: WorkerConnect = (url, database, options) => {
-    this.calls.push({ kind: "connect", url, forceTls: options.forceTls });
+    this.calls.push({
+      kind: "connect",
+      url,
+      forceTls: options.forceTls,
+      ...(options.connectTimeoutMs === undefined
+        ? {}
+        : { connectTimeoutMs: options.connectTimeoutMs }),
+    });
     return this.client(database);
   };
 

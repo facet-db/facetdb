@@ -72,6 +72,10 @@ function engineOn(server: FakeMongo) {
 const serverWith = (types: readonly string[]) =>
   new FakeMongo().collection("app", "listings").ids("app", "listings", types);
 
+/** What every plan says of the worker login once it exists: not a word of the type's. */
+const FOUND_LOGIN =
+  'The worker login facetdb_worker exists already and keeps its password; if LISTINGS_URL holds another one, run db.getSiblingDB("app").changeUserPassword("facetdb_worker", passwordPrompt()) in mongosh as the admin and type that password when it asks.';
+
 /** The marker line's `$set`, read back from the printed line as `run` reads it. */
 function markerSet(plan: EnginePlan): unknown {
   const [first] = plan.statements;
@@ -177,8 +181,8 @@ describe("the install records the _id type in the marker", () => {
       `app.listings has no document yet, and no validator declares the type of its _id, so the marker records none: keys are read and printed as they are without one (${UNTYPED}). Run facetdb migrate again once it has documents, and it records the type.`,
     );
     await run(first);
-    // Still empty: nothing to do, and nothing said again.
-    expect(await plan()).toMatchObject({ statements: [], notes: [] });
+    // Still empty: nothing to do, and nothing said again of the type.
+    expect(await plan()).toMatchObject({ statements: [], notes: [FOUND_LOGIN] });
 
     server.ids("app", "listings", ["string"]);
     const later = await plan();
@@ -188,6 +192,7 @@ describe("the install records the _id type in the marker", () => {
     expect(later.statements[0]?.purpose).toBe("marker");
     expect(later.notes).toEqual([
       `app.listings was installed before FacetDB recorded the type of a collection's _id: this migrate adds keyType "string" to its marker in facetdb_meta, and changes no document. ${STRING_NOTE}`,
+      FOUND_LOGIN,
     ]);
     await run(later);
     // The one field: the install time a first change stream starts at stays as it was.
@@ -198,7 +203,7 @@ describe("the install records the _id type in the marker", () => {
       installedAt: new Date(0),
       keyType: "string",
     });
-    expect(await plan()).toMatchObject({ statements: [], notes: [] });
+    expect(await plan()).toMatchObject({ statements: [], notes: [FOUND_LOGIN] });
   });
 
   it("adds the type to an install from an earlier version as one marker update, never a destructive command", async () => {
@@ -233,7 +238,7 @@ describe("the install records the _id type in the marker", () => {
     }
     // Recorded, whatever its value: the migrate neither reads the type again nor rewrites it.
     const before = server.commandNames().length;
-    expect(await plan()).toMatchObject({ statements: [], notes: [] });
+    expect(await plan()).toMatchObject({ statements: [], notes: [FOUND_LOGIN] });
     expect(
       server
         .commandNames()

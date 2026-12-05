@@ -244,8 +244,9 @@ export type PlanStep = "store" | "install" | "prune";
 /**
  * One table a step locks against the application, as `facetdb migrate` lists it before it runs. A
  * lock that holds off neither reads nor writes (a plain read's, a row write's, a comment's) is not
- * one of these. The lock lasts until its step ends; the rows the step goes through in the table
- * stand in for how long, since no build time can be promised.
+ * one of these, but for the `nothing` entry that names the collection a MongoDB step works on. The
+ * lock lasts until its step ends; the rows the step goes through in the table stand in for how
+ * long, since no build time can be promised.
  */
 export type PlanLock = {
   readonly step: PlanStep;
@@ -253,9 +254,13 @@ export type PlanLock = {
   readonly table: string;
   /**
    * What the application cannot do to the table while the step runs: `no reads or writes` (what
-   * Postgres calls access exclusive), or `no writes` (share and the modes between).
+   * Postgres calls access exclusive), or `no writes` (share and the modes between). `nothing` where
+   * the step's commands lock one document at a time and the application reads and writes as before
+   * (MongoDB): the entry names the collection the step works on, so migrate says it locks nothing
+   * there; its `rows` is `none` when the step touches no document, else how many documents the
+   * collection holds as the database estimates it, each one holding a removed field rewritten.
    */
-  readonly mode: "no reads or writes" | "no writes";
+  readonly mode: "no reads or writes" | "no writes" | "nothing";
   /**
    * The rows the step reads or writes in the table: the database's own estimate (a number, said
    * as "about", never a count that would read the table), `none` when the step touches no row,
@@ -323,8 +328,8 @@ export type EnginePlan = {
    * order the run first locks it, with the step the plan is (`install`, `prune`); an empty list
    * when the plan locks nothing, `unlisted` with the reason when the list could not be made. Read
    * from the statements the plan holds, never written beside them. Absent for an engine that does
-   * not list its locks yet: the CLI then prints no list for the plan (MySQL and MariaDB, 252; SQL
-   * Server, 258; MongoDB, 267; the polling engines, 281).
+   * not list its locks yet: the CLI then prints no list for the plan (MySQL and MariaDB, SQL
+   * Server, the polling engines).
    */
   readonly locks?: PlanLocks;
   /**

@@ -1,4 +1,4 @@
-import { type Document, MongoClient, Timestamp } from "mongodb";
+import { type Document, MongoClient, type MongoClientOptions, Timestamp } from "mongodb";
 import type { Sent, ServerDocument } from "../install/index.ts";
 
 /**
@@ -93,7 +93,30 @@ export type WorkerConnectOptions = {
   readonly maxConnections?: number;
   /** How long a change stream's `getMore` waits on the server for a change. */
   readonly maxAwaitMs: number;
+  /**
+   * How long the server's selection and each socket's connect may take, in milliseconds: doctor's
+   * 10 seconds; the driver's own when absent (30 for the selection), as the worker keeps.
+   */
+  readonly connectTimeoutMs?: number;
 };
+
+/** The driver's options of a worker connection, as `connectWorker` opens it. */
+export function workerClientOptions(options: WorkerConnectOptions): MongoClientOptions {
+  return {
+    // Every write of the worker's waits for a majority: a job queued at w:1 and rolled back by a
+    // failover after its change's resume token was stored would be a change lost without a word.
+    // One rule for the queue, the status the capture sets, the claims and the settles.
+    writeConcern: { w: "majority" },
+    ...(options.forceTls ? { tls: true } : {}),
+    ...(options.maxConnections === undefined ? {} : { maxPoolSize: options.maxConnections }),
+    ...(options.connectTimeoutMs === undefined
+      ? {}
+      : {
+          serverSelectionTimeoutMS: options.connectTimeoutMs,
+          connectTimeoutMS: options.connectTimeoutMs,
+        }),
+  };
+}
 
 export type WorkerConnect = (
   url: string,
@@ -103,14 +126,7 @@ export type WorkerConnect = (
 
 /** The worker's connection over the mongodb driver; it connects on its first call. */
 export const connectWorker: WorkerConnect = (url, database, options) => {
-  const client = new MongoClient(url, {
-    // Every write of the worker's waits for a majority: a job queued at w:1 and rolled back by a
-    // failover after its change's resume token was stored would be a change lost without a word.
-    // One rule for the queue, the status the capture sets, the claims and the settles.
-    writeConcern: { w: "majority" },
-    ...(options.forceTls ? { tls: true } : {}),
-    ...(options.maxConnections === undefined ? {} : { maxPoolSize: options.maxConnections }),
-  });
+  const client = new MongoClient(url, workerClientOptions(options));
   const db = client.db(database);
   return {
     database,

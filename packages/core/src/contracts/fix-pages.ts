@@ -301,6 +301,7 @@ export const FIX_CODES_BY_AREA = {
     "one-worker",
     "oracle-schema",
     "polling-table",
+    "server-no-answer",
     "sqlite-path",
     "users-refused",
     "where-unsupported",

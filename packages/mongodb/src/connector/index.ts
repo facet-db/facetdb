@@ -8,6 +8,7 @@ export {
   type WorkerClient,
   type WorkerConnect,
   type WorkerConnectOptions,
+  workerClientOptions,
 } from "./client.ts";
 export {
   AWAIT_MS,

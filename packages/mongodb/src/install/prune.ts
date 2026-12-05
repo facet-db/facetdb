@@ -9,7 +9,7 @@ import {
   type QuestionSet,
 } from "@facetdb/core";
 import { adminUrlRefusal } from "../urls/index.ts";
-import type { AdminConnect } from "./admin.ts";
+import type { AdminClient, AdminConnect } from "./admin.ts";
 import { readMarker, subdocumentFields } from "./catalog.ts";
 import { anotherProjectWords, planWithAdmin, refusedWith, sourceDatabase } from "./install.ts";
 import { printLine } from "./mongosh.ts";
@@ -32,7 +32,26 @@ const NOTHING: EnginePlan = {
   removes: [],
   keeps: [],
   notes: [],
+  locks: { listed: [] },
 };
+
+/**
+ * How many documents the collection holds, as MongoDB estimates it from the collection's metadata
+ * (`estimatedDocumentCount`'s command, `count` with no query: no document is read), or `unknown`
+ * when the server will not say. A read that fails never stops the plan.
+ */
+async function documentsOf(
+  client: AdminClient,
+  database: string,
+  collection: string,
+): Promise<number | "unknown"> {
+  try {
+    const n = (await client.command(database, { count: collection }))["n"];
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
 
 /** Why a field of a question still in the set stays, in the words Postgres keeps its column with. */
 const KEPT_REASON = "storeProbabilities is off";
@@ -116,6 +135,9 @@ export async function planPrune(
     if (dropped.length === 0) {
       return { ok: true, plan: { ...NOTHING, keeps } };
     }
+    // The `$unset` locks one document at a time and rewrites each that holds a removed field: the
+    // list names the collection with `nothing`, and how many documents it holds.
+    const rows = await documentsOf(client, database, collection);
     return {
       ok: true,
       plan: {
@@ -151,6 +173,7 @@ export async function planPrune(
           }),
         ),
         keeps,
+        locks: { listed: [{ step: "prune", table: label, mode: "nothing", rows }] },
         notes: [
           `Removing these fields writes every document of ${label} that has one, an update each in the oplog: on a large collection, run it when the replica set can take the load.`,
         ],

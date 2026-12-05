@@ -36,6 +36,7 @@ import {
   SUBDOCUMENT,
   serverCode,
   WORKER_USER,
+  whereRefusal,
 } from "../install/index.ts";
 import { databaseOf, plainMessage, subjectOf, tlsVerdict, urlProblem } from "../urls/index.ts";
 import {
@@ -357,13 +358,8 @@ export async function createMongoConnector(
   }
   const { questionSet } = target;
   if (questionSet.where !== undefined) {
-    // The filter is SQL on every other engine; asking every document instead would spend on the
-    // records the operator meant to leave out.
-    throw new EngineRefusal({
-      code: "where-unsupported",
-      message: `the source ${target.source} has a where filter, and a MongoDB source cannot apply one yet: it is SQL, which MongoDB does not run`,
-      fix: "remove where from the source in facetdb.config.ts, or keep the records it would leave out in another collection",
-    });
+    // The words `facetdb migrate` refuses it with: the two never disagree.
+    throw new EngineRefusal(whereRefusal(target.source));
   }
   const database = workerDatabase(target, url);
   const label = `${database}.${collection}`;

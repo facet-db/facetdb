@@ -1,6 +1,8 @@
 export {
+  ADMIN_CONNECT_TIMEOUT_MS,
   type AdminClient,
   type AdminConnect,
+  adminClientOptions,
   connectAdmin,
   driverFloor,
   SERVER_FLOOR,
@@ -9,8 +11,8 @@ export {
   serverCode,
 } from "./admin.ts";
 export { type HeldPrivilege, refusedHere } from "./catalog.ts";
-export { belowFloor, planInstall, sourceDatabase } from "./install.ts";
-export { covers, rightsInWords } from "./login.ts";
+export { belowFloor, planInstall, sourceDatabase, whereRefusal } from "./install.ts";
+export { changePasswordStep, covers, rightsInWords } from "./login.ts";
 export {
   type CommandDocument,
   type CommandValue,

@@ -7,8 +7,10 @@ import type {
   RunOptions,
   RunResult,
 } from "@facetdb/core";
-import { adminUrlRefusal, plainMessage, tlsVerdict } from "../urls/index.ts";
+import { MongoNetworkTimeoutError, MongoServerSelectionError } from "mongodb";
+import { adminUrlRefusal, hostsOf, plainMessage, tlsVerdict } from "../urls/index.ts";
 import {
+  ADMIN_CONNECT_TIMEOUT_MS,
   type AdminClient,
   type AdminConnect,
   driverFloor,
@@ -40,6 +42,43 @@ import { WORKER_USER } from "./objects.ts";
  * admin (Atlas keeps them to its own pages), the run stops there, and its refusal's fix and its
  * notes carry the steps to make them by hand.
  */
+
+/**
+ * Whether the driver gave up waiting for a server: its server selection, which the admin connection
+ * bounds at 10 seconds, or a socket's connect timing out, told by the driver's error classes on the
+ * error or its causes, never by its words.
+ */
+function noAnswer(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
+    if (
+      current instanceof MongoServerSelectionError ||
+      current instanceof MongoNetworkTimeoutError
+    ) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
+/**
+ * A run stopped by a server that did not answer, in FacetDB's words: what stays, and the command
+ * that finishes it, since a replica set choosing a primary answers again in seconds.
+ */
+function noAnswerRefusal(url: string, plan: EnginePlan, ranBefore: boolean): Refusal {
+  const command =
+    plan.confirm !== undefined
+      ? "facetdb uninstall"
+      : plan.removes.length > 0
+        ? "facetdb migrate --prune"
+        : "facetdb migrate";
+  return {
+    code: "server-no-answer",
+    message: `the MongoDB server at ${hostsOf(url)} did not answer within ${ADMIN_CONNECT_TIMEOUT_MS / 1000} seconds; ${ranBefore ? "the commands before it ran and stay" : "nothing was changed"}`,
+    fix: `a replica set may be choosing a primary: run ${command} again`,
+  };
+}
 
 /** What a run says when it reaches the plan's `secret` statement without a password. */
 const NO_PASSWORD: Refusal = {
@@ -285,9 +324,11 @@ export async function runPlan(
     return {
       ran: done,
       stopped:
-        floor === undefined
-          ? { at, error: plainMessage(error, secrets) }
-          : { at, refusal: belowFloor(url, floor) },
+        floor !== undefined
+          ? { at, refusal: belowFloor(url, floor) }
+          : noAnswer(error)
+            ? { at, refusal: noAnswerRefusal(url, plan, done.length > 0) }
+            : { at, error: plainMessage(error, secrets) },
       removed: [],
       notes: [],
     };

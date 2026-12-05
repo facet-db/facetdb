@@ -73,10 +73,13 @@ export type FakeDatabaseState = {
   readonly idTypes: Map<string, readonly string[]>;
   /** Per collection, its options as `listCollections` reports them (a validator among them). */
   readonly options: Map<string, Readonly<Record<string, unknown>>>;
+  /** Per collection, how many documents it holds, as `count` with no query estimates it. */
+  readonly sizes: Map<string, number>;
 };
 
 function emptyDatabase(): FakeDatabaseState {
   return {
+    sizes: new Map(),
     collections: new Map(),
     markers: new Map(),
     indexes: new Map(),
@@ -280,6 +283,14 @@ export class FakeMongo {
     return this;
   }
 
+  /** How many documents a collection holds, as MongoDB's estimate (`count` with no query) says. */
+  size(database: string, collection: string, documents: number): this {
+    const state = this.database(database);
+    state.collections.set(collection, state.collections.get(collection) ?? "collection");
+    state.sizes.set(collection, documents);
+    return this;
+  }
+
   /** A collection's options (`validator`, `validationLevel`, `validationAction`). */
   collectionOptions(
     database: string,
@@ -458,6 +469,11 @@ export class FakeMongo {
         }
         state.collections.set(collection, "collection");
         return { ok: 1 };
+      }
+      case "count": {
+        // `estimatedDocumentCount`'s command, with no query: the collection's size, 0 when absent.
+        const collection = name(target, commandName);
+        return { n: state.sizes.get(collection) ?? 0, ok: 1 };
       }
       case "createIndexes":
         return this.createIndexes(

@@ -20,6 +20,7 @@ import {
   score,
   toProjectJson,
 } from "./index.ts";
+import { connectionIssues } from "./schema.ts";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 const packageDir = join(fixtures, "..", "..", "..");
@@ -897,6 +898,74 @@ describe("what the schema refuses", () => {
     if (!onApi.ok) {
       expect(onApi.issues.map((issue) => issue.path)).toEqual(["sources[0].capture"]);
     }
+  });
+
+  it("refuses where on a MongoDB source at load, and keeps it on a Postgres one", () => {
+    const issuesOf = (overrides: Partial<SourceInput>, filtered = true) => {
+      const parsed = parseProjectConfig(
+        facetdb(
+          valid({
+            api: false,
+            table: "orders",
+            ...(filtered ? { where: "status = 'open'" } : {}),
+            ...overrides,
+          }),
+        ),
+      );
+      return parsed.ok ? [] : parsed.issues.map((issue) => `${issue.path}: ${issue.message}`);
+    };
+    const refused =
+      "sources[0].where: a MongoDB source cannot apply where yet: it is SQL, which MongoDB does not run; remove where, or keep the records it would leave out in another collection";
+    expect(issuesOf({ database: "mongodb://app:s3cret@db.example.com/shop" })).toEqual([refused]);
+    expect(issuesOf({ database: "mongodb+srv://app:s3cret@cluster0.example.net/shop" })).toEqual([
+      refused,
+    ]);
+    // The SQL engines run it: kept.
+    expect(issuesOf({ database: CONNECTION })).toEqual([]);
+    expect(issuesOf({ database: "mongodb://app:s3cret@db.example.com/shop" }, false)).toEqual([]);
+    // The words name no part of the connection string.
+    expect(refused).not.toContain("s3cret");
+
+    // A string the loader reads from env("X") after the schema ran is judged then (load.ts).
+    const kept = parseProjectConfig(
+      facetdb(valid({ api: false, table: "orders", where: "x", database: CONNECTION })),
+    );
+    if (!kept.ok) {
+      throw new Error("a where on a Postgres source loads");
+    }
+    const [source] = kept.config.sources;
+    if (source === undefined) {
+      throw new Error("the config has its source");
+    }
+    expect(
+      connectionIssues([{ ...source, database: "mongodb://app:s3cret@db.example.com/shop" }]).map(
+        (issue) => `${issue.path}: ${issue.message}`,
+      ),
+    ).toEqual([refused]);
+    expect(connectionIssues([{ ...source, database: CONNECTION }])).toEqual([]);
+
+    // The project JSON's import reads the variable first.
+    const json = toProjectJson(facetdb(valid()));
+    const fromEnv = (url: string) =>
+      messagesOf(() =>
+        fromProjectJson(
+          {
+            ...json,
+            sources: [
+              {
+                ...json.sources[0],
+                api: false,
+                table: "orders",
+                database: { env: "ORDERS_URL" },
+                where: "status = 'open'",
+              },
+            ],
+          },
+          { ORDERS_URL: url },
+        ),
+      );
+    expect(fromEnv("mongodb://app:s3cret@db.example.com/shop")).toEqual([refused]);
+    expect(fromEnv(CONNECTION)).toEqual([]);
   });
 
   it("refuses a lastChanged that is not a column's name or false, and lastChanged on an API source", () => {

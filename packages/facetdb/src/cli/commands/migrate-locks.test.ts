@@ -494,6 +494,74 @@ describe("a whole database's lock (SQLite and libSQL)", () => {
   });
 });
 
+/** The header over MongoDB's steps, which lock no collection. */
+const DOCUMENT_HEADER =
+  "Locks (MongoDB locks one document at a time: the application reads and writes meanwhile):";
+
+describe("a collection MongoDB's steps lock nothing on", () => {
+  const plan = (step: "install" | "prune", rows: PlanLock["rows"] | undefined): EnginePlan => ({
+    statements:
+      rows === undefined ? [] : [{ database: "source", purpose: "columns", text: "db.x" }],
+    transactional: false,
+    removes: [],
+    keeps: [],
+    notes: [],
+    locks: {
+      listed: rows === undefined ? [] : [{ step, table: "app.listings", mode: "nothing", rows }],
+    },
+  });
+  const section = (prune: PlanLock["rows"] | undefined, install: PlanLock["rows"] | undefined) =>
+    lockSection(
+      { listed: [] },
+      [{ source: "listings", prune: plan("prune", prune), install: plan("install", install) }],
+      "mongodb",
+    );
+
+  it("an install locks nothing on the collection; a prune rewrites each document holding a removed field", () => {
+    expect(section(1_240, "none")).toEqual([
+      DOCUMENT_HEADER,
+      "  prune of listings: rewrites every document of app.listings that holds a removed field; it holds about 1,240 documents",
+      "  install of listings: locks nothing on app.listings",
+    ]);
+  });
+
+  it.each([
+    [0, "it holds no documents"],
+    [1, "it holds about 1 document"],
+    [2_500_000, "it holds about 2.5M documents"],
+    ["unknown", "its size is not known"],
+  ] as const)("a prune of a collection of %s: %s", (rows, words) => {
+    expect(section(rows, undefined)[1]).toBe(
+      `  prune of listings: rewrites every document of app.listings that holds a removed field; ${words}`,
+    );
+  });
+
+  it("a plan with nothing to run lists nothing: none at all says none", () => {
+    expect(section(undefined, undefined)).toEqual(["Locks: none."]);
+  });
+
+  it("the Postgres store's header stays above its own lines, MongoDB's above the source's", () => {
+    const made: PlanLock = {
+      step: "store",
+      table: "facetdb.decisions",
+      mode: "no writes",
+      rows: 240,
+    };
+    expect(
+      lockSection(
+        { listed: [made] },
+        [{ source: "listings", prune: undefined, install: plan("install", "none") }],
+        "mongodb",
+      ),
+    ).toEqual([
+      HEADER,
+      "  store step, facetdb.decisions: blocks writes until the store step ends; about 240 rows (Postgres's estimate)",
+      DOCUMENT_HEADER,
+      "  install of listings: locks nothing on app.listings",
+    ]);
+  });
+});
+
 describe("migrate on a SQLite file prints the file's lock", () => {
   let app: TemporaryDatabase;
 

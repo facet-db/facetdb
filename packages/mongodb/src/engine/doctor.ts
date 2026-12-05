@@ -18,6 +18,7 @@ import {
 } from "../connector/index.ts";
 import {
   belowFloor,
+  changePasswordStep,
   covers,
   driverFloor,
   type HeldPrivilege,
@@ -30,12 +31,15 @@ import {
   rightsInWords,
   SERVER_FLOOR,
   type ServerDocument,
+  serverCode,
   WORKER_USER,
   workerPrivileges,
 } from "../install/index.ts";
 import {
   databaseOf,
   hostsOf,
+  loginDatabaseOf,
+  onAtlas,
   parseConnectionString,
   plainMessage,
   subjectOf,
@@ -103,6 +107,48 @@ const FAR_MS = 100;
 
 /** Below this many hours of oplog, a worker stopped over a weekend would reconcile. */
 const SHORT_OPLOG_HOURS = 24;
+
+/**
+ * How long doctor's connection waits for a server, in seconds, when the CLI names no bound (as
+ * Postgres's `DOCTOR_CONNECT_TIMEOUT_S`): its server selection and each socket's connect, where the
+ * driver's selection waits 30, so a server that does not answer fails within the CLI's 10-second
+ * step and no connection outlives the run.
+ */
+export const DOCTOR_CONNECT_TIMEOUT_S = 10;
+
+/** MongoDB's `AuthenticationFailed`: the server refused the login's user or password. */
+const AUTHENTICATION_FAILED = 18;
+
+/**
+ * Whether the server refused the password of a string that logs in as the worker login, read on the
+ * driver's error and its causes (a boundary): the login exists with another password, which migrate
+ * never changes.
+ */
+function workerPasswordRefused(error: unknown, url: string): boolean {
+  if (parseConnectionString(url)?.user !== WORKER_USER) {
+    return false;
+  }
+  let current = error;
+  for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
+    if (serverCode(current) === AUTHENTICATION_FAILED) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
+/**
+ * Doctor's fix when the server refuses the worker login (code 18), in this order: MongoDB answers
+ * 18 alike for a wrong password, a login that does not exist and a wrong `authSource`, so the
+ * string comes first; and facetdb_worker serves every collection installed in its database, so a
+ * new password on the server must then reach every source that logs in as it. No password and no
+ * connection string is in the words.
+ */
+function refusedPasswordFix(subject: string, url: string): string {
+  const database = loginDatabaseOf(url);
+  return `check the worker password in ${subject}, and its authSource if ${WORKER_USER} is a user of another database; if ${WORKER_USER} does not exist yet, run facetdb migrate; to give ${WORKER_USER} the password in ${subject} instead, ${changePasswordStep(database, onAtlas(url))}; every other source that logs in as ${WORKER_USER} of ${database} then needs that password in its connection string`;
+}
 
 const ok = (name: string, detail: string): DoctorCheck => ({ name, status: "ok", detail });
 const fail = (name: string, detail: string, fix: string): DoctorCheck => ({
@@ -516,6 +562,7 @@ export async function doctorChecks(
     forceTls: verdict.kind === "ok" && verdict.forceTls,
     maxConnections: 1,
     maxAwaitMs: AWAIT_MS,
+    connectTimeoutMs: (deps.connectTimeoutSeconds ?? DOCTOR_CONNECT_TIMEOUT_S) * 1000,
   });
   // What passed so far, so a check that throws is that check's failure, the ones before it kept.
   const checks: DoctorCheck[] = [];
@@ -532,7 +579,9 @@ export async function doctorChecks(
               ...fail(
                 "database",
                 `"${target.source}": ${where}/${database} could not be reached as the worker login: ${said(error)}`,
-                `check the host, the database and the worker password in ${subject}, and that the server lets this machine connect`,
+                workerPasswordRefused(error, url)
+                  ? refusedPasswordFix(subject, url)
+                  : `check the host, the database and the worker password in ${subject}, and that the server lets this machine connect`,
               ),
               unreachable: true as const,
             }
@@ -558,10 +607,11 @@ export async function doctorChecks(
       ),
     );
     if (session.roundTripMs > FAR_MS) {
+      // Postgres's words, so every engine's doctor says distance one way.
       checks.push(
         warn(
           "distance",
-          `${where} is ${session.roundTripMs} ms away; every record costs a few round trips, so run the worker within ${FAR_MS} ms of the database`,
+          `the database answers in ${session.roundTripMs} ms; run the worker in the same region for fast answers`,
         ),
       );
     }

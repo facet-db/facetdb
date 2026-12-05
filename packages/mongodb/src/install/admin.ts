@@ -1,4 +1,4 @@
-import { MongoClient } from "mongodb";
+import { MongoClient, type MongoClientOptions } from "mongodb";
 
 /**
  * The admin connection: what the plans read and `run` sends through the mongodb driver, and nothing
@@ -29,9 +29,25 @@ export type AdminClient = {
  */
 export type AdminConnect = (url: string, options: { readonly forceTls: boolean }) => AdminClient;
 
+/**
+ * How long the admin connection waits for a server to answer: its server selection and each
+ * socket's connect end after 10 seconds, where the driver's own selection waits 30, so a server
+ * that does not answer stops `facetdb migrate` and `facetdb uninstall` within that.
+ */
+export const ADMIN_CONNECT_TIMEOUT_MS = 10_000;
+
+/** The driver's options of an admin connection: `tls: true` when `forceTls`, and the 10-second waits. */
+export function adminClientOptions(forceTls: boolean): MongoClientOptions {
+  return {
+    serverSelectionTimeoutMS: ADMIN_CONNECT_TIMEOUT_MS,
+    connectTimeoutMS: ADMIN_CONNECT_TIMEOUT_MS,
+    ...(forceTls ? { tls: true } : {}),
+  };
+}
+
 /** The admin connection over the mongodb driver; it connects on its first command. */
 export const connectAdmin: AdminConnect = (url, options) => {
-  const client = new MongoClient(url, options.forceTls ? { tls: true } : {});
+  const client = new MongoClient(url, adminClientOptions(options.forceTls));
   return {
     command: (database, command) => client.db(database).command(command),
     listCollections: (database, filter) =>

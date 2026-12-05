@@ -130,6 +130,30 @@ export function byHandFix(database: string, collection: string): string {
   return byHandSteps(database, collection).join(" ");
 }
 
+/**
+ * How a worker login FacetDB found gets the password `subject` holds, as the other engines say it:
+ * the admin's mongosh line, whose `passwordPrompt()` asks for the password, so no password is ever
+ * in the words; on Atlas, which refuses that command, its page.
+ */
+function changePasswordWords(subject: string, loginDatabase: string, atlas: boolean): string {
+  return `if ${subject} holds another one, ${changePasswordStep(loginDatabase, atlas)}`;
+}
+
+/**
+ * The step that gives the worker login the password the operator holds ("it", "that password"):
+ * the admin's mongosh line, or on Atlas its page.
+ */
+export function changePasswordStep(loginDatabase: string, atlas: boolean): string {
+  return atlas
+    ? `set it as ${WORKER_USER}'s password on Atlas's Database Access page (Edit, then Edit Password)`
+    : `run db.getSiblingDB(${JSON.stringify(loginDatabase)}).changeUserPassword(${JSON.stringify(WORKER_USER)}, passwordPrompt()) in mongosh as the admin and type that password when it asks`;
+}
+
+/** The note of a worker login the plan found: it keeps its password, and how to change it. */
+function foundNote(subject: string, loginDatabase: string, atlas: boolean): string {
+  return `The worker login ${WORKER_USER} exists already and keeps its password; ${changePasswordWords(subject, loginDatabase, atlas)}.`;
+}
+
 /** What the plan says when the server will not show its users and roles to the admin. */
 export function unseenNotes(database: string, collection: string): readonly string[] {
   return [
@@ -161,6 +185,8 @@ export function loginPart(options: {
   readonly subject: string;
   /** The database's installed collections (its markers): their roles' rights are FacetDB's too. */
   readonly installed: readonly string[];
+  /** Whether the server is an Atlas cluster, whose users change on its pages only. */
+  readonly atlas: boolean;
 }): LoginPart {
   const { database, collection, role, login } = options;
   if (role.kind === "hidden" || login.kind === "hidden") {
@@ -168,8 +194,14 @@ export function loginPart(options: {
   }
   const needed = workerPrivileges(database, collection);
   const name = workerRole(collection);
+  // A login found keeps its password (other projects may share it), and the plan says so.
   const notes =
-    login.kind === "found" ? excessNotes(login.value, database, collection, options.installed) : [];
+    login.kind === "found"
+      ? [
+          foundNote(options.subject, login.value.db, options.atlas),
+          ...excessNotes(login.value, database, collection, options.installed),
+        ]
+      : [];
   // A login in admin, Atlas's place for every user, that already has every right through roles
   // FacetDB did not make (made by hand from `byHandSteps`) needs nothing more: making the role
   // there would only be refused. A login in the source's database gets FacetDB's role whatever

@@ -484,7 +484,19 @@ describe.skipIf(skipUnless("MONGODB_URL"))("the connector on MONGODB_URL", () =>
     });
     expect(again).toEqual({
       ok: true,
-      plan: { statements: [], transactional: false, removes: [], keeps: [], notes: [] },
+      plan: {
+        statements: [],
+        transactional: false,
+        removes: [],
+        keeps: [],
+        locks: { listed: [] },
+        // The login the install made is found, and keeps its password.
+        notes: [
+          expect.stringContaining(
+            "The worker login facetdb_worker exists already and keeps its password",
+          ),
+        ],
+      },
     });
     const worker = new MongoClient(made.urls.worker);
     try {

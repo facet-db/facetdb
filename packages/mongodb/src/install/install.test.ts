@@ -5,6 +5,7 @@ import { planInstall } from "./install.ts";
 import {
   ADMIN,
   deps,
+  foundLogin,
   freshServer,
   installedServer,
   installOptions,
@@ -183,7 +184,8 @@ describe("the listings install plan", () => {
       transactional: false,
       removes: [],
       keeps: [],
-      notes: [],
+      locks: { listed: [] },
+      notes: [foundLogin()],
     });
     expect(renderScript(again)).toBe("");
     // An installed collection needs no password: the login is there.
@@ -516,7 +518,8 @@ describe("the worker login", () => {
       transactional: false,
       removes: [],
       keeps: [],
-      notes: [],
+      locks: { listed: [] },
+      notes: [foundLogin()],
     });
   });
 
@@ -587,7 +590,7 @@ describe("the Atlas path: MongoDB refuses the role and the login to the admin", 
       .user("admin", "facetdb_worker", [{ role: "facetdb_worker_listings", db: "admin" }]);
     const again = planOf(await planInstall(server.connect, target(), ADMIN, installOptions));
     expect(again.statements).toEqual([]);
-    expect(again.notes).toEqual([]);
+    expect(again.notes).toEqual([foundLogin("admin")]);
   });
 });
 
