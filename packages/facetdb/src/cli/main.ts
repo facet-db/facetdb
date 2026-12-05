@@ -116,6 +116,9 @@ const clock: Clock = {
       }, ms);
       signal?.addEventListener("abort", ended, { once: true });
     }),
+  // The polling lease's second clock, which no wall-clock step moves; it stands still while the
+  // host sleeps, when `now` jumps instead (CLOCK_MONOTONIC on Linux).
+  monotonic: () => performance.now(),
 };
 
 /**
@@ -457,10 +460,11 @@ export function processDeps(
   const workspace = diskWorkspace(projectDir, env);
   // The store's cursors for an engine's connector, opened only when the connector first needs them,
   // through the same pools (the worker's store pool is borrowed), closed with it: MongoDB's resume
-  // token, Change Tracking's version, a polling source's queued mark.
+  // token, Change Tracking's version, a polling source's queued mark and its lease, so one worker
+  // polls it at a time.
   const storeCursors = async ({ allowInsecure }: { readonly allowInsecure: boolean }) => {
     const store = await deps.store({ allowInsecure });
-    return { cursors: store.cursors, close: () => store.close() };
+    return { cursors: store.cursors, leases: store.pollingLeases, close: () => store.close() };
   };
   const deps: CliDeps = {
     io: processIo(output),

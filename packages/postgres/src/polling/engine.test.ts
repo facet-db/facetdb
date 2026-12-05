@@ -9,7 +9,12 @@ import {
   type RecordDecision,
 } from "@facetdb/core";
 import { FakeClock } from "@facetdb/core/testing";
-import { type OpenCursors, pollingEngine, queuedMarkRun } from "@facetdb/sql-polling";
+import {
+  type OpenCursors,
+  pollingEngine,
+  pollingLeaseRun,
+  queuedMarkRun,
+} from "@facetdb/sql-polling";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createPostgresEngine } from "../engine/index.ts";
 import type { SqlConnect } from "../sql/index.ts";
@@ -52,6 +57,16 @@ const PASSWORD = "a-long-random-password";
 const LOGIN_CREATED =
   "the worker login facetdb_worker does not exist yet: the install creates it with the password in LISTINGS_URL";
 const clock = new FakeClock(10_000_000);
+
+/** A clock whose every wait stays open: a watch parked in it polls no more. Says when it parks. */
+class ParkedClock extends FakeClock {
+  parked: () => void = () => undefined;
+
+  override sleep(): Promise<void> {
+    this.parked();
+    return new Promise(() => undefined);
+  }
+}
 /** What the engine warned of (the hourly scan), through `open`'s warn. */
 const warnings: string[] = [];
 const deps: OpenOptions = {
@@ -95,6 +110,7 @@ const storeCursors: OpenCursors = async () => {
   storeDoor.opens += 1;
   return {
     cursors: store.cursors,
+    leases: store.pollingLeases,
     close: async () => {
       storeDoor.closes += 1;
       await store.close();
@@ -623,7 +639,7 @@ describe("the polling engine's open and doctor on Postgres, as the worker login"
     }
     const opens = storeDoor.opens;
     const closes = storeDoor.closes;
-    const running = await worker.open(target(), WORKER_URL, deps);
+    const running = await worker.open(target(), WORKER_URL, { ...deps, workerId: "worker-1" });
     // Nothing opens the store until the connector needs it.
     expect(storeDoor.opens).toBe(opens);
     const iterator = running.watch()[Symbol.asyncIterator]();
@@ -648,18 +664,89 @@ describe("the polling engine's open and doctor on Postgres, as the worker login"
       await world.client.query("select done from facetdb.cursors where run = $1", [run]),
     ).toEqual([{ done: true }]);
     // The mark is one of the source's resume rows: its uninstall takes it, with or without --purge.
+    // So is the running worker's lease, which its close lets go of.
+    const lease = pollingLeaseRun("proj_listings", "listings");
     expect(
       await readResumeRows(world.client.query, sourceIdOf("proj_listings", "listings")),
-    ).toEqual([run]);
+    ).toEqual([lease, run]);
+    expect(
+      await world.client.query(
+        `select cursor::jsonb ->> 'worker' as worker, cursor::jsonb ->> 'holder' like 'worker-1/%' as mine,
+                done from facetdb.cursors where run = $1`,
+        [lease],
+      ),
+    ).toEqual([{ worker: "worker-1", mine: true, done: true }]);
 
     // Neither record's updated_at moved; the next poll reads the mark and the table whole.
     expect(await iterator.next()).toEqual({ done: false, value: ["1"] });
     expect(await running.claim(10)).toEqual(["1"]);
     await running.release(["1"]);
     await running.close();
+    expect(
+      await readResumeRows(world.client.query, sourceIdOf("proj_listings", "listings")),
+    ).toEqual([run]);
     expect(await iterator.next()).toEqual({ done: true, value: undefined });
     expect(storeDoor.opens - opens).toBe(2);
     expect(storeDoor.closes - closes).toBe(2);
+  });
+
+  it("@timing hands what a worker waiting for the lease queues to the one that holds it, through the store's lease and queued mark", async () => {
+    await createListings();
+    await migrate();
+    for (const [key, seconds] of [
+      ["1", 1_700_000_000],
+      ["2", 1_700_000_001],
+    ] as const) {
+      await world.client.query(
+        "insert into public.listings (id, title, updated_at) values ($1, 'a bike', to_timestamp($2))",
+        [key, seconds],
+      );
+    }
+    const running = await worker.open(target(), WORKER_URL, { ...deps, workerId: "worker-1" });
+    const iterator = running.watch()[Symbol.asyncIterator]();
+    expect(await iterator.next()).toEqual({ done: false, value: ["1", "2"] });
+    const decided: RecordDecision = {
+      decisions: { is_scam: { kind: "decided", value: false, probabilityOrConfidence: 0.9 } },
+      status: "done",
+    };
+    for (const key of await running.claim(10)) {
+      const { rows } = await running.read([key]);
+      expect(await running.write(key, decided, rows[0]?.hash ?? "")).toEqual({ written: true });
+      await running.ack([key]);
+    }
+
+    // A second worker of the source (its studio runs a whole-set backfill through its own loop's
+    // connector): its watch runs and waits for the lease, parked in its wait.
+    const standbyClock = new ParkedClock(10_000_000);
+    const parked = new Promise<void>((resolve) => {
+      standbyClock.parked = resolve;
+    });
+    const standby = await worker.open(target(), WORKER_URL, {
+      ...deps,
+      clock: standbyClock,
+      workerId: "worker-2",
+    });
+    void standby
+      .watch()
+      [Symbol.asyncIterator]()
+      .next()
+      .catch(() => undefined);
+    await parked;
+    expect(warnings).toEqual([
+      "public.listings is polled by another worker (worker-1); one worker polls a table at a time, so this one asks none of its records. A worker left running takes over within 2 minutes of the other stopping.",
+    ]);
+    expect(await standby.enqueue(["1"])).toEqual(["1"]);
+    expect(await standby.claim(10)).toEqual([]);
+
+    // The holder polls by updated_at, which the queueing never moved: the mark makes it read whole.
+    expect(await iterator.next()).toEqual({ done: false, value: ["1"] });
+    expect(await running.claim(10)).toEqual(["1"]);
+    await running.release(["1"]);
+    await standby.close();
+    await running.close();
+    expect(
+      await readResumeRows(world.client.query, sourceIdOf("proj_listings", "listings")),
+    ).toEqual([queuedMarkRun("proj_listings", "listings")]);
   });
 
   it("@timing opens a connector that reads the whole table hourly without a column to poll by, and warns once", async () => {

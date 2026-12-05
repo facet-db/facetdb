@@ -9,6 +9,8 @@ export {
 } from "./dialect-suite.ts";
 // The store's cursors in memory, for the queued mark.
 export { type MemoryCursors, memoryCursors } from "./memory-cursors.ts";
+// The store's polling leases in memory, over a test's clock.
+export { type MemoryLeases, memoryLeases } from "./memory-leases.ts";
 export {
   PLAIN_COLUMNS,
   PLAIN_KEY,

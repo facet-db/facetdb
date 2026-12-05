@@ -37,6 +37,7 @@ import {
   unreadableStateRefusal,
 } from "../install/index.ts";
 import { booleanBind, booleanRead, currentColumns, currentRow } from "./current.ts";
+import { createLeaseKeeper, LEASE_WAIT_MS, type PollingLeaseOptions } from "./polling-lease.ts";
 import { markOf, newQueuedMark, type QueuedMark } from "./queued-mark.ts";
 
 /**
@@ -85,6 +86,14 @@ export type PollingConnectorOptions = {
    * mark. Absent (tools and tests that follow no backfill), nothing is read or saved.
    */
   readonly queuedMark?: QueuedMark;
+  /**
+   * The store's lease on the source, so one worker polls it at a time (`polling-lease.ts`): `watch`
+   * takes it before its first poll and waits while another worker holds it, `claim` claims nothing
+   * without it, and `holdsClaims` tells the worker to ask the model for nothing once it is no
+   * longer certainly this worker's. Absent (tools and tests that run one connector, and `facetdb
+   * backfill`'s, which only queues), no lease is taken.
+   */
+  readonly lease?: PollingLeaseOptions;
   readonly clock: Clock;
   /** Where the no-column warning goes; the composition root passes its logger. */
   readonly warn: (message: string) => void;
@@ -228,6 +237,11 @@ export function createPollingConnector(
   // puts each key in `waiting`, which that loop claims from: no mark is needed then.
   const queuedMark = changedColumn === undefined ? undefined : options.queuedMark;
   let watching = 0;
+  // The source's lease in the store, with or without a last-changed column.
+  const lease =
+    options.lease === undefined
+      ? undefined
+      : createLeaseKeeper({ ...options.lease, clock, warn, label: labelOf(ref) });
 
   // Every column is read as the database's own text, so the hash is over that text; a state field
   // by its type where the dialect reads some types otherwise (an Oracle CLOB, whole).
@@ -512,9 +526,31 @@ export function createPollingConnector(
     // start, by this worker's own clock.
     let markSeen: string | null | undefined;
     let restUntil = 0;
+    // The lease's take count the cursor was read under; another count means this worker took the
+    // lease when it was not certainly its own, so the next poll reads the table whole.
+    let leaseTaken = lease?.taken() ?? 0;
     watching += 1;
     try {
       while (!isClosing()) {
+        // No poll without the lease. Another worker holds it: ask again after a wait, reading
+        // nothing of the table meanwhile. A store that cannot be reached is a failed poll.
+        let held: boolean;
+        try {
+          held = lease === undefined || (await lease.hold());
+        } catch (error) {
+          if (isClosing()) {
+            return;
+          }
+          throw error;
+        }
+        if (!held) {
+          await clock.sleep(LEASE_WAIT_MS);
+          continue;
+        }
+        if (lease !== undefined && lease.taken() !== leaseTaken) {
+          leaseTaken = lease.taken();
+          cursor = null;
+        }
         let polled: { keys: RecordKey[]; cursor: string | null };
         try {
           // One store read per poll, before the table's: a mark saved after an `enqueue`'s
@@ -694,6 +730,83 @@ export function createPollingConnector(
     }
   }
 
+  /** Whether this connector may keep keys in its own queue: it holds the lease, or has none. */
+  const asksItself = (): boolean => lease === undefined || lease.holds();
+
+  /** `enqueue`: the keys queued in the table, and here or for the lease's holder. */
+  async function queue(keys: readonly RecordKey[]): Promise<readonly RecordKey[]> {
+    // A key this worker holds is left whole, as a jobs table's `on conflict do nothing` leaves a
+    // claimed job: the loop's write stores the hash it answered at.
+    const wanted = [...new Set(keys)].filter((key) => !claimed.has(key));
+    const hash = dialect.quoteIdent(STATE_HASH_COLUMN);
+    // Every wanted key is held from a claim, at once, before the first await, and let go of chunk
+    // by chunk as its update returns: no key of the call is claimed, written and acked while its
+    // update runs (its fresh hash put in capitals after the write would have it asked again), so
+    // each one goes to `waiting` after, and is asked once, for its state then.
+    hold(wanted);
+    let held = wanted;
+    // Whether any chunk's update committed, and the failure that ended the call.
+    let committed = false;
+    let failure: { readonly error: unknown } | undefined;
+    try {
+      for (const chunk of inChunks(wanted, dialect.maxInList)) {
+        // The stored hash is the queue's durable half: written in capitals (core's `stateHash`
+        // is lowercase hex, so the mark differs from any hash the poll computes and the old hash
+        // still reads), the record is re-found by the first poll of any later worker, as a
+        // changed row is, and a change made meanwhile is still told from a record merely queued.
+        // A NULL hash (never answered) stays NULL and is re-found as before. A failed update
+        // queues nothing of its chunk, so a backfill reports it and leaves its page unsaved. No
+        // status moves, then or after a restart: the poll marks pending only a change or a
+        // record with no status.
+        await transaction((query) =>
+          query(
+            `update ${table} set ${hash} = upper(${hash}) where ${keyColumn} ${dialect.inList(chunk.length)}`,
+            chunk,
+          ),
+        );
+        committed = true;
+        held = held.slice(chunk.length);
+        unhold(chunk);
+        // Held since the call began, so none of the chunk is claimed: each one waits, here when
+        // this connector asks itself, else for the connector that holds the lease.
+        if (asksItself()) {
+          for (const key of chunk) {
+            waiting.add(key);
+          }
+        }
+      }
+    } catch (error) {
+      failure = { error };
+    } finally {
+      // A failed chunk lets go of its keys and of every later chunk's: nothing stays held.
+      unhold(held);
+    }
+    // Once per call, after every update that committed, a new mark tells a worker already running
+    // on the source (another process: this connector's own running watch claims from `waiting`) to
+    // read the table whole once. A call whose first update failed queued nothing and saves none;
+    // one that failed after a chunk committed saves one for that chunk, then fails as it would
+    // have. A mark that cannot be saved fails the call: the records are queued in the table, but a
+    // running worker would not know, so the backfill reports the chunk and leaves its page unsaved,
+    // and its next run queues it again and saves the mark. A mark too whenever this connector does
+    // not certainly hold the lease, read after the updates committed, its own watch running or not:
+    // the holder's next poll reads the table whole. A connector that still certainly holds it at
+    // that moment needs none: no other can take the lease before its certainty ends, and the
+    // takeover's first poll reads the table whole, after these updates.
+    if (committed && queuedMark !== undefined && (watching === 0 || !asksItself())) {
+      try {
+        await queuedMark.cursors.save(queuedMark.run, newQueuedMark(clock.now()));
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure !== undefined) {
+      throw failure.error;
+    }
+    // Every key: marked and waiting (here or for the lease's holder), or held by this worker,
+    // which is asking it.
+    return keys;
+  }
+
   /**
    * The record's own columns; a row whose status FacetDB never set (it never saw it) is absent.
    * Keys compare as text, as `explain` does, so a key the column's type cannot hold is absent, not
@@ -815,71 +928,28 @@ export function createPollingConnector(
     write,
     current,
     scan,
-    async enqueue(keys) {
-      // A key this worker holds is left whole, as a jobs table's `on conflict do nothing` leaves a
-      // claimed job: the loop's write stores the hash it answered at.
-      const wanted = [...new Set(keys)].filter((key) => !claimed.has(key));
-      const hash = dialect.quoteIdent(STATE_HASH_COLUMN);
-      // Every wanted key is held from a claim, at once, before the first await, and let go of chunk
-      // by chunk as its update returns: no key of the call is claimed, written and acked while its
-      // update runs (its fresh hash put in capitals after the write would have it asked again), so
-      // each one goes to `waiting` after, and is asked once, for its state then.
-      hold(wanted);
-      let held = wanted;
-      // Whether any chunk's update committed, and the failure that ended the call.
-      let committed = false;
-      let failure: { readonly error: unknown } | undefined;
-      try {
-        for (const chunk of inChunks(wanted, dialect.maxInList)) {
-          // The stored hash is the queue's durable half: written in capitals (core's `stateHash`
-          // is lowercase hex, so the mark differs from any hash the poll computes and the old hash
-          // still reads), the record is re-found by the first poll of any later worker, as a
-          // changed row is, and a change made meanwhile is still told from a record merely queued.
-          // A NULL hash (never answered) stays NULL and is re-found as before. A failed update
-          // queues nothing of its chunk, so a backfill reports it and leaves its page unsaved. No
-          // status moves, then or after a restart: the poll marks pending only a change or a
-          // record with no status.
-          await transaction((query) =>
-            query(
-              `update ${table} set ${hash} = upper(${hash}) where ${keyColumn} ${dialect.inList(chunk.length)}`,
-              chunk,
-            ),
-          );
-          committed = true;
-          held = held.slice(chunk.length);
-          unhold(chunk);
-          // Held since the call began, so none of the chunk is claimed: each one waits.
-          for (const key of chunk) {
-            waiting.add(key);
+    enqueue: queue,
+    async claim(limit) {
+      // Nothing is claimed without the lease. The in-process queue goes to the table: every key in
+      // it (a release or an ack of a claim this connector held, a key its own `enqueue` put there
+      // while it held the lease) is queued in the table and the mark saved, so the connector that
+      // holds the lease asks it, whatever its stored hash says. Back in the in-process queue if
+      // that fails, for the next claim.
+      if (lease !== undefined && !(await lease.hold())) {
+        const orphans = [...waiting];
+        waiting.clear();
+        if (orphans.length > 0) {
+          try {
+            await queue(orphans);
+          } catch (error) {
+            for (const key of orphans) {
+              waiting.add(key);
+            }
+            throw error;
           }
         }
-      } catch (error) {
-        failure = { error };
-      } finally {
-        // A failed chunk lets go of its keys and of every later chunk's: nothing stays held.
-        unhold(held);
+        return [];
       }
-      // Once per call, after every update that committed, a new mark tells a worker already running
-      // on the source (another process: this connector's own running watch claims from `waiting`)
-      // to read the table whole once. A call whose first update failed queued nothing and saves
-      // none; one that failed after a chunk committed saves one for that chunk, then fails as it
-      // would have. A mark that cannot be saved fails the call: the records are queued in the
-      // table, but a running worker would not know, so the backfill reports the chunk and leaves
-      // its page unsaved, and its next run queues it again and saves the mark.
-      if (committed && queuedMark !== undefined && watching === 0) {
-        try {
-          await queuedMark.cursors.save(queuedMark.run, newQueuedMark(clock.now()));
-        } catch (error) {
-          failure ??= { error };
-        }
-      }
-      if (failure !== undefined) {
-        throw failure.error;
-      }
-      // Every key: marked and waiting, or held by this worker, which is asking it.
-      return keys;
-    },
-    claim(limit) {
       // A key an `enqueue` holds is passed over and stays waiting, for a later claim.
       const taken: RecordKey[] = [];
       for (const key of waiting) {
@@ -894,8 +964,10 @@ export function createPollingConnector(
         waiting.delete(key);
         claimed.add(key);
       }
-      return Promise.resolve(taken);
+      return taken;
     },
+    // Read by the worker before each model request, with no trip to the store.
+    ...(lease === undefined ? {} : { holdsClaims: () => lease.holds() }),
     claimKey(key) {
       if (waiting.has(key) || claimed.has(key) || enqueuing.has(key)) {
         return Promise.resolve(false);
@@ -926,10 +998,21 @@ export function createPollingConnector(
       }
       return Promise.resolve();
     },
-    close() {
+    async close() {
       // A running `watch` ends at its next turn instead of polling a closed connection.
       closing = true;
-      return client.close();
+      // A clean stop lets go of the lease at once, so a waiting worker takes it at its next ask. A
+      // release that fails is said, never thrown: the lease then ends unrenewed.
+      const released = (lease?.release() ?? Promise.resolve()).catch((error: unknown) => {
+        warn(
+          `the polling lease on ${labelOf(ref)} could not be let go of (${error instanceof Error ? error.message : String(error)}); another worker takes over within 2 minutes instead of at once`,
+        );
+      });
+      try {
+        await client.close();
+      } finally {
+        await released;
+      }
     },
   };
 }

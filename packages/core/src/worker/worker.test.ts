@@ -1559,3 +1559,46 @@ describe("the outage policy in the worker", () => {
     expect(test.db.jobs.get("a")).toEqual({ claimedBy: null });
   });
 });
+
+/** A connector whose claims hang on a lease the test can take away (a polling source). */
+class LeasedConnector extends FakeConnector {
+  holding = true;
+
+  holdsClaims(): boolean {
+    return this.holding;
+  }
+}
+
+describe("a connector whose claims hang on a lease", () => {
+  it("sends no request for a claimed record once the lease is no longer certainly held, and releases it", async () => {
+    let connector: LeasedConnector | undefined;
+    // The lease goes while the first record's request is out: the second is never sent.
+    const provider = new ScriptedProvider((_request, call) => {
+      if (call === 1 && connector !== undefined) {
+        connector.holding = false;
+      }
+      return Promise.resolve(response(SURE_YES));
+    });
+    const test = await rig({
+      provider,
+      limits: { ...DEFAULT_WORKER_LIMITS, maxInFlight: 1 },
+      connector: (db) => {
+        connector = new LeasedConnector(db);
+        return connector;
+      },
+    });
+    test.db.edit("a", { body: "first listing" });
+    test.db.edit("b", { body: "second listing" });
+
+    const report = await createWorker(test.deps).runOnce();
+
+    expect(report.claimed).toBe(2);
+    // The request already out is answered, logged and written, guarded by its hash as ever.
+    expect(provider.requests).toHaveLength(1);
+    expect(report.written).toEqual(["a"]);
+    expect(report.failures).toEqual([]);
+    // The other is back in the queue, unasked, for whichever worker holds the lease.
+    expect(test.db.decisionOf("b")).toBeNull();
+    expect(test.db.jobs.get("b")).toEqual({ claimedBy: null });
+  });
+});

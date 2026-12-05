@@ -133,4 +133,11 @@ export type Connector = {
   ack(keys: readonly RecordKey[]): Promise<void>;
   /** Returns claimed keys to the queue for another attempt. */
   release(keys: readonly RecordKey[]): Promise<void>;
+  /**
+   * Whether the keys this worker claimed are still its own to ask, answered at once with no trip to
+   * the database. Only a connector whose claims hang on a lease has it (a polling source, one
+   * worker at a time): false once the lease is no longer certainly this worker's, and the worker
+   * then sends no model request for a claimed record and releases it.
+   */
+  holdsClaims?(): boolean;
 };

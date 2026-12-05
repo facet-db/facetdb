@@ -5,7 +5,7 @@ import {
   lostRun,
   readLostPass,
 } from "@facetdb/core";
-import { newQueuedMark, queuedMarkRun } from "@facetdb/sql-polling";
+import { newQueuedMark, pollingLeaseRun, queuedMarkRun } from "@facetdb/sql-polling";
 import { describe, expect, it } from "vitest";
 import { pgliteClient } from "../sql/index.ts";
 import { createCursorStore } from "./operations.ts";
@@ -192,6 +192,8 @@ describe("a source's resume rows in the store's cursors", () => {
     lostRun(PROJECT, "listings"),
     // A polling source's queued mark.
     queuedMarkRun(PROJECT, "listings"),
+    // A polling source's lease.
+    pollingLeaseRun(PROJECT, "listings"),
   ];
   /** Another source of the project, another project, a project whose id holds a colon, an old key. */
   const OTHERS = [
@@ -211,6 +213,10 @@ describe("a source's resume rows in the store's cursors", () => {
     queuedMarkRun(PROJECT, "orders"),
     queuedMarkRun("another-project", "listings"),
     queuedMarkRun(`${PROJECT}:listings`, "x"),
+    // Likewise for the lease.
+    pollingLeaseRun(PROJECT, "orders"),
+    pollingLeaseRun("another-project", "listings"),
+    pollingLeaseRun(`${PROJECT}:listings`, "x"),
     "all@v1",
   ];
 
@@ -284,6 +290,7 @@ describe("a source's resume rows in the store's cursors", () => {
       "ct:",
       "lost:",
       "polling-queued:",
+      "polling-lease:",
     ]);
     expect(await client.query(`select run from facetdb.cursors where ${NOT_A_RESUME_ROW}`)).toEqual(
       [{ run: "all@v1" }],

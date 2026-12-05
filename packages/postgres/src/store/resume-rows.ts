@@ -1,5 +1,5 @@
 import { BACKFILL_RUN_PREFIX, BACKFILL_RUN_SUFFIX, LOST_RUN_PREFIX } from "@facetdb/core";
-import { POLLING_QUEUED_PREFIX } from "@facetdb/sql-polling";
+import { POLLING_LEASE_PREFIX, POLLING_QUEUED_PREFIX } from "@facetdb/sql-polling";
 import { quoteLiteral, type SqlQuery } from "../sql/index.ts";
 
 /**
@@ -14,7 +14,9 @@ import { quoteLiteral, type SqlQuery } from "../sql/index.ts";
  * - `lost:<project>:<source>`, what a lost change feed's pass left for a backfill (core's
  *   `lostRun`);
  * - `polling-queued:<project>:<source>`, the mark a polling source's `enqueue` leaves for a worker
- *   already running (`queuedMarkRun` of `@facetdb/sql-polling`).
+ *   already running (`queuedMarkRun` of `@facetdb/sql-polling`);
+ * - `polling-lease:<project>:<source>`, the lease of the one worker that polls a polling source
+ *   (`pollingLeaseRun` of `@facetdb/sql-polling`).
  *
  * They belong to the source and go with its uninstall, with or without `--purge`: left behind, a
  * reinstalled source would resume from a stale place and skip records. They are never an unfinished
@@ -30,6 +32,7 @@ export const RESUME_RUN_PREFIXES: readonly string[] = [
   "ct:",
   LOST_RUN_PREFIX,
   POLLING_QUEUED_PREFIX,
+  POLLING_LEASE_PREFIX,
 ];
 
 /** The setting the delete reads the source's store id from. */
@@ -38,7 +41,8 @@ const RESUME_SOURCE = "facetdb.resume_source";
 /**
  * The rows of `facetdb.cursors` that are one source's, as an SQL condition on its `run` column:
  * `id` is an SQL expression for the source's store id (a parameter or a setting, never a value).
- * The stream's, Change Tracking's, the lost feed's and the queued mark's keys are compared whole. A backfill's key is anchored at
+ * The stream's, Change Tracking's, the lost feed's, the queued mark's and the polling lease's keys
+ * are compared whole. A backfill's key is anchored at
  * both ends: it begins with `backfill:<id>:`, compared as text (the id is never read as a
  * pattern, so nothing in it needs escaping), and the rest of it is a whole `BACKFILL_RUN_SUFFIX`.
  * A prefix alone would not do: a project id is a directory's name and may hold `:all@v`, so project
@@ -47,7 +51,7 @@ const RESUME_SOURCE = "facetdb.resume_source";
 export function resumeRowsOf(id: string): string {
   const scope = `${quoteLiteral(BACKFILL_RUN_PREFIX)} || ${id} || ':'`;
   return `(run in ('mongo:' || ${id}, 'ct:' || ${id}, ${quoteLiteral(LOST_RUN_PREFIX)} || ${id},
-                ${quoteLiteral(POLLING_QUEUED_PREFIX)} || ${id})
+                ${quoteLiteral(POLLING_QUEUED_PREFIX)} || ${id}, ${quoteLiteral(POLLING_LEASE_PREFIX)} || ${id})
         or (starts_with(run, ${scope})
             and substr(run, char_length(${scope}) + 1) ~ ${quoteLiteral(BACKFILL_RUN_SUFFIX)}))`;
 }

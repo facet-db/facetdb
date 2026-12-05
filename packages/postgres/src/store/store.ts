@@ -12,6 +12,7 @@ import {
   type UsageStore,
   type VersionModels,
 } from "@facetdb/core";
+import type { PollingLeases } from "@facetdb/sql-polling";
 import { connectPostgres, pgliteClient, type SqlClient, type SqlConnect } from "../sql/index.ts";
 import {
   createStoreConnector,
@@ -27,6 +28,7 @@ import {
 } from "./decision-log.ts";
 import { type LogSnapshot, readLogSnapshot } from "./log-snapshot.ts";
 import { createAlertStore, createCursorStore, createUsageStore } from "./operations.ts";
+import { createPollingLeases } from "./polling-lease.ts";
 import {
   answerVersionModel,
   type QuestionSetInForce,
@@ -111,6 +113,8 @@ export type Store = {
   readonly alerts: AlertStore;
   /** With the removal of a source's `lost:` row a finished whole-set backfill read. */
   readonly cursors: CursorStore & LostFeedRows;
+  /** Each polling source's lease, a row of the same cursors: one worker polls it at a time. */
+  readonly pollingLeases: PollingLeases;
   readonly credentials: CredentialStore;
   readonly apiKeys: ApiKeyStore;
   /** The review queue of every source: the worker keeps it, the review screens read it. */
@@ -307,6 +311,7 @@ export async function createStore(options: StoreOptions): Promise<Store> {
       usage: createUsageStore(client),
       alerts: createAlertStore(client),
       cursors: createCursorStore(client),
+      pollingLeases: createPollingLeases(client),
       credentials: createCredentialStore(client, crypto),
       apiKeys: createApiKeyStore(client),
       reviews: createReviewQueue(client),

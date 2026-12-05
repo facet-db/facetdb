@@ -646,6 +646,13 @@ export function createWorker(deps: WorkerDeps): Worker {
         report.waiting.push(row.key);
         return "release";
       }
+      // The last check before the request, nothing awaited between it and the provider: a connector
+      // whose claims hang on a lease this worker no longer certainly holds (a polling source
+      // another worker polls now) gets no request for the record, which goes back unasked.
+      if (connector.holdsClaims?.() === false) {
+        await release(report, row.key, reservation);
+        return "release";
+      }
 
       stage = "ask";
       let response: ProviderResponse;

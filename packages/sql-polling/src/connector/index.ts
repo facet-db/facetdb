@@ -14,6 +14,22 @@ export {
 } from "./connector.ts";
 export { currentColumns } from "./current.ts";
 export {
+  createLeaseKeeper,
+  LEASE_MARGIN_MS,
+  LEASE_MS,
+  LEASE_RENEW_MS,
+  LEASE_WAIT_MS,
+  type LeaseHolder,
+  type LeaseKeeper,
+  type LeaseTake,
+  POLLING_LEASE_PREFIX,
+  type PollingLeaseOptions,
+  type PollingLeases,
+  pollingLeaseRun,
+  type Repeat,
+  repeatEvery,
+} from "./polling-lease.ts";
+export {
   markOf,
   newQueuedMark,
   POLLING_QUEUED_PREFIX,

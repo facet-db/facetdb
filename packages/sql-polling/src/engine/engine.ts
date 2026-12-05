@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import {
+  type Clock,
   type CursorStore,
   type DatabaseEngine,
   driverWords,
@@ -9,7 +11,13 @@ import {
   type PlanResult,
   type Refusal,
 } from "@facetdb/core";
-import { createPollingConnector, POLLING_CAPABILITIES, queuedMarkRun } from "../connector/index.ts";
+import {
+  createPollingConnector,
+  POLLING_CAPABILITIES,
+  type PollingLeases,
+  pollingLeaseRun,
+  queuedMarkRun,
+} from "../connector/index.ts";
 import type { PollingConnect, PollingQuery, SqlDialect } from "../dialect/index.ts";
 import {
   driftedColumns,
@@ -51,6 +59,8 @@ import { adminUrlRefusal, plainMessage, subjectOf, workerUrlRefusal } from "./ur
 /** The store's cursors for a connector, and how to let go of what was opened for them. */
 export type OpenedCursors = {
   readonly cursors: CursorStore;
+  /** The store's polling leases, one row of the same cursors per source. */
+  readonly leases: PollingLeases;
   close(): Promise<void>;
 };
 
@@ -64,22 +74,23 @@ export type OpenCursors = (options: { readonly allowInsecure: boolean }) => Prom
 export type PollingEngineOptions = {
   /**
    * The store's cursors, where a connector's `enqueue` leaves its source's queued mark and a
-   * running worker's `watch` reads it each poll: a required key, so every caller decides. The
-   * composition root passes them; undefined (tools and tests that follow no backfill), the
-   * connectors read and save no mark, as before. Opened only once a connector's `watch` or
-   * `enqueue` first needs them, closed with the connector; a failed open is tried again at the next
-   * need, never kept.
+   * running worker's `watch` reads it each poll, and where the source's lease is kept: a required
+   * key, so every caller decides. The composition root passes them; undefined (tools and tests that
+   * follow no backfill and run one worker), the connectors read and save no mark and take no lease.
+   * Opened only once a connector's `watch`, `claim` or `enqueue` first needs them, closed with the
+   * connector; a failed open is tried again at the next need, never kept.
    */
   readonly cursors: OpenCursors | undefined;
 };
 
 /**
- * A failure of the store met opening, reading or saving the queued mark, in words that name the
- * store. It carries no `code` and no `cause`: the worker reads a loop's failure by its code as the
- * source's own (53300 as the source's database out of connections, 42501 as a right of the worker
- * login taken away), and these are the store's. The driver's words come cut as the engine's other
- * outside words are (`driverWords`; the store holds no customer row, only FacetDB's own token), and
- * the worker hides them again as it hides every outside word.
+ * A failure of the store met opening, reading or saving the queued mark, or taking or letting go of
+ * the polling lease, in words that name the store. It carries no `code` and no `cause`: the worker
+ * reads a loop's failure by its code as the source's own (53300 as the source's database out of
+ * connections, 42501 as a right of the worker login taken away), and these are the store's. The
+ * driver's words come cut as the engine's other outside words are (`driverWords`; the store holds
+ * no customer row, only FacetDB's own token), and the worker hides them again as it hides every
+ * outside word.
  */
 export class StoreMarkError extends Error {
   override readonly name = "StoreMarkError";
@@ -99,7 +110,7 @@ function storeWords(error: unknown): string {
 export function lazyCursors(open: OpenCursors, allowInsecure: boolean): OpenedCursors {
   let opened: Promise<OpenedCursors> | undefined;
   let closed = false;
-  const ready = async (): Promise<CursorStore> => {
+  const ready = async (purpose: string): Promise<OpenedCursors> => {
     if (closed) {
       throw new StoreMarkError(
         "the store's cursors were let go of with their connector, which is closed",
@@ -115,17 +126,17 @@ export function lazyCursors(open: OpenCursors, allowInsecure: boolean): OpenedCu
       });
     }
     try {
-      return (await opened).cursors;
+      return await opened;
     } catch (error) {
-      throw new StoreMarkError(
-        `the store could not be opened to read or save the backfill mark: ${storeWords(error)}`,
-      );
+      throw new StoreMarkError(`the store could not be opened to ${purpose}: ${storeWords(error)}`);
     }
   };
+  const mark = "read or save the backfill mark";
+  const lease = "take or let go of the polling lease";
   return {
     cursors: {
       async load(run) {
-        const cursors = await ready();
+        const { cursors } = await ready(mark);
         try {
           return await cursors.load(run);
         } catch (error) {
@@ -135,12 +146,34 @@ export function lazyCursors(open: OpenCursors, allowInsecure: boolean): OpenedCu
         }
       },
       async save(run, progress) {
-        const cursors = await ready();
+        const { cursors } = await ready(mark);
         try {
           await cursors.save(run, progress);
         } catch (error) {
           throw new StoreMarkError(
             `the store did not save the backfill mark: ${storeWords(error)}`,
+          );
+        }
+      },
+    },
+    leases: {
+      async take(run, holder, worker, ms) {
+        const { leases } = await ready(lease);
+        try {
+          return await leases.take(run, holder, worker, ms);
+        } catch (error) {
+          throw new StoreMarkError(
+            `the store did not answer a take of the polling lease: ${storeWords(error)}`,
+          );
+        }
+      },
+      async release(run, holder) {
+        const { leases } = await ready(lease);
+        try {
+          await leases.release(run, holder);
+        } catch (error) {
+          throw new StoreMarkError(
+            `the store did not let go of the polling lease: ${storeWords(error)}`,
           );
         }
       },
@@ -152,6 +185,21 @@ export function lazyCursors(open: OpenCursors, allowInsecure: boolean): OpenedCu
       await store?.close();
     },
   };
+}
+
+/**
+ * The monotonic half of the opener's clock, which the polling lease counts its time on beside the
+ * wall clock. A clock without one cannot keep a lease safely through a wall-clock step: the
+ * connector is refused, never opened to count on the wall clock alone.
+ */
+function monotonicOf(clock: Clock): () => number {
+  if (clock.monotonic === undefined) {
+    throw new Error(
+      "the polling lease needs the opener's clock to read monotonic time (Clock.monotonic), and this clock has none",
+    );
+  }
+  const read = clock.monotonic.bind(clock);
+  return () => read();
 }
 
 /** A plan with nothing to do: a prune of a source not installed yet. */
@@ -418,10 +466,10 @@ export function pollingEngine(
           throw new EngineRefusal(unread);
         }
         // The store's cursors for the source's queued mark, with a column to poll by only (without
-        // one every poll reads the table whole); nothing opens until the connector's `watch` or
-        // `enqueue` needs them.
+        // one every poll reads the table whole); and for the source's lease, with or without one.
+        // Nothing opens until the connector's `watch`, `claim` or `enqueue` needs them.
         const store =
-          options.cursors === undefined || column === undefined
+          options.cursors === undefined
             ? undefined
             : lazyCursors(options.cursors, openOptions.allowInsecure);
         const connector = createPollingConnector(
@@ -436,12 +484,23 @@ export function pollingEngine(
               : {}),
             // Each state field read by its type where the dialect needs it (an Oracle CLOB, whole).
             columns: found.facts.columns,
-            ...(store === undefined
+            ...(store === undefined || column === undefined
               ? {}
               : {
                   queuedMark: {
                     cursors: store.cursors,
                     run: queuedMarkRun(target.project.id, target.source),
+                  },
+                }),
+            // One worker polls the source at a time, named by the worker's id.
+            ...(store === undefined
+              ? {}
+              : {
+                  lease: {
+                    leases: store.leases,
+                    run: pollingLeaseRun(target.project.id, target.source),
+                    worker: openOptions.workerId ?? `worker-${randomUUID()}`,
+                    monotonic: monotonicOf(openOptions.clock),
                   },
                 }),
             clock: openOptions.clock,

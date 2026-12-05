@@ -17,6 +17,11 @@ export class FakeClock implements Clock {
     return this.#time;
   }
 
+  /** The same time: the fake clock never steps or suspends. */
+  monotonic(): number {
+    return this.#time;
+  }
+
   /** A sleep whose `signal` has already aborted ends at once without moving time. */
   sleep(ms: number, signal?: AbortSignal): Promise<void> {
     if (!Number.isFinite(ms) || ms < 0) {
