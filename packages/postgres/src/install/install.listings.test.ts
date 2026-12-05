@@ -106,7 +106,7 @@ describe("the printed install script and the store's tables", () => {
         expect(owners.length).toBeGreaterThan(0);
         for (const line of owners) {
           expect(line).toMatch(
-            /^alter function "facetdb"\."enqueue[a-z_]*"\(\) owner to "facetdb_enqueue";$/,
+            /^alter function "facetdb"\."(enqueue[a-z_]*|side_insert|side_delete|side_truncate|side_rekey)"\(\) owner to "facetdb_enqueue";$/,
           );
         }
         // Nothing grants the worker a right to create anywhere.
@@ -141,6 +141,7 @@ describe("a role suffix (the real-Postgres suites' own roles)", () => {
       marked: ["is_scam"],
       sideColumns: undefined,
       viewMarked: false,
+      sideTriggers: [],
       sourceId: undefined,
       resumeOf: `${project.id}:listings`,
     };

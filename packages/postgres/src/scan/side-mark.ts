@@ -94,7 +94,7 @@ export function sideMarkFix(
 }
 
 /** The side table's read policy: the one FacetDB object that reads its source by the source's oid. */
-const SIDE_READ_POLICY = "facetdb_side_reads";
+export const SIDE_READ_POLICY = "facetdb_side_reads";
 
 /**
  * The tables the side table's read policy reads, as `pg_depend` records them: by oid, so a rename
@@ -202,7 +202,21 @@ export function sideTieProblem(
  * with plain words, and the transaction rolls back whole. `schema` and `table` are SQL text
  * expressions (the script's settings); `sideSchema` is FacetDB's schema, a constant.
  */
-export function sideTieGuardSql(sideSchema: string, schema: string, table: string): string {
+export function sideTieGuardSql(
+  sideSchema: string,
+  schema: string,
+  table: string,
+  options: {
+    /**
+     * Migrate's guard: the read policy may be gone, as migrate adopts a side table whose policy the
+     * customer dropped to change the key's type and makes it again; one that stands must read this
+     * table.
+     */
+    readonly policyMayBeGone?: boolean;
+  } = {},
+): string {
+  const policy = `(select 1 from pg_catalog.pg_policy p where p.polrelid = v_side and p.polname = '${SIDE_READ_POLICY}')`;
+  const readsHere = `exists (${sideReadsSql("v_side")} and d.refobjid = v_source)`;
   return `do $$
 declare
   v_schema text := ${schema};
@@ -212,7 +226,7 @@ declare
 begin
   if v_source is null or v_side is null
      or obj_description(v_side, 'pg_class') is distinct from ${sideMarkSql("v_schema", "v_table")}
-     or not exists (${sideReadsSql("v_side")} and d.refobjid = v_source)
+     or not ${options.policyMayBeGone === true ? `(${readsHere} or not exists ${policy})` : readsHere}
      or exists (${sideReadsSql("v_side")} and d.refobjid <> v_source) then
     raise exception '${sideSchema}.%_answers no longer holds the answers of %.% as the plan showed: the table was renamed or replaced since. Run the command again for a new plan; nothing was changed', v_table, v_schema, v_table
       using errcode = 'object_in_use';

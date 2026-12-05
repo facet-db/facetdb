@@ -584,7 +584,11 @@ grant create on schema "facetdb" to "facetdb_enqueue";
 
 alter function "facetdb"."enqueue"() owner to "facetdb_enqueue";
 
+revoke execute on function "facetdb"."enqueue"() from public;
+
 alter function "facetdb"."enqueue_keep"() owner to "facetdb_enqueue";
+
+revoke execute on function "facetdb"."enqueue_keep"() from public;
 
 revoke create on schema "facetdb" from "facetdb_enqueue";
 

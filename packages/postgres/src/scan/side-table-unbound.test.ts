@@ -221,9 +221,11 @@ describe("the log-only purge reads the side table's mark", () => {
   it("counts a side table whose mark names the table as an install left on it, and another table's as none", async () => {
     await freshWorld();
     await install({ table: "listings", storage: "side-table" });
-    // The owner row and the trigger went by hand: only the side table is left of the install.
+    // The owner row and the triggers went by hand: only the side table is left of the install.
     await q(`delete from facetdb.table_owners`);
-    await q(`drop trigger facetdb_listings on public.listings`);
+    for (const trigger of ["", "_ins", "_del", "_trn", "_key"]) {
+      await q(`drop trigger facetdb_listings${trigger} on public.listings`);
+    }
     // Not a log-only purge: the table still carries its side table, so the uninstall says so.
     const own = await runUninstall({ purge: true });
     expect(own.result).toEqual({

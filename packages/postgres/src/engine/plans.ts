@@ -70,7 +70,7 @@ export function installPlan(
     removes: [],
     keeps: [],
     // The store's migration notes (`rekeyNotes`) are about the store: its door says them otherwise.
-    notes: storeShared ? draft.notes : [],
+    notes: [...draft.sourceNotes, ...(storeShared ? draft.notes : [])],
   };
 }
 
@@ -371,7 +371,7 @@ function tableRemoves(plan: UninstallPlan, storeShared: boolean): readonly Engin
           ...removal.columns.map((column) => own("column", column)),
           ...(removal.sideTable === undefined ? [] : [own("side-table", removal.sideTable)]),
           ...(removal.view === undefined ? [] : [own("view", removal.view)]),
-          ...(removal.trigger === undefined ? [] : [own("trigger", removal.trigger)]),
+          ...removal.triggers.map((trigger) => own("trigger", trigger)),
           ...removal.policies.map((policy) => own("policy", policy)),
           // Its queued jobs: the table's part of the shared queue.
           own("jobs-table", JOBS),

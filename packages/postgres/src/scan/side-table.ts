@@ -1,6 +1,6 @@
 import { REVIEWED_COLUMN, STATUS_COLUMN } from "@facetdb/core";
 import { quoteIdent, quoteLiteral, quoteTable } from "../sql/index.ts";
-import { SIDE_MARK, sideTableMark } from "./side-mark.ts";
+import { SIDE_MARK, SIDE_READ_POLICY, sideTableMark, sideTieGuardSql } from "./side-mark.ts";
 
 /**
  * The dollar-quote tag of the `do` blocks that must carry a literal from the config: a name can hold
@@ -36,6 +36,14 @@ export type SideTableSource = {
    * reads it from the catalog, and the generator refuses to guess.
    */
   readonly keyType?: string | undefined;
+  /** Its type oid (`pg_attribute.atttypid`), which the capture compares a record's key type with. */
+  readonly keyTypeOid?: number | undefined;
+  /**
+   * The oid of its equality operator, the btree equality (strategy 3) of the primary key's
+   * opclass: `enqueue_side` uses it, once the catalog confirms it, to compare a key whose type is
+   * not Postgres's own (citext) by the side key's index (side-triggers.ts, `keyEquality`).
+   */
+  readonly keyEqualityOid?: number | undefined;
 };
 
 /** One column definition: its name and its SQL type with defaults, as the install generator lists them. */
@@ -137,17 +145,18 @@ end $$`;
  * FacetDB objects still hold the customer's table: the view is `select t.*`, so while it stands a
  * change of type or a drop of ANY column of the table is refused, and so is a plain drop of the
  * table; the side table's read policy reads the key and the table, so it holds the key's type and a
- * plain drop too. Its mark and that policy tie it to its source (side-mark.ts: the source's schema
- * and table in its comment, the table's oid in the policy's dependency). The view reads `source.*`
- * plus the answer columns; a record without a side row (never answered, or inserted without the
- * trigger) reads as pending and unreviewed, the defaults inline mode gives. It runs with the
- * caller's rights (`security_invoker`, Postgres 15), so the source's row-level security applies to
- * whoever reads it; a Supabase REST role sees through it exactly what it sees in the table. It is
- * dropped and created, not replaced: `t.*` is expanded at creation, and `create or replace` would
- * refuse the next run after the application added a column. Both relations carry a mark (the view
- * the bare one); `migrate` refuses to touch a relation of these names that does not.
- * `whileViewDropped` runs between the drop and the create: `migrate --prune` drops the side table's
- * columns of removed questions there, since the view reads them by name.
+ * plain drop too, and so does the re-key trigger's `update of <key>` (side-triggers.ts). Its mark
+ * and that policy tie it to its source (side-mark.ts: the source's schema and table in its comment,
+ * the table's oid in the policy's dependency). The view reads `source.*` plus the answer columns; a
+ * record without a side row (never answered, or inserted without the trigger) reads as pending and
+ * unreviewed, the defaults inline mode gives. It runs with the caller's rights (`security_invoker`,
+ * Postgres 15), so the source's row-level security applies to whoever reads it; a Supabase REST
+ * role sees through it exactly what it sees in the table. It is dropped and created, not replaced:
+ * `t.*` is expanded at creation, and `create or replace` would refuse the next run after the
+ * application added a column. Both relations carry a mark (the view the bare one); `migrate`
+ * refuses to touch a relation of these names that does not. `whileViewDropped` runs between the
+ * drop and the create: `migrate --prune` drops the side table's columns of removed questions there,
+ * since the view reads them by name.
  */
 export function sideTableStatements(
   source: SideTableSource,
@@ -218,16 +227,85 @@ end $$`,
   ];
 }
 
+/** The key's name and its new type, for the check before the side key follows the table's. */
+const KEY_SETTING = "facetdb.install_key";
+const KEY_TYPE_SETTING = "facetdb.install_key_type";
+
+/** The SQLSTATE the alignment raises when a side key would not survive the new type unchanged. */
+export const KEY_MISFIT_STATE = "FD054";
+
 /**
- * What the owner of the trigger function needs on the side table so `enqueue_side` can put a
- * changed record's stored status back to pending (`onChange: reset`): read the key and the status,
- * update the status, nothing else.
+ * Why the side key cannot follow the table's key to `type`, in words migrate refuses in before it
+ * runs and the script raises in when it runs. `table` is `schema.table`, `side` the side table.
+ */
+export function keyMisfit(table: string, side: string, type: string): string {
+  return `${table}: some answers in ${side} have keys that ${type} cannot hold unchanged, so its key cannot follow the table's; nothing was changed. Change the key's type back, or delete those answers (the decision log keeps them), then run facetdb migrate again.`;
+}
+
+/**
+ * The side key's type made the source key's again, after the customer changed the key's type: the
+ * worker's write of a key the old type cannot hold fails until it is. Run while the view is dropped
+ * (`whileViewDropped`). The read policy reads the key, and Postgres refuses to change the type of a
+ * column a policy reads, so it is dropped here and made again later in the same transaction
+ * (`sideTableSecurityStatements`): the policy is the tie, and a failure anywhere rolls back with it
+ * in place. First the tie is checked as the plan read it (the policy may be gone: the customer
+ * dropped it to change the key's type), then every side key is read as the new type: a key that
+ * cannot be, or that reads back differently (`varchar(10)` cutting a longer one, `bigint` beyond
+ * `integer`, an upper-case uuid in text), stops the script in `keyMisfit`'s words, so no value is
+ * ever cut or changed. The change rewrites the side table under an access exclusive lock, as the
+ * plan's lock list says.
+ */
+export function sideKeyAlignment(
+  source: SideTableSource & { readonly keyType: string },
+): readonly string[] {
+  const side = sideTableRelation(source);
+  const key = quoteIdent(source.key);
+  const setting = (name: string) => `pg_catalog.current_setting('${name}')`;
+  const words = quoteLiteral(`FacetDB: ${keyMisfit("%s.%s", `${SIDE_TABLE_SCHEMA}.%s`, "%s")}`);
+  const raise = `raise exception using errcode = '${KEY_MISFIT_STATE}', message = pg_catalog.format(${words},
+      ${setting(SOURCE_SCHEMA_SETTING)}, ${setting(SOURCE_TABLE_SETTING)}, ${setting(SIDE_TABLE_SETTING)}, ${setting(KEY_TYPE_SETTING)})`;
+  return [
+    `select set_config(${quoteLiteral(KEY_SETTING)}, ${quoteLiteral(source.key)}, true), set_config(${quoteLiteral(KEY_TYPE_SETTING)}, ${quoteLiteral(source.keyType)}, true)`,
+    sideTieGuardSql(
+      SIDE_TABLE_SCHEMA,
+      `current_setting('${SOURCE_SCHEMA_SETTING}')`,
+      `current_setting('${SOURCE_TABLE_SETTING}')`,
+      { policyMayBeGone: true },
+    ),
+    `drop policy if exists ${quoteIdent(SIDE_READ_POLICY)} on ${side}`,
+    `do $$
+declare
+  v_misfit boolean;
+begin
+  execute format('select exists (select 1 from %I.%I a where ((a.%I::text)::%s)::text is distinct from a.%I::text)',
+                 '${SIDE_TABLE_SCHEMA}', current_setting('${SIDE_TABLE_SETTING}'), current_setting('${KEY_SETTING}'),
+                 current_setting('${KEY_TYPE_SETTING}'), current_setting('${KEY_SETTING}'))
+    into v_misfit;
+  if v_misfit then
+    ${raise};
+  end if;
+exception when data_exception then
+  ${raise};
+end $$`,
+    `alter table ${side} alter column ${key} type ${source.keyType} using (${key}::text)::${source.keyType}`,
+  ];
+}
+
+/**
+ * What the owner of the trigger functions needs on the side table: read the key and the status and
+ * update the status, so `enqueue_side` can put a changed record's stored status back to pending
+ * (`onChange: reset`); delete and truncate, so the record's answers go with a deleted, truncated or
+ * re-keyed record (side-triggers.ts). Nothing else: no insert, no other column read. Truncate is a
+ * right on the whole table, which Postgres cannot narrow.
  */
 export function sideTableEnqueuerGrants(source: SideTableSource, role: string): readonly string[] {
   const side = sideTableRelation(source);
   const key = quoteIdent(source.key);
   const status = quoteIdent(STATUS_COLUMN);
-  return [`grant select (${key}, ${status}), update (${status}) on ${side} to ${role}`];
+  return [
+    `grant select (${key}, ${status}), update (${status}) on ${side} to ${role}`,
+    `grant delete, truncate on ${side} to ${role}`,
+  ];
 }
 
 /**

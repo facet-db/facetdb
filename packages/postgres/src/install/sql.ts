@@ -12,15 +12,24 @@ import {
 } from "@facetdb/core";
 import {
   CREATION_COLUMN,
+  keyEquality,
+  oidArgument,
+  SIDE_REKEY_FUNCTION,
   SIDE_TABLE_SCHEMA,
   SIDE_TABLE_SETTING,
+  SIDE_TRIGGER_FUNCTIONS,
   type StorageMode,
+  sideKeyAlignment,
   sideTableEnqueuerGrants,
   sideTableName,
   sideTableReaderGrants,
   sideTableSecurityStatements,
   sideTableStatements,
   sideTableWorkerGrants,
+  sideTriggerArguments,
+  sideTriggerFunctions,
+  sideTriggerOwnership,
+  sideTriggerStatements,
   sideViewName,
   VIEW_NAME_SETTING,
   VIEW_SCHEMA_SETTING,
@@ -74,6 +83,12 @@ export type TableSource = {
   readonly storage?: StorageMode;
   /** The key column's SQL type as the catalog prints it; side-table mode needs it (`migrate` reads it). */
   readonly keyType?: string;
+  /** The key column's type oid (`pg_attribute.atttypid`); `migrate` reads it with `keyType`. */
+  readonly keyTypeOid?: number;
+  /** Its equality operator's oid, from the primary key's opclass; `migrate` reads it too. */
+  readonly keyEqualityOid?: number;
+  /** A partitioned table (`relkind` `p`): side-table mode's insert trigger fires per row on it. */
+  readonly partitioned?: boolean;
 };
 
 /** The project that owns the install: the marker `migrate` checks before touching a table. */
@@ -244,6 +259,22 @@ const ENQUEUE_FUNCTIONS: Readonly<Record<OnChange, string>> = {
   keep: "enqueue_keep",
 };
 
+/** The functions that write to the queue, by name in `facetdb`: while a trigger calls one, `facetdb.jobs` stays. */
+export const QUEUE_FUNCTIONS: readonly string[] = [
+  "enqueue",
+  "enqueue_keep",
+  "enqueue_side",
+  SIDE_REKEY_FUNCTION,
+];
+
+/** Every trigger function FacetDB installs, by name in `facetdb`: each goes once no trigger calls it. */
+export const TRIGGER_FUNCTIONS: readonly string[] = [
+  "enqueue",
+  "enqueue_keep",
+  "enqueue_side",
+  ...SIDE_TRIGGER_FUNCTIONS,
+];
+
 /**
  * An owned column's type twice: as the install writes it, and as `information_schema.columns`'s
  * `data_type` prints it, which is what `migrate` compares (both spelled here, never one derived
@@ -377,10 +408,38 @@ function sideBody(): string {
 language plpgsql security definer set search_path = '' as $$
 declare
   key text;
+  key_type oid;
+  base_type oid;
+  same boolean;
+  equality oid;
+  op text;
 begin
-  execute format('select ($1).%I::text', tg_argv[0]) into key using new;
-  execute format('update %I.%I set %I = ''pending'' where %I = ($1).%I and %I is distinct from ''pending''',
-                 tg_argv[2], tg_argv[3], ${status}, tg_argv[0], tg_argv[0], ${status}) using new;
+  if tg_argv[2] is distinct from ${quoteLiteral(SIDE_TABLE_SCHEMA)} then
+    raise exception 'FacetDB: ${SIDE_TABLE_SCHEMA}.enqueue_side runs only as the trigger FacetDB installs';
+  end if;
+  -- The key, its type, and, in the same statement, its base type: \`coalesce\` with a null resolves
+  -- a domain to the type under it, whose equality a domain key's index uses.
+  execute format('select ($1).%1$I::text, pg_catalog.pg_typeof(($1).%1$I)::oid, pg_catalog.pg_typeof(coalesce(($1).%1$I, null))::oid',
+                 tg_argv[0])
+    into key, key_type, base_type using new;
+  -- Keys compare in their own type, by the side key's index and the key's own equality (confirmed
+  -- by the catalog, never taken as text: keyEquality); as text only while the record's key is not
+  -- of the side key's type (the customer changed the key's type and migrate has not aligned the
+  -- side key yet). The fifth argument, the type's oid as migrate read it, spares a
+  -- catalog read per row when it matches; when it does not (absent, or a dump and restore gave the
+  -- type another oid) the catalog says. When nothing can tell, the keys compare in their own type.
+  same := key_type = ${oidArgument(4)};
+  if same is not true then
+    same := key_type = (select a.atttypid from pg_catalog.pg_attribute a
+                         where a.attrelid = pg_catalog.to_regclass(format('%I.%I', tg_argv[2], tg_argv[3]))
+                           and a.attname = tg_argv[0] and not a.attisdropped);
+  end if;
+  equality := ${oidArgument(5)};
+${keyEquality("base_type", "pg_catalog.to_regclass(format('%I.%I', tg_argv[2], tg_argv[3]))", "op", "equality")}
+  execute format(case when same is not false
+                      then 'update %1$I.%2$I set %3$I = ''pending'' where %4$I %5$s ($1).%4$I and %3$I is distinct from ''pending'''
+                      else 'update %1$I.%2$I set %3$I = ''pending'' where %4$I::text = ($1).%4$I::text and %3$I is distinct from ''pending''' end,
+                 tg_argv[2], tg_argv[3], ${status}, tg_argv[0], op) using new;
   insert into ${JOBS_TABLE} (record_key)
   values (tg_argv[1] || key)
   on conflict (record_key) do update set claimed_at = null, claimed_by = null;
@@ -413,6 +472,11 @@ export function installSql(
     readonly sourceReaders?: boolean;
     /** The install's own role names (`RoleSuffix`); tests only. */
     readonly roleSuffix?: RoleSuffix;
+    /**
+     * Side-table mode: the side key's type now, when the side table exists (migrate looked). When
+     * it is not the source key's (`keyType`), the script makes it so (`sideKeyAlignment`).
+     */
+    readonly sideKeyType?: string;
   } = {},
 ): readonly InstallStatement[] {
   const schema = source.schema ?? "public";
@@ -429,6 +493,14 @@ export function installSql(
   // The worker's rights per store table: one definition, which the store's own step under
   // `--store-admin-url` grants from too (store/access.ts).
   const storeRights = storeTableRights;
+  const keyType = source.keyType;
+  const aligned =
+    side &&
+    keyType !== undefined &&
+    options.sideKeyType !== undefined &&
+    options.sideKeyType !== keyType
+      ? sideKeyAlignment({ ...source, keyType })
+      : [];
   const policy = (name: string, command: "select" | "update") =>
     `  if not exists (select 1 from pg_catalog.pg_policies
                  where schemaname = current_setting('${SCHEMA_SETTING}')
@@ -545,7 +617,10 @@ end $$`,
             purpose: "settings",
             database: "source",
           } satisfies InstallStatement,
-          ...sideTableStatements(source, columns).map((text) => plain("columns", text)),
+          // The side key follows the source key's type while the view is down.
+          ...sideTableStatements(source, columns, { whileViewDropped: aligned }).map((text) =>
+            plain("columns", text),
+          ),
           // Whoever may read the source table may read its answers: the table's readers get select
           // on the side table and usage on the schema, or the security-invoker view would refuse them.
           plain(
@@ -593,14 +668,23 @@ end $$`,
       `grant select (record_key), update (claimed_at, claimed_by) on ${JOBS_TABLE} to ${enqueuer}`,
     ),
     ...(side ? sideTableEnqueuerGrants(source, enqueuer).map((text) => plain("grants", text)) : []),
-    // Change capture: the functions and the trigger on the state columns only.
+    // Change capture: the functions and the trigger on the state columns only. Side-table mode adds
+    // the functions that take a deleted, truncated or re-keyed record's answers with it.
     ...enqueueFunctions(side).map((text) => plain("capture", text)),
+    ...(side ? sideTriggerFunctions().map((text) => plain("capture", text)) : []),
     // A new owner must hold CREATE on the function's schema (a superuser skips that check, a
     // customer's admin on RDS, Supabase or Neon does not); granted for the hand-over and revoked.
     plain("capture", `grant create on schema ${quoteIdent(SCHEMA)} to ${enqueuer}`),
-    plain("capture", `alter function ${functionName("reset")}() owner to ${enqueuer}`),
-    plain("capture", `alter function ${functionName("keep")}() owner to ${enqueuer}`),
-    ...(side ? [plain("capture", `alter function ${SIDE_FUNCTION}() owner to ${enqueuer}`)] : []),
+    // Execute taken from public: only the enqueue role's members (the installing admin) and
+    // superusers may attach a function that runs as the enqueue role (Postgres checks execute when
+    // a trigger is created, not when it fires, so the triggers keep working for every writer).
+    ...[functionName("reset"), functionName("keep"), ...(side ? [SIDE_FUNCTION] : [])].flatMap(
+      (name) => [
+        plain("capture", `alter function ${name}() owner to ${enqueuer}`),
+        plain("capture", `revoke execute on function ${name}() from public`),
+      ],
+    ),
+    ...(side ? sideTriggerOwnership(enqueuer).map((text) => plain("capture", text)) : []),
     plain("capture", `revoke create on schema ${quoteIdent(SCHEMA)} from ${enqueuer}`),
     plain("capture", `drop trigger if exists ${quoteIdent(triggerName(source))} on ${table}`),
     plain(
@@ -610,14 +694,22 @@ end $$`,
         .join(", ")}
   on ${table} for each row execute function ${
     side && onChange === "reset" ? SIDE_FUNCTION : functionName(onChange)
-  }(${[
-    source.key,
-    queueKeyPrefix(source),
-    ...(side && onChange === "reset" ? [SIDE_TABLE_SCHEMA, sideTableName(source.table)] : []),
-  ]
+  }(${(side && onChange === "reset"
+    ? // `enqueue_side` takes the side-table triggers' arguments: the side table, the key's type oid
+      // and its equality's oid, the source key's, which the side key has once this script ran (it
+      // aligns the side key, or migrate refused).
+      sideTriggerArguments(source, queueKeyPrefix(source))
+    : [source.key, queueKeyPrefix(source)]
+  )
     .map(quoteLiteral)
     .join(", ")})`,
     ),
+    // Side-table mode: a deleted, truncated or re-keyed record's answers go with it.
+    ...(side
+      ? sideTriggerStatements(source, queueKeyPrefix(source), source.partitioned === true).map(
+          (text) => plain("capture", text),
+        )
+      : []),
     // The worker login: created once; a password given later resets it. The password never appears
     // in SQL text; without one, an existing role is left as it is.
     ...(options.workerPassword === undefined

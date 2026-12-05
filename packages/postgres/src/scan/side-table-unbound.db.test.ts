@@ -221,8 +221,9 @@ describe("the side table holds no foreign key", () => {
     expect(await admin.query(`select count(*)::int as n from public.t_truncate`)).toEqual([
       { n: 0 },
     ]);
-    // The side rows stay; the view shows no record for them.
+    // The side table stands, emptied by the truncate trigger; the view shows no record.
     expect(await present("facetdb", "t_truncate_answers")).toBe(true);
+    expect(await admin.query(`select id from facetdb.t_truncate_answers`)).toEqual([]);
     expect(await admin.query(`select id from public.t_truncate_with_answers`)).toEqual([]);
   });
 
@@ -252,8 +253,8 @@ describe("the side table holds no foreign key", () => {
     expect(
       await admin.query(`select id, facetdb_status from facetdb.t_app_answers order by id`),
     ).toEqual([
+      // The deleted record's answers went with it, as the trigger's owner.
       { id: 1, facetdb_status: "pending" },
-      { id: 2, facetdb_status: "done" },
     ]);
     await admin.transaction(async (query) => {
       await query(`set local role ${quoteIdent(appRole)}`);
@@ -282,8 +283,13 @@ describe("the side table holds no foreign key", () => {
     expect((await failure(bigint))?.message).toBe(
       "cannot alter type of a column used by a view or rule",
     );
-    // The view is FacetDB's to drop: migrate makes it again. Then only the read policy holds it.
+    // The view is FacetDB's to drop: migrate makes it again. Then the re-key trigger and the read
+    // policy hold it.
     await admin.query(`drop view public.t_key_with_answers`);
+    expect((await failure(bigint))?.message).toBe(
+      "cannot alter type of a column used in a trigger definition",
+    );
+    await admin.query(`drop trigger facetdb_t_key_key on public.t_key`);
     expect((await failure(bigint))?.message).toBe(
       "cannot alter type of a column used in a policy definition",
     );

@@ -26,7 +26,7 @@ import { quoteIdent, quoteLiteral } from "./identifier.ts";
  * | `insert`, `update`, `delete` | row exclusive (blocks neither) | — |
  * | `grant`, `revoke`, `select`, `set`, functions, roles, schemas | no table lock | — |
  *
- * A `do` block is read statement by statement, its `execute format(…)` calls rebuilt from their
+ * A `do` block is read statement by statement (its exception handlers' too, as if they ran), its `execute format(…)` calls rebuilt from their
  * arguments (the transaction's settings read from the script's own `set_config` statements), and a
  * statement under an `if` takes its lock only when the script's own condition holds: the database
  * is asked that condition, read-only, as the plan is made (an index looked up, a column, a
@@ -681,7 +681,8 @@ function blockStatements(reader: Reader, context: Context, inLoop: boolean): Sta
     !reader.sees("end") &&
     !reader.sees("elsif") &&
     !reader.sees("else") &&
-    !reader.sees("exception")
+    !reader.sees("exception") &&
+    !reader.sees("when")
   ) {
     if (reader.take("if")) {
       locks.push(...ifStatement(reader, context, inLoop));
@@ -776,6 +777,14 @@ function doBlock(reader: Reader, context: Context): StatementLock[] {
   }
   inner.expect("begin");
   const locks = blockStatements(inner, context, false);
+  // The block's handlers (`exception when … then …`): their statements run only on an error, and
+  // are listed as if they run, so no lock they take goes unnamed.
+  if (inner.take("exception")) {
+    while (inner.take("when")) {
+      inner.at = inner.find(isWord("then")) + 1;
+      locks.push(...blockStatements(inner, context, false));
+    }
+  }
   inner.expect("end");
   return locks;
 }

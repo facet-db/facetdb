@@ -1088,9 +1088,10 @@ describe("facetdb doctor with the store in its own database", () => {
       "ok    install",
       "store:",
       "ok    store",
-      // PGlite is one database, so the source's install (its enqueue functions and marks, in
-      // facetdb) is in the "store's" too, and the worker's rights there are beyond the store's
-      // list: a warning says so, never a check.
+      // PGlite is one database, so the source's install (its marks and side table, in facetdb) is
+      // in the "store's" too, and the worker's rights there are beyond the store's list: a warning
+      // says so, never a check. Its trigger functions add none: no one but the enqueue role's
+      // members may execute them.
       "warn  store rights",
       "ok    pooler",
       "ok    worker heartbeat",
@@ -1102,7 +1103,7 @@ describe("facetdb doctor with the store in its own database", () => {
       /^ok {4}store: the FacetDB store on localhost:5432\/facetdb is reachable and current \(schema version \d+\)$/,
     );
     expect(printed[11]).toBe(
-      "warn  store rights: DATABASE_URL's login holds 26 rights the worker does not use; the worker needs only the store's tables Fix: run facetdb migrate --store-admin-url; it takes these back or says who must. See https://docs.facetdb.dev/fix/doctor-store-rights",
+      "warn  store rights: DATABASE_URL's login holds 23 rights the worker does not use; the worker needs only the store's tables Fix: run facetdb migrate --store-admin-url; it takes these back or says who must. See https://docs.facetdb.dev/fix/doctor-store-rights",
     );
     expect(printed[12]).toBe(
       "ok    pooler: prepared statements stay on one server session on the store (a direct connection or a session pooler)",

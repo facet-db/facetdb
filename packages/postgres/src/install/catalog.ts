@@ -8,6 +8,7 @@ import {
   sideTableMark,
   sideTableTied,
   sideTieProblem,
+  sideTriggerNames,
 } from "../scan/index.ts";
 import {
   lockTimeoutStatement,
@@ -36,7 +37,19 @@ export type InstalledTable = {
   readonly sideColumns: readonly string[] | undefined;
   /** Whether `<table>_with_answers` beside the table exists and carries FacetDB's mark. */
   readonly viewMarked: boolean;
+  /**
+   * The side-table mode triggers on the table (a deleted, truncated or re-keyed record's answers go
+   * with it), by name, as the catalog shows them, whatever became of the side table.
+   */
+  readonly sideTriggers: readonly string[];
 };
+
+/** Which of the given trigger names are on the table, in the order given. */
+const TRIGGERS_ON = `select t.tgname::text as name
+  from pg_catalog.pg_trigger t
+ where t.tgrelid = format('%I.%I', $1::text, $2::text)::regclass
+   and t.tgname = any($3::text[]) and not t.tgisinternal
+ order by array_position($3::text[], t.tgname::text)`;
 
 const TABLE_PRESENT = `select to_regclass(format('%I.%I', $1::text, $2::text)) is not null as present`;
 
@@ -162,6 +175,7 @@ export async function readInstalled(
     ? names(await query(ALL_COLUMNS, [SIDE_TABLE_SCHEMA, sideName])).filter((c) => c !== key)
     : undefined;
   const viewRows = await query(RELATION_MARK, [schema, `${table}_with_answers`, ["v"]]);
+  const triggers = sideTriggerNames(table);
   return {
     schema,
     table,
@@ -171,6 +185,13 @@ export async function readInstalled(
     marked,
     sideColumns,
     viewMarked: viewRows[0]?.["mark"] === SIDE_MARK,
+    sideTriggers: names(
+      await query(TRIGGERS_ON, [
+        schema,
+        table,
+        [triggers.inserted, triggers.deleted, triggers.truncated, triggers.rekeyed],
+      ]),
+    ),
   };
 }
 

@@ -340,6 +340,10 @@ describe("side-table install", () => {
     key: "id",
     storage: "side-table",
     keyType: "integer",
+    // `integer`'s oid and equality, as migrate reads them from the catalog (the engine's plan
+    // renders the same).
+    keyTypeOid: 23,
+    keyEqualityOid: 96,
   } as const;
 
   it("matches the fixture byte for byte", async () => {
@@ -624,7 +628,7 @@ describe("side-table install", () => {
     expect(String(kept[0]?.["def"])).not.toContain("listings_answers");
   });
 
-  it("a deleted record's side row stays and the view shows no record for it", async () => {
+  it("a deleted record's side row goes with it and the view shows no record for it", async () => {
     const w = await world();
     await seed(w, 2);
     await migrateOn(w);
@@ -632,9 +636,9 @@ describe("side-table install", () => {
       `insert into facetdb.listings_answers (id, is_scam, is_scam_probability, facetdb_status, facetdb_reviewed)
        values (1, true, 0.9, 'done', true)`,
     );
-    // No foreign key: the delete succeeds and leaves the side row behind.
+    // No foreign key: the delete succeeds, and its trigger takes the side row.
     await w.client.query(`delete from public.listings where id = 1`);
-    expect(await w.client.query(`select id from facetdb.listings_answers`)).toEqual([{ id: 1 }]);
+    expect(await w.client.query(`select id from facetdb.listings_answers`)).toEqual([]);
     expect(await w.client.query(`select id from public.listings_with_answers order by id`)).toEqual(
       [{ id: 2 }],
     );

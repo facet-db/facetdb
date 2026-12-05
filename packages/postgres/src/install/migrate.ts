@@ -8,6 +8,8 @@ import {
 } from "@facetdb/core";
 import {
   BODY_TAG,
+  KEY_MISFIT_STATE,
+  keyMisfit,
   readSideTable,
   SIDE_MARK,
   SIDE_TABLE_SCHEMA,
@@ -17,9 +19,17 @@ import {
   sideTableMark,
   sideTableName,
   sideTieProblem,
+  sideTriggerNames,
   sideViewName,
 } from "../scan/index.ts";
-import { connectPostgres, type SqlConnect, type SqlQuery, type SqlRow } from "../sql/index.ts";
+import {
+  connectPostgres,
+  quoteIdent,
+  quoteTable,
+  type SqlConnect,
+  type SqlQuery,
+  type SqlRow,
+} from "../sql/index.ts";
 import { rekeyNotes } from "../store/index.ts";
 import {
   anotherProject,
@@ -49,7 +59,12 @@ import {
  *
  * @deprecated as an export: `EngineTarget` (core) with `postgresEngine.planInstall`.
  */
-export type MigrateSource = Omit<TableSource, "key" | "keyType"> & { readonly key?: string };
+export type MigrateSource = Omit<
+  TableSource,
+  "key" | "keyType" | "keyTypeOid" | "keyEqualityOid"
+> & {
+  readonly key?: string;
+};
 
 /** @deprecated as an export: `EngineTarget` and `InstallOptions` (core) with `postgresEngine.planInstall`. */
 export type MigratePlan = {
@@ -127,6 +142,10 @@ type Inspection = {
   readonly primaryKey: readonly string[];
   /** The primary key column's SQL type as `format_type` prints it; side-table mode creates its key with it. */
   readonly keyType: string | undefined;
+  /** Its type oid: `enqueue_side` compares a record's key type with it, resolving no name. */
+  readonly keyTypeOid: number | undefined;
+  /** Its equality operator's oid, from the primary key's opclass: `enqueue_side` confirms it. */
+  readonly keyEqualityOid: number | undefined;
   /** The columns of `facetdb.<table>_answers` (none when it does not exist); looked up in every mode, so a switch of mode is noticed. */
   readonly sideColumns: readonly string[];
   /** `data_type` of each side-table column, to notice a question whose type changed there too. */
@@ -170,7 +189,21 @@ type Inspection = {
   readonly otherProjects: readonly string[];
   /** Whether the worker login holds grants in other databases of this server. */
   readonly usedElsewhere: boolean;
+  /** The side key's type as `format_type` prints it, when the side table has the key column. */
+  readonly sideKeyType: string | undefined;
+  /**
+   * Side-table mode, the side key's type not the source key's: whether some side key would not
+   * survive the source key's type unchanged (`sideKeyAlignment` refuses then).
+   */
+  readonly sideKeyMisfit: boolean;
+  /** Whether the table has the insert trigger already (an install from an earlier version has not). */
+  readonly insertTrigger: boolean;
+  /** Whether the table is a partitioned one (`relkind` `p`): the insert trigger fires per row. */
+  readonly partitioned: boolean;
 };
+
+const PARTITIONED_QUERY = `select c.relkind = 'p' as partitioned from pg_catalog.pg_class c
+ where c.oid = to_regclass(format('%I.%I', $1::text, $2::text))`;
 
 const EXISTS_QUERY = `select 1 from information_schema.tables where table_schema = $1 and table_name = $2`;
 
@@ -184,12 +217,59 @@ const PRIMARY_KEY_QUERY = `select kcu.column_name as name
  where tc.table_schema = $1 and tc.table_name = $2 and tc.constraint_type = 'PRIMARY KEY'
  order by kcu.ordinal_position`;
 
-const KEY_TYPE_QUERY = `select format_type(a.atttypid, a.atttypmod) as type
+/**
+ * The key's type as `format_type` prints it, its oid, and the oid of its equality: the btree
+ * equality (strategy 3) of the opclass the primary key's index uses, which `enqueue_side` takes
+ * once the catalog confirms it (oids read as bigint: an oid is unsigned).
+ */
+const KEY_TYPE_QUERY = `select format_type(a.atttypid, a.atttypmod) as type, a.atttypid::bigint as oid,
+       (select m.amopopr::bigint
+          from pg_catalog.pg_index i
+          join pg_catalog.pg_opclass c on c.oid = i.indclass[0]
+          join pg_catalog.pg_amop m on m.amopfamily = c.opcfamily and m.amopmethod = c.opcmethod
+           and m.amopstrategy = 3 and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype
+         where i.indrelid = a.attrelid and i.indisprimary) as equality
   from pg_catalog.pg_attribute a
  where a.attrelid = format('%I.%I', $1::text, $2::text)::regclass and a.attname = $3 and not a.attisdropped`;
 
 const SIDE_COLUMNS_QUERY = `select column_name as name, data_type as type from information_schema.columns
  where table_schema = $1 and table_name = $2 order by ordinal_position`;
+
+/** A column's type as `format_type` prints it, by the relation's name; none when it is not there. */
+const COLUMN_TYPE_QUERY = `select format_type(a.atttypid, a.atttypmod) as type
+  from pg_catalog.pg_attribute a
+ where a.attrelid = to_regclass(format('%I.%I', $1::text, $2::text)) and a.attname = $3
+   and a.attnum > 0 and not a.attisdropped`;
+
+/** Whether a trigger of that name is on the table. */
+const TRIGGER_QUERY = `select 1 from pg_catalog.pg_trigger t
+ where t.tgrelid = to_regclass(format('%I.%I', $1::text, $2::text)) and t.tgname = $3 and not t.tgisinternal`;
+
+/**
+ * Whether some side key would not read back unchanged as `type` (the check `sideKeyAlignment`
+ * makes again inside the script): a key the type cannot hold fails the cast, a data exception.
+ * Names are the catalog's, quoted; `type` is `format_type`'s, as the side table is created with.
+ */
+async function misfitKeys(
+  query: SqlQuery,
+  side: string,
+  key: string,
+  type: string,
+): Promise<boolean> {
+  const column = `a.${quoteIdent(key)}`;
+  try {
+    const rows = await query(
+      `select exists (select 1 from ${side} a where ((${column}::text)::${type})::text is distinct from ${column}::text) as misfit`,
+    );
+    return rows[0]?.["misfit"] === true;
+  } catch (error) {
+    // The driver's error, a boundary: a key the type cannot hold is a data exception (class 22).
+    if (error instanceof Error && "code" in error && String(error.code).startsWith("22")) {
+      return true;
+    }
+    throw error;
+  }
+}
 
 const SERVER_VERSION_QUERY = `select current_setting('server_version_num')::int as v`;
 
@@ -275,10 +355,14 @@ async function inspect(
   }
   const names = (rows: readonly SqlRow[]) => rows.map((row) => String(row["name"]));
   const primaryKey = names(await query(PRIMARY_KEY_QUERY, [schema, source.table]));
-  const keyType =
+  const keyRow =
     primaryKey.length === 1
-      ? String((await query(KEY_TYPE_QUERY, [schema, source.table, primaryKey[0]]))[0]?.["type"])
+      ? (await query(KEY_TYPE_QUERY, [schema, source.table, primaryKey[0]]))[0]
       : undefined;
+  const keyType = keyRow === undefined ? undefined : String(keyRow["type"]);
+  const keyTypeOid = keyRow === undefined ? undefined : Number(keyRow["oid"]);
+  const equality = keyRow?.["equality"];
+  const keyEqualityOid = equality === undefined || equality === null ? undefined : Number(equality);
   // Looked up in every mode, by the plain derived name (a name over the limit simply is not found).
   const sideRows = await query(SIDE_COLUMNS_QUERY, [SIDE_TABLE_SCHEMA, `${source.table}_answers`]);
   const sideColumns = names(sideRows);
@@ -347,10 +431,37 @@ async function inspect(
   const sourceReaders =
     source.storage === "side-table" &&
     (await query(READERS_QUERY, [schema, source.table])).length > 0;
+  const sideKey = primaryKey.length === 1 ? primaryKey[0] : undefined;
+  const sideKeyRow =
+    sideKey === undefined || sideColumns.length === 0
+      ? undefined
+      : (
+          await query(COLUMN_TYPE_QUERY, [SIDE_TABLE_SCHEMA, `${source.table}_answers`, sideKey])
+        )[0];
+  const sideKeyType = sideKeyRow === undefined ? undefined : String(sideKeyRow["type"]);
+  const sideKeyMisfit =
+    source.storage === "side-table" &&
+    sideKey !== undefined &&
+    keyType !== undefined &&
+    sideKeyType !== undefined &&
+    sideKeyType !== keyType &&
+    (await misfitKeys(
+      query,
+      quoteTable({ schema: SIDE_TABLE_SCHEMA, name: `${source.table}_answers` }),
+      sideKey,
+      keyType,
+    ));
+  const insertTrigger =
+    (await query(TRIGGER_QUERY, [schema, source.table, sideTriggerNames(source.table).inserted]))
+      .length > 0;
+  const partitioned =
+    (await query(PARTITIONED_QUERY, [schema, source.table]))[0]?.["partitioned"] === true;
   return {
     sourceReaders,
     primaryKey,
     keyType,
+    keyTypeOid,
+    keyEqualityOid,
     sideColumns,
     sideTypes,
     sideMark,
@@ -369,6 +480,10 @@ async function inspect(
     enqueuer,
     otherProjects,
     usedElsewhere,
+    sideKeyType,
+    sideKeyMisfit,
+    insertTrigger,
+    partitioned,
   };
 }
 
@@ -532,6 +647,10 @@ function refusal(plan: MigratePlan, inspection: Inspection): string | null {
   if (inspection.owner !== null && inspection.owner !== project.id) {
     return anotherProject(table, inspection.owner);
   }
+  // The side key follows a changed key type only when every key survives it unchanged.
+  if (sideMode && inspection.sideKeyMisfit) {
+    return keyMisfit(table, side, inspection.keyType ?? "");
+  }
   const { worker, enqueuer } = inspection;
   if (worker.superuser || worker.bypassRls || worker.createRole || worker.createDb) {
     return `the role ${workerName} on this server has rights FacetDB never uses (superuser, bypass RLS, create role or create database); FacetDB creates it with login only. Drop or rename that role, then run migrate again.`;
@@ -567,6 +686,8 @@ export type InstallDraft =
       readonly workerPasswordApplied: boolean;
       /** What the store's migrations in the script cannot settle (`rekeyNotes`). */
       readonly notes: readonly string[];
+      /** What the script does to the source's database beyond its text, one sentence each. */
+      readonly sourceNotes: readonly string[];
     }
   | { readonly ok: false; readonly reason: string };
 
@@ -593,13 +714,22 @@ export async function draftInstall(query: SqlQuery, plan: MigratePlan): Promise<
     ...plan.source,
     key,
     ...(inspection.keyType === undefined ? {} : { keyType: inspection.keyType }),
+    ...(inspection.keyTypeOid === undefined ? {} : { keyTypeOid: inspection.keyTypeOid }),
+    ...(inspection.keyEqualityOid === undefined
+      ? {}
+      : { keyEqualityOid: inspection.keyEqualityOid }),
+    partitioned: inspection.partitioned,
   };
   const statements = installSql(source, plan.questionSet, plan.project, {
     sourceReaders: inspection.sourceReaders,
     ...(plan.workerPassword === undefined ? {} : { workerPassword: plan.workerPassword }),
     ...(plan.roleSuffix === undefined ? {} : { roleSuffix: plan.roleSuffix }),
+    ...(inspection.sideKeyType === undefined ? {} : { sideKeyType: inspection.sideKeyType }),
   });
-  const present = plan.source.storage === "side-table" ? inspection.sideColumns : inspection.marked;
+  const sideMode = plan.source.storage === "side-table";
+  const present = sideMode ? inspection.sideColumns : inspection.marked;
+  const table = `${plan.source.schema ?? "public"}.${plan.source.table}`;
+  const side = `${SIDE_TABLE_SCHEMA}.${plan.source.table}_answers`;
   return {
     ok: true,
     key,
@@ -607,16 +737,38 @@ export async function draftInstall(query: SqlQuery, plan: MigratePlan): Promise<
     changed: installOwnedColumns(plan.questionSet).some((name) => !present.includes(name)),
     workerPasswordApplied: plan.workerPassword !== undefined,
     notes: await rekeyNotes(query),
+    sourceNotes: [
+      // Said once, by the plan that adds the triggers.
+      ...(sideMode && !inspection.insertTrigger
+        ? [
+            `${table}: a deleted record's answers go with it, a record whose key changes starts fresh under its new key, and a record inserted under a key that an earlier record used starts with no answers (the decision log keeps the earlier answers).`,
+            inspection.partitioned
+              ? `${table}: on this partitioned table that check runs for each inserted row; in that form a bulk insert took about half again as long, measured on a plain table.`
+              : `${table}: that check adds about a quarter of a millisecond to each insert statement, a few percent to a bulk insert.`,
+          ]
+        : []),
+      ...(sideMode &&
+      inspection.sideKeyType !== undefined &&
+      inspection.keyType !== undefined &&
+      inspection.sideKeyType !== inspection.keyType
+        ? [
+            `${side}: its key ${key} becomes ${inspection.keyType}, as ${table}'s is, which rewrites the side table while ${table} takes no reads or writes, until the install ends.`,
+          ]
+        : []),
+    ],
   };
 }
 
 /**
- * The script's own check on the logs' grants, which rolls the whole install back (`LOG_GRANTS_STATE`),
- * as the refusal it is, in its own words; undefined for any other error. The driver's error is a
+ * The script's own checks, which roll the whole install back, as the refusal each is, in its own
+ * words: the logs' grants (`LOG_GRANTS_STATE`) and a side key that cannot follow the table's key
+ * type unchanged (`KEY_MISFIT_STATE`); undefined for any other error. The driver's error is a
  * boundary, read by its code.
  */
 export function installRefusal(error: unknown): string | undefined {
-  return error instanceof Error && "code" in error && error.code === LOG_GRANTS_STATE
+  return error instanceof Error &&
+    "code" in error &&
+    (error.code === LOG_GRANTS_STATE || error.code === KEY_MISFIT_STATE)
     ? error.message.replace(/^FacetDB: /, "")
     : undefined;
 }

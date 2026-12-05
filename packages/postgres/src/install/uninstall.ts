@@ -38,11 +38,13 @@ import {
   type InstallStatement,
   type ProjectRef,
   plain,
+  QUEUE_FUNCTIONS,
   queueKeyPrefix,
   type RoleSuffix,
   renderSql,
   SCHEMA_SETTING,
   TABLE_SETTING,
+  TRIGGER_FUNCTIONS,
   triggerName,
   workerRole,
 } from "./sql.ts";
@@ -99,7 +101,7 @@ export type UninstallSource = {
  */
 export type UninstallTarget = Pick<
   InstalledTable,
-  "schema" | "table" | "project" | "marked" | "sideColumns" | "viewMarked"
+  "schema" | "table" | "project" | "marked" | "sideColumns" | "viewMarked" | "sideTriggers"
 > & { readonly sourceId: string | undefined; readonly resumeOf: string };
 
 /**
@@ -180,8 +182,11 @@ export type TableRemoval = {
   readonly sideTable: string | undefined;
   /** FacetDB's marked view beside the table, as `schema.view`. */
   readonly view: string | undefined;
-  /** The change-capture trigger, when it is on the table. */
-  readonly trigger: string | undefined;
+  /**
+   * FacetDB's triggers on the table, as the catalog shows them: the change capture's, and in
+   * side-table mode the three that take a deleted, truncated or re-keyed record's answers.
+   */
+  readonly triggers: readonly string[];
   /** FacetDB's row-level policies on the table. */
   readonly policies: readonly string[];
   /** Whether the worker login exists, so its rights on the table are revoked. */
@@ -450,8 +455,12 @@ export function uninstallSql(
     ]),
     // Before anything changes: a log another installed table may share is never purged.
     ...(purged === undefined ? [] : [sharedLogGuardStatement()]),
-    // Change capture first, so nothing is queued while the rest goes.
+    // Change capture first, so nothing is queued while the rest goes; then the side-table mode
+    // triggers the catalog shows, before the side table and their functions go.
     plain("capture", `drop trigger if exists ${quoteIdent(triggerName(source))} on ${table}`),
+    ...source.sideTriggers.map((name) =>
+      plain("capture", `drop trigger if exists ${quoteIdent(name)} on ${table}`),
+    ),
     plain("grants", `drop policy if exists ${quoteIdent("facetdb_reads")} on ${table}`),
     plain("grants", `drop policy if exists ${quoteIdent("facetdb_writes")} on ${table}`),
     plain(
@@ -530,7 +539,7 @@ declare
   f regprocedure;
   v_blocked text;
 begin
-  foreach name in array array['enqueue', 'enqueue_keep', 'enqueue_side'] loop
+  foreach name in array array[${TRIGGER_FUNCTIONS.map(quoteLiteral).join(", ")}] loop
     f := to_regprocedure(format('%I.%I()', 'facetdb', name));
     if f is not null and not exists (select 1 from pg_catalog.pg_trigger t where t.tgfoid = f) then
       ${dropOrStop("execute format('drop function %s', f)", "f::text")};
@@ -634,7 +643,7 @@ ${IN_USE_DECLARE}
              select 1 from pg_catalog.pg_trigger t
                join pg_catalog.pg_proc p on p.oid = t.tgfoid
               where p.pronamespace = to_regnamespace('facetdb')
-                and p.proname in ('enqueue', 'enqueue_keep', 'enqueue_side')
+                and p.proname in (${QUEUE_FUNCTIONS.map(quoteLiteral).join(", ")})
                 and not t.tgisinternal) then
           ${dropOrStop(`drop table ${JOBS_TABLE}`, "'facetdb.jobs'")};
         end if;
@@ -1345,7 +1354,7 @@ const QUEUE_TRIGGERS = `select distinct n.nspname as schema, c.relname as name
   join pg_catalog.pg_class c on c.oid = t.tgrelid
   join pg_catalog.pg_namespace n on n.oid = c.relnamespace
  where p.pronamespace = to_regnamespace('facetdb')
-   and p.proname in ('enqueue', 'enqueue_keep', 'enqueue_side')
+   and p.proname in (${QUEUE_FUNCTIONS.map(quoteLiteral).join(", ")})
    and not t.tgisinternal
  order by 1, 2`;
 
@@ -1359,7 +1368,7 @@ const QUEUE_FUNCTION_CALLERS = `select p.proname::text as name, n.nspname::text 
   left join pg_catalog.pg_class c on c.oid = t.tgrelid
   left join pg_catalog.pg_namespace n on n.oid = c.relnamespace
  where p.pronamespace = to_regnamespace('facetdb')
-   and p.proname in ('enqueue', 'enqueue_keep', 'enqueue_side')
+   and p.proname in (${TRIGGER_FUNCTIONS.map(quoteLiteral).join(", ")})
  order by 1, 2, 3`;
 
 const inRun = (run: readonly TableName[], schema: string, table: string) =>
@@ -1601,7 +1610,10 @@ async function tableRemoval(
         ? undefined
         : `${SIDE_TABLE_SCHEMA}.${installed.table}_answers`,
     view: installed.viewMarked ? `${installed.schema}.${sideViewName(installed.table)}` : undefined,
-    trigger: row?.["trigger"] === true ? triggerName(installed) : undefined,
+    triggers: [
+      ...(row?.["trigger"] === true ? [triggerName(installed)] : []),
+      ...installed.sideTriggers,
+    ],
     policies: Array.isArray(policies) ? policies.map(String) : [],
     workerGrants: worker,
     // As the script's revoke: never on the `facetdb` schema, and not while another table is in it,
@@ -1751,9 +1763,7 @@ const FACETDB_TABLES: readonly string[] = [
 /** Every function FacetDB makes in its schema, by signature as `oidvectortypes` writes it. */
 const FACETDB_FUNCTIONS: readonly string[] = [
   ...SWEPT_FUNCTIONS,
-  "facetdb.enqueue()",
-  "facetdb.enqueue_keep()",
-  "facetdb.enqueue_side()",
+  ...TRIGGER_FUNCTIONS.map((name) => `facetdb.${name}()`),
 ];
 
 /**
@@ -1893,7 +1903,7 @@ async function queueFunctions(query: SqlQuery): Promise<readonly string[]> {
   const rows = await query(
     `select p.proname::text as name from pg_catalog.pg_proc p
       where p.pronamespace = to_regnamespace('facetdb')
-        and p.proname in ('enqueue', 'enqueue_keep', 'enqueue_side')
+        and p.proname in (${TRIGGER_FUNCTIONS.map(quoteLiteral).join(", ")})
       order by 1`,
   );
   return rows.map((row) => String(row["name"]));

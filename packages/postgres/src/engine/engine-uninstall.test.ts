@@ -308,7 +308,7 @@ describe("planUninstall, as the old plan read it", () => {
     ]);
   });
 
-  it("in side-table mode removes the side table and the view, and one policy", async () => {
+  it("in side-table mode removes the side table and the view, its five triggers, and one policy", async () => {
     await freshWorld();
     await install({ table: "listings", storage: "side-table" });
     const { old, plan } = await plans();
@@ -317,6 +317,10 @@ describe("planUninstall, as the old plan read it", () => {
       own("side-table", "facetdb.listings_answers"),
       own("view", "public.listings_with_answers"),
       own("trigger", "facetdb_listings"),
+      own("trigger", "facetdb_listings_ins"),
+      own("trigger", "facetdb_listings_del"),
+      own("trigger", "facetdb_listings_trn"),
+      own("trigger", "facetdb_listings_key"),
       own("policy", "facetdb_reads"),
       own("jobs-table", "facetdb.jobs"),
       own("grant", "facetdb_worker"),

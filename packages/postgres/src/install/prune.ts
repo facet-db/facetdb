@@ -141,7 +141,33 @@ export type PruneCatalog = {
   readonly columns: readonly string[];
   /** The source table's columns on which the worker login holds a column-level select. */
   readonly workerSelect?: readonly string[];
+  /**
+   * Side-table mode: the side rows whose record is gone, as counted when the plan was made; the
+   * script deletes them only when there were some.
+   */
+  readonly orphans?: number;
 };
+
+/**
+ * The side rows of records that are gone, counted when the plan is made: one pass over the side
+ * table, each key looked up in the table's primary key, under the plain read locks a query takes. A
+ * large side table makes it as slow as a `count(*)` of it.
+ */
+function orphansQuery(source: TableSource): string {
+  return `select count(*)::bigint as n from ${sideTableRelation(source)} a\n${recordGone(source)}`;
+}
+
+/** The statement that deletes them, in the script, after the tie is checked again. */
+function orphansDelete(source: TableSource): string {
+  return `delete from ${sideTableRelation(source)} a\n${recordGone(source)}`;
+}
+
+/** A side row `a` whose key no record of the table has. */
+function recordGone(source: TableSource): string {
+  const key = quoteIdent(source.key);
+  const table = quoteTable({ schema: source.schema, name: source.table });
+  return ` where not exists (select 1 from ${table} s where s.${key} = a.${key})`;
+}
 
 /**
  * The columns the worker may still read that the question set no longer asks about: a state column
@@ -258,7 +284,8 @@ export function pruneSql(
 ): readonly InstallStatement[] {
   const removed = prunedColumns(source, questionSet, catalog);
   const revoked = revokedColumns(source, questionSet, catalog);
-  if (removed.length === 0 && revoked.length === 0) {
+  const orphans = source.storage === "side-table" ? (catalog.orphans ?? 0) : 0;
+  if (removed.length === 0 && revoked.length === 0 && orphans === 0) {
     return [];
   }
   const table = quoteTable({ schema: source.schema, name: source.table });
@@ -272,7 +299,7 @@ export function pruneSql(
     ),
     ...(revoked.length === 0 ? [] : revokedCheck(source, revoked, worker)),
   ];
-  if (removed.length === 0) {
+  if (removed.length === 0 && orphans === 0) {
     return [...SCRIPT_HEADER, ...revokes];
   }
   if (source.storage !== "side-table") {
@@ -303,7 +330,12 @@ export function pruneSql(
       [SCHEMA_SETTING, source.schema ?? "public"],
       [TABLE_SETTING, source.table],
     ]),
-    // The columns go only while the side table is still this table's as the plan read it.
+    // The customer's table before the side table, the order its writes take them in (their
+    // triggers write the side table), so a TRUNCATE of it never meets this script in a lock cycle.
+    // A read lock: the application's reads and writes go on.
+    plain("settings", `lock table ${table} in access share mode`),
+    // The columns and the rows go only while the side table is still this table's as the plan read
+    // it.
     plain(
       "columns",
       sideTieGuardSql(
@@ -312,11 +344,16 @@ export function pruneSql(
         `current_setting('${TABLE_SETTING}')`,
       ),
     ),
-    ...sideTableStatements(source, remaining, {
-      whileViewDropped: removed.map(
-        (name) => `alter table ${side} drop column ${quoteIdent(name)}`,
-      ),
-    }).map((text) => plain("columns", text)),
+    // The answers of records that are gone: a delete made while the triggers did not fire, a
+    // restore. The decision log keeps them.
+    ...(orphans === 0 ? [] : [plain("data", orphansDelete(source))]),
+    ...(removed.length === 0
+      ? []
+      : sideTableStatements(source, remaining, {
+          whileViewDropped: removed.map(
+            (name) => `alter table ${side} drop column ${quoteIdent(name)}`,
+          ),
+        }).map((text) => plain("columns", text))),
   ];
 }
 
@@ -417,7 +454,9 @@ export async function draftPrune(
     storage: side ? "side-table" : "inline",
   };
   const worker = workerRole(options.roleSuffix);
+  const orphans = side ? Number((await query(orphansQuery(source)))[0]?.["n"] ?? 0) : 0;
   const catalog = {
+    orphans,
     columns: installed.sideColumns ?? installed.marked,
     // One row per grantor: a column two roles granted is one column to revoke, listed once.
     workerSelect: [
@@ -440,10 +479,17 @@ export async function draftPrune(
     dropped: droppedColumns(source, options.questionSet, catalog),
     keptColumns: keptColumns(source, options.questionSet, catalog),
     revoked,
-    notes: foreignGrants.map(
-      ({ column, grantor }) =>
-        `${column}: a grant by ${grantor} remains; only that role can revoke it`,
-    ),
+    notes: [
+      ...foreignGrants.map(
+        ({ column, grantor }) =>
+          `${column}: a grant by ${grantor} remains; only that role can revoke it`,
+      ),
+      ...(orphans === 0
+        ? []
+        : [
+            `${SIDE_TABLE_SCHEMA}.${sideTableName(installed.table)}: the answers of ${orphans} ${orphans === 1 ? "record" : "records"} that no longer exist are deleted (counted when this plan was made); the decision log keeps them.`,
+          ]),
+    ],
     foreignGrants,
     statements: pruneSql(
       source,

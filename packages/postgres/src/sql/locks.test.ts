@@ -264,6 +264,28 @@ end $$`,
                    and policyname = 'facetdb_reads')`,
     ]);
   });
+
+  it("reads a do block's exception handlers, their statements as if they ran", () => {
+    const locks = statementLocks(
+      `do $$
+declare
+  v boolean;
+begin
+  execute format('select exists (select 1 from %I.%I)', 'facetdb', 'listings_answers') into v;
+  if v then
+    raise exception 'one';
+  end if;
+exception when data_exception then
+  raise exception 'two';
+when others then
+  lock table public.listings in share mode;
+end $$`,
+      new Map(),
+    );
+    expect(locks).toMatchObject([
+      { relation: { schema: "public", name: "listings" }, mode: "share", when: [] },
+    ]);
+  });
 });
 
 describe("a statement the reader does not know", () => {

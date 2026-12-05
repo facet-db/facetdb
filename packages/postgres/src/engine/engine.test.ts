@@ -208,7 +208,19 @@ describe("planInstall", () => {
         }),
       );
       expect(engine.render(plan)).toBe(await readFile(FIXTURES[storage], "utf8"));
-      expect(plan).toMatchObject({ transactional: true, removes: [], keeps: [], notes: [] });
+      expect(plan).toMatchObject({
+        transactional: true,
+        removes: [],
+        keeps: [],
+        // Side-table mode says once, when it adds the triggers, what they do.
+        notes:
+          storage === "inline"
+            ? []
+            : [
+                "public.listings: a deleted record's answers go with it, a record whose key changes starts fresh under its new key, and a record inserted under a key that an earlier record used starts with no answers (the decision log keeps the earlier answers).",
+                "public.listings: that check adds about a quarter of a millisecond to each insert statement, a few percent to a bulk insert.",
+              ],
+      });
       expect(plan.confirm).toBeUndefined();
     }
     // The schema named as the config names it changes nothing.

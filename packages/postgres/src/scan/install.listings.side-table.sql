@@ -610,6 +610,8 @@ grant select (record_key), update (claimed_at, claimed_by) on "facetdb"."jobs" t
 
 grant select ("id", "facetdb_status"), update ("facetdb_status") on "facetdb"."listings_answers" to "facetdb_enqueue";
 
+grant delete, truncate on "facetdb"."listings_answers" to "facetdb_enqueue";
+
 create or replace function "facetdb"."enqueue"() returns trigger
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -641,10 +643,56 @@ create or replace function "facetdb"."enqueue_side"() returns trigger
 language plpgsql security definer set search_path = '' as $$
 declare
   key text;
+  key_type oid;
+  base_type oid;
+  same boolean;
+  equality oid;
+  op text;
 begin
-  execute format('select ($1).%I::text', tg_argv[0]) into key using new;
-  execute format('update %I.%I set %I = ''pending'' where %I = ($1).%I and %I is distinct from ''pending''',
-                 tg_argv[2], tg_argv[3], 'facetdb_status', tg_argv[0], tg_argv[0], 'facetdb_status') using new;
+  if tg_argv[2] is distinct from 'facetdb' then
+    raise exception 'FacetDB: facetdb.enqueue_side runs only as the trigger FacetDB installs';
+  end if;
+  -- The key, its type, and, in the same statement, its base type: `coalesce` with a null resolves
+  -- a domain to the type under it, whose equality a domain key's index uses.
+  execute format('select ($1).%1$I::text, pg_catalog.pg_typeof(($1).%1$I)::oid, pg_catalog.pg_typeof(coalesce(($1).%1$I, null))::oid',
+                 tg_argv[0])
+    into key, key_type, base_type using new;
+  -- Keys compare in their own type, by the side key's index and the key's own equality (confirmed
+  -- by the catalog, never taken as text: keyEquality); as text only while the record's key is not
+  -- of the side key's type (the customer changed the key's type and migrate has not aligned the
+  -- side key yet). The fifth argument, the type's oid as migrate read it, spares a
+  -- catalog read per row when it matches; when it does not (absent, or a dump and restore gave the
+  -- type another oid) the catalog says. When nothing can tell, the keys compare in their own type.
+  same := key_type = case when tg_argv[4] ~ '^[0-9]{1,10}$'
+              then case when tg_argv[4]::bigint < 4294967296 then tg_argv[4]::bigint::oid end end;
+  if same is not true then
+    same := key_type = (select a.atttypid from pg_catalog.pg_attribute a
+                         where a.attrelid = pg_catalog.to_regclass(format('%I.%I', tg_argv[2], tg_argv[3]))
+                           and a.attname = tg_argv[0] and not a.attisdropped);
+  end if;
+  equality := case when tg_argv[5] ~ '^[0-9]{1,10}$'
+              then case when tg_argv[5]::bigint < 4294967296 then tg_argv[5]::bigint::oid end end;
+  if base_type >= 16384 then
+    if exists (select from pg_catalog.pg_amop m
+                where m.amopopr = equality and m.amopmethod = 403 and m.amopstrategy = 3
+                  and m.amoplefttype = base_type and m.amoprighttype = base_type) then
+      op := pg_catalog.format('operator(%s)', equality::pg_catalog.regoper);
+    else
+      select pg_catalog.format('operator(%I.%s)', n.nspname, o.oprname) into op
+      from pg_catalog.pg_index i
+      join pg_catalog.pg_opclass c on c.oid = i.indclass[0]
+      join pg_catalog.pg_amop m on m.amopfamily = c.opcfamily and m.amopmethod = c.opcmethod
+       and m.amopstrategy = 3 and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype
+      join pg_catalog.pg_operator o on o.oid = m.amopopr
+      join pg_catalog.pg_namespace n on n.oid = o.oprnamespace
+     where i.indrelid = pg_catalog.to_regclass(format('%I.%I', tg_argv[2], tg_argv[3])) and i.indisprimary;
+    end if;
+  end if;
+  op := coalesce(op, '=');
+  execute format(case when same is not false
+                      then 'update %1$I.%2$I set %3$I = ''pending'' where %4$I %5$s ($1).%4$I and %3$I is distinct from ''pending'''
+                      else 'update %1$I.%2$I set %3$I = ''pending'' where %4$I::text = ($1).%4$I::text and %3$I is distinct from ''pending''' end,
+                 tg_argv[2], tg_argv[3], 'facetdb_status', tg_argv[0], op) using new;
   insert into "facetdb"."jobs" (record_key)
   values (tg_argv[1] || key)
   on conflict (record_key) do update set claimed_at = null, claimed_by = null;
@@ -652,20 +700,357 @@ begin
   return new;
 end $$;
 
+create or replace function "facetdb"."side_insert"() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_side regclass := pg_catalog.to_regclass(pg_catalog.format('%I.%I', tg_argv[2], tg_argv[3]));
+  v_root regclass := coalesce(pg_catalog.pg_partition_root(tg_relid), tg_relid);
+  v_schema name;
+  v_table name;
+  v_key text := tg_argv[0];
+  v_type oid;
+  v_same boolean;
+  v_new text;
+  v_op text;
+begin
+  if tg_when <> 'AFTER' or tg_op <> 'INSERT' or tg_argv[2] is distinct from 'facetdb' then
+    raise exception 'FacetDB: facetdb.side_insert runs only as the after-insert trigger FacetDB installs';
+  end if;
+  select n.nspname, c.relname into v_schema, v_table
+    from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+   where c.oid = v_root;
+  v_type := (select a.atttypid from pg_catalog.pg_attribute a
+              where a.attrelid = v_side and a.attname = v_key and not a.attisdropped);
+  v_same := v_type = (select a.atttypid from pg_catalog.pg_attribute a
+                       where a.attrelid = tg_relid and a.attname = v_key and not a.attisdropped);
+  if v_side is null or v_same is null
+     or not (exists (select d.refobjid from pg_catalog.pg_policy p
+    join pg_catalog.pg_depend d on d.classid = 'pg_catalog.pg_policy'::regclass and d.objid = p.oid
+     and d.refclassid = 'pg_catalog.pg_class'::regclass and d.refobjid <> p.polrelid
+   where p.polrelid = v_side and p.polname = 'facetdb_side_reads' and d.refobjid = v_root)
+             or (not exists (select 1 from pg_catalog.pg_policy p
+                              where p.polrelid = v_side and p.polname = 'facetdb_side_reads')
+                 and pg_catalog.obj_description(v_side, 'pg_class') = 'facetdb side table of "' || replace(v_schema, '"', '""') || '"."' || replace(v_table, '"', '""') || '"')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_table_privilege(v_side, 'DELETE')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_column_privilege(v_side, v_key, 'SELECT')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if v_type >= 16384 then
+    select pg_catalog.format('operator(%I.%s)', n.nspname, o.oprname) into v_op
+      from pg_catalog.pg_index i
+      join pg_catalog.pg_opclass c on c.oid = i.indclass[0]
+      join pg_catalog.pg_amop m on m.amopfamily = c.opcfamily and m.amopmethod = c.opcmethod
+       and m.amopstrategy = 3 and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype
+      join pg_catalog.pg_operator o on o.oid = m.amopopr
+      join pg_catalog.pg_namespace n on n.oid = o.oprnamespace
+     where i.indrelid = v_side and i.indisprimary;
+  end if;
+  v_op := coalesce(v_op, '=');
+  if tg_level = 'STATEMENT' then
+    execute pg_catalog.format('delete from %1$s a using facetdb_inserted o where ' || case when v_same then 'a.%2$I %3$s o.%2$I' else 'a.%2$I::text = o.%2$I::text' end, v_side, v_key, v_op);
+  else
+    execute pg_catalog.format('delete from %1$s a where ' || case when v_same then 'a.%2$I %3$s ($1).%2$I' else 'a.%2$I::text = ($1).%2$I::text' end, v_side, v_key, v_op) using new;
+  end if;
+  return null;
+end $$;
+
+create or replace function "facetdb"."side_delete"() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_side regclass := pg_catalog.to_regclass(pg_catalog.format('%I.%I', tg_argv[2], tg_argv[3]));
+  v_root regclass := coalesce(pg_catalog.pg_partition_root(tg_relid), tg_relid);
+  v_schema name;
+  v_table name;
+  v_key text := tg_argv[0];
+  v_type oid;
+  v_same boolean;
+  v_new text;
+  v_op text;
+begin
+  if tg_when <> 'AFTER' or tg_op <> 'DELETE' or tg_level <> 'STATEMENT' or tg_argv[2] is distinct from 'facetdb' then
+    raise exception 'FacetDB: facetdb.side_delete runs only as the after-delete trigger FacetDB installs';
+  end if;
+  select n.nspname, c.relname into v_schema, v_table
+    from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+   where c.oid = v_root;
+  v_type := (select a.atttypid from pg_catalog.pg_attribute a
+              where a.attrelid = v_side and a.attname = v_key and not a.attisdropped);
+  v_same := v_type = (select a.atttypid from pg_catalog.pg_attribute a
+                       where a.attrelid = tg_relid and a.attname = v_key and not a.attisdropped);
+  if v_side is null or v_same is null
+     or not (exists (select d.refobjid from pg_catalog.pg_policy p
+    join pg_catalog.pg_depend d on d.classid = 'pg_catalog.pg_policy'::regclass and d.objid = p.oid
+     and d.refclassid = 'pg_catalog.pg_class'::regclass and d.refobjid <> p.polrelid
+   where p.polrelid = v_side and p.polname = 'facetdb_side_reads' and d.refobjid = v_root)
+             or (not exists (select 1 from pg_catalog.pg_policy p
+                              where p.polrelid = v_side and p.polname = 'facetdb_side_reads')
+                 and pg_catalog.obj_description(v_side, 'pg_class') = 'facetdb side table of "' || replace(v_schema, '"', '""') || '"."' || replace(v_table, '"', '""') || '"')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_table_privilege(v_side, 'DELETE')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_column_privilege(v_side, v_key, 'SELECT')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if v_type >= 16384 then
+    select pg_catalog.format('operator(%I.%s)', n.nspname, o.oprname) into v_op
+      from pg_catalog.pg_index i
+      join pg_catalog.pg_opclass c on c.oid = i.indclass[0]
+      join pg_catalog.pg_amop m on m.amopfamily = c.opcfamily and m.amopmethod = c.opcmethod
+       and m.amopstrategy = 3 and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype
+      join pg_catalog.pg_operator o on o.oid = m.amopopr
+      join pg_catalog.pg_namespace n on n.oid = o.oprnamespace
+     where i.indrelid = v_side and i.indisprimary;
+  end if;
+  v_op := coalesce(v_op, '=');
+  execute pg_catalog.format('delete from %1$s a using facetdb_deleted o where ' || case when v_same then 'a.%2$I %3$s o.%2$I' else 'a.%2$I::text = o.%2$I::text' end, v_side, v_key, v_op);
+  return null;
+end $$;
+
+create or replace function "facetdb"."side_truncate"() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_side regclass := pg_catalog.to_regclass(pg_catalog.format('%I.%I', tg_argv[2], tg_argv[3]));
+  v_root regclass := coalesce(pg_catalog.pg_partition_root(tg_relid), tg_relid);
+  v_schema name;
+  v_table name;
+  v_key text := tg_argv[0];
+  v_type oid;
+  v_same boolean;
+  v_new text;
+  v_op text;
+begin
+  if tg_when <> 'AFTER' or tg_op <> 'TRUNCATE' or tg_argv[2] is distinct from 'facetdb' then
+    raise exception 'FacetDB: facetdb.side_truncate runs only as the after-truncate trigger FacetDB installs';
+  end if;
+  select n.nspname, c.relname into v_schema, v_table
+    from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+   where c.oid = v_root;
+  v_type := (select a.atttypid from pg_catalog.pg_attribute a
+              where a.attrelid = v_side and a.attname = v_key and not a.attisdropped);
+  v_same := v_type = (select a.atttypid from pg_catalog.pg_attribute a
+                       where a.attrelid = tg_relid and a.attname = v_key and not a.attisdropped);
+  if v_side is null or v_same is null
+     or not (exists (select d.refobjid from pg_catalog.pg_policy p
+    join pg_catalog.pg_depend d on d.classid = 'pg_catalog.pg_policy'::regclass and d.objid = p.oid
+     and d.refclassid = 'pg_catalog.pg_class'::regclass and d.refobjid <> p.polrelid
+   where p.polrelid = v_side and p.polname = 'facetdb_side_reads' and d.refobjid = v_root)
+             or (not exists (select 1 from pg_catalog.pg_policy p
+                              where p.polrelid = v_side and p.polname = 'facetdb_side_reads')
+                 and pg_catalog.obj_description(v_side, 'pg_class') = 'facetdb side table of "' || replace(v_schema, '"', '""') || '"."' || replace(v_table, '"', '""') || '"')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_table_privilege(v_side, 'TRUNCATE')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_table_privilege(v_side, 'DELETE')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if v_type >= 16384 then
+    select pg_catalog.format('operator(%I.%s)', n.nspname, o.oprname) into v_op
+      from pg_catalog.pg_index i
+      join pg_catalog.pg_opclass c on c.oid = i.indclass[0]
+      join pg_catalog.pg_amop m on m.amopfamily = c.opcfamily and m.amopmethod = c.opcmethod
+       and m.amopstrategy = 3 and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype
+      join pg_catalog.pg_operator o on o.oid = m.amopopr
+      join pg_catalog.pg_namespace n on n.oid = o.oprnamespace
+     where i.indrelid = v_side and i.indisprimary;
+  end if;
+  v_op := coalesce(v_op, '=');
+  -- A table with inheritance children: a truncate of it alone (truncate only) keeps theirs, and
+  -- nothing here can tell the two apart. A partitioned table is always truncated whole.
+  if exists (select 1 from pg_catalog.pg_inherits i where i.inhparent = tg_relid)
+     and (select c.relkind from pg_catalog.pg_class c where c.oid = tg_relid) <> 'p' then
+    raise warning 'FacetDB: %.% has child tables, whose records a truncate may have kept, so %.% keeps its answers. Run facetdb migrate --prune to remove those of records that are gone.',
+      v_schema, v_table, tg_argv[2], tg_argv[3];
+    return null;
+  end if;
+  begin
+    execute pg_catalog.format('lock table %s in access exclusive mode nowait', v_side);
+    execute pg_catalog.format('truncate table %s', v_side);
+  exception when lock_not_available or object_in_use then
+    -- Another session holds the side table, or this one has it open (a cursor): a delete waits
+    -- for no table lock and minds no open cursor.
+    execute pg_catalog.format('delete from %s', v_side);
+  end;
+  return null;
+end $$;
+
+create or replace function "facetdb"."side_rekey"() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_side regclass := pg_catalog.to_regclass(pg_catalog.format('%I.%I', tg_argv[2], tg_argv[3]));
+  v_root regclass := coalesce(pg_catalog.pg_partition_root(tg_relid), tg_relid);
+  v_schema name;
+  v_table name;
+  v_key text := tg_argv[0];
+  v_type oid;
+  v_same boolean;
+  v_new text;
+  v_op text;
+begin
+  if tg_when <> 'AFTER' or tg_op <> 'UPDATE' or tg_level <> 'ROW' or tg_argv[2] is distinct from 'facetdb' then
+    raise exception 'FacetDB: facetdb.side_rekey runs only as the after-update trigger FacetDB installs';
+  end if;
+  select n.nspname, c.relname into v_schema, v_table
+    from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+   where c.oid = v_root;
+  v_type := (select a.atttypid from pg_catalog.pg_attribute a
+              where a.attrelid = v_side and a.attname = v_key and not a.attisdropped);
+  v_same := v_type = (select a.atttypid from pg_catalog.pg_attribute a
+                       where a.attrelid = tg_relid and a.attname = v_key and not a.attisdropped);
+  if v_side is null or v_same is null
+     or not (exists (select d.refobjid from pg_catalog.pg_policy p
+    join pg_catalog.pg_depend d on d.classid = 'pg_catalog.pg_policy'::regclass and d.objid = p.oid
+     and d.refclassid = 'pg_catalog.pg_class'::regclass and d.refobjid <> p.polrelid
+   where p.polrelid = v_side and p.polname = 'facetdb_side_reads' and d.refobjid = v_root)
+             or (not exists (select 1 from pg_catalog.pg_policy p
+                              where p.polrelid = v_side and p.polname = 'facetdb_side_reads')
+                 and pg_catalog.obj_description(v_side, 'pg_class') = 'facetdb side table of "' || replace(v_schema, '"', '""') || '"."' || replace(v_table, '"', '""') || '"')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_table_privilege(v_side, 'DELETE')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_column_privilege(v_side, v_key, 'SELECT')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.to_regclass('"facetdb"."jobs"') is not null) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_table_privilege('"facetdb"."jobs"', 'INSERT')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_column_privilege('"facetdb"."jobs"', 'record_key', 'SELECT')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_column_privilege('"facetdb"."jobs"', 'claimed_at', 'UPDATE')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if not (pg_catalog.has_column_privilege('"facetdb"."jobs"', 'claimed_by', 'UPDATE')) then
+    raise warning 'FacetDB: %.% is missing, not tied to %.%, or not writable by FacetDB, so the answers under the keys this % touched were not cleaned; the % went on. Run facetdb migrate, then facetdb migrate --prune.',
+      tg_argv[2], tg_argv[3], v_schema, v_table, pg_catalog.lower(tg_op), pg_catalog.lower(tg_op);
+    return null;
+  end if;
+  if v_type >= 16384 then
+    select pg_catalog.format('operator(%I.%s)', n.nspname, o.oprname) into v_op
+      from pg_catalog.pg_index i
+      join pg_catalog.pg_opclass c on c.oid = i.indclass[0]
+      join pg_catalog.pg_amop m on m.amopfamily = c.opcfamily and m.amopmethod = c.opcmethod
+       and m.amopstrategy = 3 and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype
+      join pg_catalog.pg_operator o on o.oid = m.amopopr
+      join pg_catalog.pg_namespace n on n.oid = o.oprnamespace
+     where i.indrelid = v_side and i.indisprimary;
+  end if;
+  v_op := coalesce(v_op, '=');
+  -- The answers under the old key were the record's before; any under the new key were another's.
+  execute pg_catalog.format(case when v_same then 'delete from %1$s a where a.%2$I %3$s ($1).%2$I or a.%2$I %3$s ($2).%2$I'
+                                 else 'delete from %1$s a where a.%2$I::text in (($1).%2$I::text, ($2).%2$I::text)' end,
+                            v_side, v_key, v_op) using old, new;
+  execute pg_catalog.format('select ($1).%I::text', v_key) into v_new using new;
+  insert into "facetdb"."jobs" (record_key)
+  values (tg_argv[1] || v_new)
+  on conflict (record_key) do update set claimed_at = null, claimed_by = null;
+  perform pg_catalog.pg_notify('facetdb_jobs', '');
+  return null;
+end $$;
+
 grant create on schema "facetdb" to "facetdb_enqueue";
 
 alter function "facetdb"."enqueue"() owner to "facetdb_enqueue";
 
+revoke execute on function "facetdb"."enqueue"() from public;
+
 alter function "facetdb"."enqueue_keep"() owner to "facetdb_enqueue";
 
+revoke execute on function "facetdb"."enqueue_keep"() from public;
+
 alter function "facetdb"."enqueue_side"() owner to "facetdb_enqueue";
+
+revoke execute on function "facetdb"."enqueue_side"() from public;
+
+alter function "facetdb"."side_insert"() owner to "facetdb_enqueue";
+
+revoke execute on function "facetdb"."side_insert"() from public;
+
+alter function "facetdb"."side_delete"() owner to "facetdb_enqueue";
+
+revoke execute on function "facetdb"."side_delete"() from public;
+
+alter function "facetdb"."side_truncate"() owner to "facetdb_enqueue";
+
+revoke execute on function "facetdb"."side_truncate"() from public;
+
+alter function "facetdb"."side_rekey"() owner to "facetdb_enqueue";
+
+revoke execute on function "facetdb"."side_rekey"() from public;
 
 revoke create on schema "facetdb" from "facetdb_enqueue";
 
 drop trigger if exists "facetdb_listings" on "public"."listings";
 
 create trigger "facetdb_listings" before insert or update of "title", "description"
-  on "public"."listings" for each row execute function "facetdb"."enqueue_side"('id', 't:15:public.listings:', 'facetdb', 'listings_answers');
+  on "public"."listings" for each row execute function "facetdb"."enqueue_side"('id', 't:15:public.listings:', 'facetdb', 'listings_answers', '23', '96');
+
+drop trigger if exists "facetdb_listings_ins" on "public"."listings";
+
+create trigger "facetdb_listings_ins" after insert on "public"."listings"
+  referencing new table as facetdb_inserted for each statement
+  execute function "facetdb"."side_insert"('id', 't:15:public.listings:', 'facetdb', 'listings_answers', '23', '96');
+
+drop trigger if exists "facetdb_listings_del" on "public"."listings";
+
+create trigger "facetdb_listings_del" after delete on "public"."listings"
+  referencing old table as facetdb_deleted for each statement
+  execute function "facetdb"."side_delete"('id', 't:15:public.listings:', 'facetdb', 'listings_answers', '23', '96');
+
+drop trigger if exists "facetdb_listings_trn" on "public"."listings";
+
+create trigger "facetdb_listings_trn" after truncate on "public"."listings"
+  for each statement execute function "facetdb"."side_truncate"('id', 't:15:public.listings:', 'facetdb', 'listings_answers', '23', '96');
+
+drop trigger if exists "facetdb_listings_key" on "public"."listings";
+
+create trigger "facetdb_listings_key" after update on "public"."listings"
+  for each row when (old."id" is distinct from new."id")
+  execute function "facetdb"."side_rekey"('id', 't:15:public.listings:', 'facetdb', 'listings_answers', '23', '96');
 
 -- the worker password: set by `facetdb migrate` for the transaction, never printed;
 -- run by hand, this script stops at the role below with a FacetDB message and changes nothing;
