@@ -17,13 +17,18 @@
     "dist"
   ],
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./playground": "./src/playground/index.ts"
   },
   "publishConfig": {
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",
         "import": "./dist/index.js"
+      },
+      "./playground": {
+        "types": "./dist/playground/index.d.ts",
+        "import": "./dist/playground/index.js"
       }
     }
   },

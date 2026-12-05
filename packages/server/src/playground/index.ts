@@ -1,6 +1,7 @@
 // The public playground: the service a visitor's runs and parts go through, its two limits behind
-// interfaces with in-memory ones for the tests and `astro dev`, and the visitor's key. Never
-// mounted by `facetdb worker`; the router and the package's `./playground` entry are not here yet.
+// interfaces with in-memory ones for the tests and `astro dev`, and the visitor's key; and its two
+// routes. Never mounted by `facetdb worker`: the site's Worker loads it as
+// `@facetdb/server/playground`, without the package's root, which needs Postgres.
 export type {
   MemoryBudget,
   PlaygroundBudget,
@@ -11,6 +12,8 @@ export type {
   RunTaking,
 } from "./limits.ts";
 export { createMemoryBudget, createMemoryRuns } from "./limits.ts";
+export type { PlaygroundRouterDeps } from "./router.ts";
+export { PLAYGROUND_BODY_MAX_BYTES, playgroundRouter } from "./router.ts";
 export type {
   PlaygroundAnswer,
   PlaygroundDecision,
